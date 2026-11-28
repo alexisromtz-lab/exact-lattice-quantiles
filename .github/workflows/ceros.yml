@@ -1,0 +1,23 @@
+# La compuerta vive en frontera-runner y se referencia por pin; aqui no se copia.
+# No sustituye a tests.yml, que prueba la aritmetica exacta de este arbol. Esto mide otra
+# cosa: si un PR agrega un cero implicito — un `.get(clave, 0)` — que pueda leerse como
+# valor medido cuando en realidad es un valor por defecto. En un motor de cotas y
+# cuantiles exactos esa confusion no lanza excepcion: mueve el resultado.
+name: ceros
+
+# Un solo disparador: la base de un PR tiene sha; un dispatch no, y una compuerta que no
+# sabe contra que resta no publica un veredicto, publica una conjetura.
+on:
+  pull_request:
+
+jobs:
+  ceros:
+    uses: alexisromtz-lab/frontera-runner/.github/workflows/reusable-ceros.yml@v0.2.8
+    # Sin `excluir` y sin `permitir`: la superficie declarada es el arbol entero, tests
+    # incluidos. La deuda heredada no hay que nombrarla porque esta compuerta resta contra
+    # la base del evento: medido a b2ce698 son 14 ceros en 40 archivos — diez en `src/`,
+    # cuatro en `tests/` — y ese arbol contra su propia base da `nuevos 0` · RC 0.
+    # Un cero nuevo en cualquier archivo, en cambio, da RC 1 nombrando archivo y linea.
+    # La columna `podados` no es comparable entre los dos lados y no mide codigo: en
+    # Actions el head es un checkout real (`.git` es directorio, se poda y se cuenta) y la
+    # base es un worktree ligado (`.git` es fichero, no se poda). Medido: head 1, base 0.
