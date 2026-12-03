@@ -2018,6 +2018,79 @@ they all slip together. The clinic schedules itself; what it cannot compute by
 eye is where its own ceiling is, and `keep + drift <= 1/3` is that answer for a
 chair with those five lengths.
 
+## A window is a semigroup
+
+A service of `d` minutes that leaves `tau` minutes of turnover behind it
+occupies `d + tau`. A window of `W` minutes can be filled exactly when the
+occupied time is a non-negative integer combination of those cycles: the
+reachable totals are the numerical semigroup `<C + tau>`, and nothing in the
+model is approximate. A fixed slot of step `h` reaches only `h, 2h, 3h, ...`,
+which is a sub-lattice of that semigroup, so it can never sell more — and it
+sells strictly less as soon as one cycle is not a multiple of the smallest one.
+
+With `m = min(cycles)` the semigroup is a union of `m` shifted lattices, one per
+residue class modulo `m`, and the least reachable total of each class is the
+Apery set. That is the whole closed form: `n` is reachable iff
+`n >= apery[n % m]`, and `apery` is found by shortest paths on `m` residues
+rather than by a table of size `W`. When `gcd > 1` some classes are never
+reached at all, and they are named rather than assumed empty — with `{30, 45}`
+there is no largest gap, because class `1` modulo `15` never appears.
+
+The census takes every catalogue of `U(180)` and every window:
+
+```
+$ PYTHONPATH=src python -m exact_lattice_quantiles.cli capacity-sweep \
+    --period 180 --transitions 0,10,15 --first 0 --last 240 --max-size 12
+period 180  source carriers  transitions 0,10,15  windows 0..240
+  catalogues                 12285
+  windows measured           2960685
+  enumeration disagreements  0
+  catalogues that improve    12093
+  catalogues that tie        192  (single-lattice criterion disagrees 0)
+  recovered minutes          5002908 min
+  best case                  18,45  transition 10  window 83  +27 min
+  VERDICT                    CONFIRMADA
+```
+
+2,960,685 windows and not one disagreement with the exhaustive fill. The tie
+criterion — the semigroup is a single lattice exactly when every cycle is a
+multiple of the smallest — is right in all 12,285 catalogues, 192 of which tie.
+The best catalogue is `{18, 45}` with ten minutes of turnover at `W = 83`:
+`55 + 28 = 83` exactly, while the best fixed slot sells `56`, so 27 minutes
+appear from nothing but arithmetic.
+
+One catalogue, window by window:
+
+```
+$ PYTHONPATH=src python -m exact_lattice_quantiles.cli capacity \
+    --durations 30,45,60,90 --transition 10 --first 240 --last 720
+catalogue 30,45,60,90  transition 10  cycles 40,55,70,100  windows 240..720
+  coupled capacity        229920 min
+  best single slot        225495 min
+  recovered               4425 min
+  windows improved        345/481
+  unsold (coupled)        960 min  (2/481)
+  unsold (single slot)    5385 min
+  enumeration disagreements 0
+```
+
+A receipt is the same theorem applied once, and it is kept outside the package
+like any other quote:
+
+```
+$ PYTHONPATH=src python -m exact_lattice_quantiles.cli capacity-receipt \
+    --durations 30,45,60,90 --transition 10 --window 475
+{"hash_scope":"canonical JSON of this object without the sha256 field", ...}
+$ PYTHONPATH=src python -m exact_lattice_quantiles.cli capacity-verify receipt.json
+ok     the receipt reproduces its model field by field and its sha256
+```
+
+That window is worth 35 minutes (`7/95` of it): the best fixed slot sells 440
+and the coupled lattice sells all 475. `capacity-verify` recomputes the receipt
+from `catalogo`, `transicion` and `ventana`, so a field edited and re-hashed is
+still refused — the digest pins the bytes, the model pins the arithmetic. Every
+percentage travels as an exact `"num/den"` string; the receipt has no float.
+
 ## Exactness
 
 Everything the library computes and returns is `int` or
@@ -2032,7 +2105,7 @@ located with `Fraction` and confirmed with `int`, floors included.
 ## Verification
 
 ```
-python -m unittest discover -s tests -t .     # 498 tests
+python -m unittest discover -s tests -t .     # 519 tests
 exact-lattice-quantiles --self-test           # 136 checks, RC 0
 exact-lattice-quantiles median-oracle --max-period 6000    # 0 splits, RC 0
 exact-lattice-quantiles carrier-law --max-divisor 3000     # 245 gaps of 2999, RC 0

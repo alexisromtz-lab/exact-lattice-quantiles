@@ -35,6 +35,11 @@ from __future__ import annotations
 from .arithmetic import (divisors, dropped_primes, euler_phi, mass,
                          prime_factorization, prime_product, primes_of, radical,
                          totient_sum)
+from .capacity import (Adjudication, AmbiguousReceipt, WindowCensus, adjudicate,
+                       apery, belongs, count_upto, cycles, gamma, max_upto,
+                       receipt_from_catalogue, receipt_text, sweep,
+                       tied_to_single_lattice, uniform_max_upto,
+                       verify_receipt_text)
 from .ceiling import (Ceiling, InfeasibleAboveInstanceCeiling,
                       OddPeriodUnsupported, ceiling_by_product,
                       ceiling_by_scan, ceiling_census, instance_ceiling)
@@ -198,4 +203,20 @@ __all__ = [
     "universe_from_factorization",
     "widths",
     "witness_margin",
+    "Adjudication",
+    "AmbiguousReceipt",
+    "WindowCensus",
+    "adjudicate",
+    "apery",
+    "belongs",
+    "count_upto",
+    "cycles",
+    "gamma",
+    "max_upto",
+    "receipt_from_catalogue",
+    "receipt_text",
+    "sweep",
+    "tied_to_single_lattice",
+    "uniform_max_upto",
+    "verify_receipt_text",
 ]

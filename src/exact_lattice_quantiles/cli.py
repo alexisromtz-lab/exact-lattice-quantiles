@@ -35,6 +35,10 @@ from .coverage import (coverage_census, coverage_kernel, design_law, drift_law,
                        margin_under_drift, minimum_cost_design,
                        witness_margin)
 from .arithmetic import lower_half_mass, primes_of, upper_half_mass
+from .capacity import (AmbiguousReceipt, adjudicate, apery, belongs, canonical,
+                       cycles, gamma, max_upto, receipt_text, sweep,
+                       tied_to_single_lattice, uniform_max_upto,
+                       verify_receipt_text)
 from .lattice import (TABLE_BUDGET, MaskTableTooLarge, carriers, cell_widths,
                       grids, mask_table, median_oracle_census, period_of,
                       universe)
@@ -68,6 +72,10 @@ from .solve import OK, InfeasibleWithinBudget, ladder, solve_lattice_schedule
 
 RC_OK = 0
 RC_ABOVE_CEILING = 1
+RC_REFUTED = 1
+"""A claim kept outside the package does not reproduce: an acta anchor or a
+capacity receipt.  Distinct in name from the ceiling because the reasons are
+unrelated, equal in value because the shell only needs ``0`` versus not."""
 RC_OVER_BUDGET = 2
 RC_BAD_REQUEST = 3
 RC_NO_MEDIDO = 4
@@ -1526,6 +1534,23 @@ def _self_test() -> int:
     else:
         check("a table above the budget is refused by name", "allocated",
               "MaskTableTooLarge")
+
+    table = apery(cycles((30, 45)))
+    check("the semigroup of 30/45 reaches 45 but not 15",
+          (belongs(15, table), belongs(45, table)), (False, True))
+    check("a class the cycles never reach is named, not guessed",
+          table[1], None)
+    census = sweep((30, 45, 60, 90), 10, 240, 720)
+    check("the booked catalogue sells 4425 more minutes coupled",
+          census.recovered, 4425)
+    check("and enumerating every window disagrees nowhere",
+          census.discrepancies, 0)
+    check("a catalogue that is one lattice cannot improve",
+          (tied_to_single_lattice((30, 60)), tied_to_single_lattice((30, 45))),
+          (True, False))
+    receipt = receipt_text((30, 45), 0, 83)
+    check("the receipt reproduces from its own model",
+          verify_receipt_text(receipt), 0)
     return RC_OK if ok else RC_ABOVE_CEILING
 
 
@@ -1537,6 +1562,93 @@ def _print_designs(period: int, as_json: bool) -> int:
     print(f"designs of period {period}: {data['designs']}")
     print(f"  covering   {data['covering']}")
     print(f"  cheapest   {data['cheapest']} points")
+    return RC_OK
+
+
+def _int_list(text: str) -> tuple[int, ...]:
+    """A comma separated list of integers, refused by name when it is not one."""
+    parts = [part.strip() for part in text.split(",") if part.strip()]
+    try:
+        values = tuple(int(part) for part in parts)
+    except ValueError as exc:
+        raise ValueError(f"not a list of integers: {text!r}") from exc
+    if not values:
+        raise ValueError("the list is empty")
+    return values
+
+
+def _print_capacity(catalogue: tuple[int, ...], transition: int,
+                    first: int, last: int, as_json: bool) -> int:
+    """One catalogue over a range of windows: coupled capacity against one slot."""
+    census = sweep(catalogue, transition, first, last)
+    if as_json:
+        print(canonical(census.as_dict()))
+        return RC_OK if not census.discrepancies else RC_REFUTED
+    cycle_list = cycles(catalogue, transition)
+    print(f"catalogue {','.join(str(d) for d in census.catalogue)}"
+          f"  transition {transition}"
+          f"  cycles {','.join(str(c) for c in cycle_list)}"
+          f"  windows {first}..{last}")
+    print(f"  coupled capacity        {census.minutes_semigroup} min")
+    print(f"  best single slot        {census.minutes_uniform} min")
+    print(f"  recovered               {census.recovered} min")
+    print(f"  windows improved        {census.strict}/{census.windows}")
+    print(f"  unsold (coupled)        {census.minutes_free_semigroup} min"
+          f"  ({census.dead_fraction_semigroup})")
+    print(f"  unsold (single slot)    {census.minutes_free_uniform} min")
+    print(f"  enumeration disagreements {census.discrepancies}")
+    return RC_OK if not census.discrepancies else RC_REFUTED
+
+
+def _print_capacity_sweep(period: int, transitions: tuple[int, ...],
+                          first: int, last: int, source: str, max_size: int,
+                          as_json: bool) -> int:
+    """Every catalogue in a universe, adjudicated against enumeration."""
+    result = adjudicate(period, transitions, first, last, source, max_size)
+    if as_json:
+        print(canonical(result.as_dict()))
+        return RC_OK
+    print(f"period {period}  source {source}  transitions"
+          f" {','.join(str(t) for t in transitions)}  windows {first}..{last}")
+    print(f"  catalogues                 {result.cases}")
+    print(f"  windows measured           {result.windows_measured}")
+    print(f"  enumeration disagreements  {result.discrepancies}")
+    print(f"  catalogues that improve    {result.strict_cases}")
+    print(f"  catalogues that tie        {result.tied_cases}"
+          f"  (single-lattice criterion disagrees {result.tie_discrepancies})")
+    print(f"  recovered minutes          {result.recovered_minutes} min")
+    print(f"  best case                  {','.join(str(d) for d in result.best_catalogue)}"
+          f"  transition {result.best_transition}"
+          f"  window {result.best_window}"
+          f"  +{result.best_recovered} min")
+    print(f"  VERDICT                    {result.verdict}")
+    return RC_OK if not result.discrepancies else RC_REFUTED
+
+
+def _print_capacity_receipt(catalogue: tuple[int, ...], transition: int,
+                            window: int) -> int:
+    """The one-line receipt: the theorem applied to one window, with its digest."""
+    print(receipt_text(catalogue, transition, window))
+    return RC_OK
+
+
+def _print_capacity_verify(path: str) -> int:
+    """Recompute a receipt from its own model; a divergence names the fields."""
+    if path == "-":
+        text = sys.stdin.read()
+    else:
+        try:
+            with open(path, "r", encoding="utf-8") as handle:
+                text = handle.read()
+        except OSError as exc:
+            print(f"NO_MEDIDO: {exc}")
+            return RC_NO_MEDIDO
+    try:
+        verify_receipt_text(text.strip())
+    except AmbiguousReceipt as exc:
+        print(f"FALLA  el recibo no reproduce: {exc}")
+        return RC_REFUTED
+    print("ok     el recibo reproduce su modelo campo por campo y su sha256")
     return RC_OK
 
 
@@ -1768,6 +1880,50 @@ def build_parser() -> argparse.ArgumentParser:
     p_verify.add_argument("--source", default="",
                           help="the live acta: measure its blob, its lines and the"
                                " tables the manifest cites (read by AST, never imported)")
+
+    p_capacity = sub.add_parser(
+        "capacity",
+        help="what a window holds: the semigroup of service cycles against the"
+             " best single fixed slot, over a range of windows")
+    p_capacity.add_argument("--durations", required=True,
+                            help="comma separated service durations, e.g. 30,45,60,90")
+    p_capacity.add_argument("--transition", type=int, default=0,
+                            help="turnover after each service; the cycle is d + tau")
+    p_capacity.add_argument("--first", type=int, default=0,
+                            help="first window, in minutes")
+    p_capacity.add_argument("--last", type=int, default=720,
+                            help="last window, in minutes")
+    p_capacity.add_argument("--json", action="store_true")
+
+    p_sweep = sub.add_parser(
+        "capacity-sweep",
+        help="every catalogue of a universe, adjudicated window by window"
+             " against exhaustive enumeration")
+    p_sweep.add_argument("--period", type=int, default=180)
+    p_sweep.add_argument("--transitions", default="0,10,15",
+                         help="comma separated turnovers to test")
+    p_sweep.add_argument("--first", type=int, default=0)
+    p_sweep.add_argument("--last", type=int, default=240)
+    p_sweep.add_argument("--source", choices=("carriers", "divisors"),
+                         default="carriers",
+                         help="U(period) reduced, or every divisor of the period")
+    p_sweep.add_argument("--max-size", type=int, default=4,
+                         help="largest catalogue size; U(180) has 12 carriers,"
+                              " and the full depth costs about half a minute")
+    p_sweep.add_argument("--json", action="store_true")
+
+    p_receipt = sub.add_parser(
+        "capacity-receipt",
+        help="one line: the capacity receipt for one window, with its sha256")
+    p_receipt.add_argument("--durations", required=True)
+    p_receipt.add_argument("--transition", type=int, default=0)
+    p_receipt.add_argument("--window", type=int, required=True)
+
+    p_recv_verify = sub.add_parser(
+        "capacity-verify",
+        help="recompute a capacity receipt from its own model; rc 0 iff it"
+             " reproduces field by field and by digest")
+    p_recv_verify.add_argument("receipt", help="path to the receipt, or - for stdin")
     return parser
 
 
@@ -2087,6 +2243,18 @@ def main(argv: list[str] | None = None) -> int:
             return _print_median_oracle(args.max_period, args.json)
         if args.command == "universes":
             return _print_universes(args.max_period, args.json)
+        if args.command == "capacity":
+            return _print_capacity(_int_list(args.durations), args.transition,
+                                   args.first, args.last, args.json)
+        if args.command == "capacity-sweep":
+            return _print_capacity_sweep(args.period, _int_list(args.transitions),
+                                         args.first, args.last, args.source,
+                                         args.max_size, args.json)
+        if args.command == "capacity-receipt":
+            return _print_capacity_receipt(_int_list(args.durations),
+                                           args.transition, args.window)
+        if args.command == "capacity-verify":
+            return _print_capacity_verify(args.receipt)
     except MaskTableTooLarge as exc:
         print(f"BEYOND_TABLE_BUDGET: {exc}", file=sys.stderr)
         return RC_BEYOND_TABLE_BUDGET
