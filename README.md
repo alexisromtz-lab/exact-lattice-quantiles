@@ -2995,6 +2995,47 @@ invariant, but it is not proved optimal. The protected rule can also refuse a
 move that a clairvoyant desk would have kept; that cost is invisible in this
 census (`0` regressions) and is not claimed away.
 
+## A table that certifies every potential
+
+H_ELQ_14b turns the migration rule's own potentials into a portable certificate.
+A heterogeneous package built with a migration policy and the
+`--certificado-bellman` flag carries, next to the schedule, the exact table
+`V(s)` of the minimax game over the states the executed trajectory can reach.
+The table is not the solver's internal cache: the package enumerates the graph,
+sorts it, and solves it bottom-up from the terminal rows, so the certificate is
+built independently of the dynamic program that produced the schedule. Every row
+is a state `[restantes, ocupado, servidos, cuentas]` and an exact value `n/d`;
+the trajectory lists each arrival's action, the state before and after, and, for
+a migrated step, the service that moved (origin station, destination, and the
+layout with the moved tramo removed). The root row certifies the DP floor.
+
+The standalone verifier checks the certificate in `O(|S||A|)` without replaying
+the solver. Each row must solve its own local Bellman equation: every child under
+the full window `[0, bounds]` must be in the table and the value must be the
+worst of the per-duration maxima; a terminal row must be the offline optimum of
+its remaining demand. The executed trajectory must be a chain that follows the
+arrival order, every placement must attain the maximum of its own candidate set,
+a drop must be reached only when the arrival no longer fits, and a migration
+must move exactly one service to a station that offers it, add the identical
+tramo, attain its maximum, and not lose value against dropping the arrival. The
+protected rule also keeps the local capacity guard. Only after the table checks
+does the verifier compare the payload to the reconstructed model and the
+`sha256`.
+
+The certificate is opt-in. Without the flag the receipt and the package keep
+their exact bytes across H_ELQ_4–H_ELQ_13, and the base verifier text is the
+same string it was. On the witness `((30, 45), (30, 60, 90))` with
+`(30,0,50), (45,0,35), (60,0,60)` the table has `118` states, the root value is
+`14/17`, and the trajectory is `coloca, migra, coloca` over `165` minutes served.
+A fourth arrival `(30,0,50)` grows the same table to `358` states at `27/38`, and
+a fifth one reaches `912` states at `3/5`. The frontier is explicit: the table
+certifies the states
+the executed trajectory touches and the closure under the full window, not every
+state the game could reach. It proves the recorded moves attain their local
+maxima and that the root value is the DP floor over the certified graph; it does
+not claim the graph contains every state a different future order might visit,
+and it does not model the protected rule's future as a value.
+
 ## Exactness
 
 Everything the library computes and returns is `int` or
@@ -3009,8 +3050,8 @@ located with `Fraction` and confirmed with `int`, floors included.
 ## Verification
 
 ```
-python -m unittest discover -s tests -t .     # 723 tests, 2,490 subtests
-exact-lattice-quantiles --self-test           # 170 checks, RC 0
+python -m unittest discover -s tests -t .     # 762 tests, 2,490 subtests
+exact-lattice-quantiles --self-test           # 171 checks, RC 0
 exact-lattice-quantiles median-oracle --max-period 6000    # 0 splits, RC 0
 exact-lattice-quantiles agenda-minimax --migrate --first 180 --last 360
 # no migration 4/9, rho_mig* 11/20, delta_irrev 19/180, congestion 351405, RC 0

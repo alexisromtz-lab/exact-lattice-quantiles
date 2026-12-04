@@ -993,6 +993,22 @@ def _online_migration(
         "holgada", policy == "migracion_minimo_peor_caso")
 
 
+def _online_migration_table(
+        bookings: tuple[tuple[int, int, int], ...],
+        catalogues: tuple[tuple[int, ...], ...], transition: int, window: int,
+        policy: str,
+        order: tuple[int, ...]) -> tuple[OnlineSchedule, object]:
+    """The same schedule plus the H_ELQ_14b Bellman table that certifies it."""
+    from .minimax import minimo_peor_caso_migracion_tabla
+
+    known = tuple(sorted({duration for station in catalogues
+                          for duration in station}
+                         | {duration for duration, _, _ in bookings}))
+    return minimo_peor_caso_migracion_tabla(
+        known, transition, catalogues, window, 30, bookings, order,
+        "holgada", policy == "migracion_minimo_peor_caso")
+
+
 def _online(
         bookings: tuple[tuple[int, int, int], ...],
         catalogues: tuple[tuple[int, ...], ...], transition: int, window: int,
@@ -2477,7 +2493,8 @@ def hetero_receipt_from_case(catalogue: tuple[int, ...] | list[int],
                              cancelled: int | None = None, at: int = 0,
                              plan=None, labels=None, order=None,
                              policy: str = "primero_libre",
-                             agenda: bool = False) -> dict[str, object]:
+                             agenda: bool = False,
+                             certificate: bool = False) -> dict[str, object]:
     """The self-contained heterogeneous receipt: stations, plan, losses, rescue.
 
     The model is the catalogue, the turnover, one service list per station, the
@@ -2533,6 +2550,7 @@ def hetero_receipt_from_case(catalogue: tuple[int, ...] | list[int],
     arrival = None
     cascade = None
     arrival_block = None
+    table = None
     if agenda:
         _check_policy(policy)
         checked_order = (tuple(range(len(trips))) if order is None
@@ -2562,8 +2580,14 @@ def hetero_receipt_from_case(catalogue: tuple[int, ...] | list[int],
                               _earliest_start)
             real = reserve
         elif policy in MIGRATION_POLICIES:
-            real = _online(trips, stations, transition, window, policy,
-                           checked_order, _earliest_start)
+            if certificate:
+                real, table = _online_migration_table(
+                    trips, stations, transition, window, policy,
+                    checked_order)
+            else:
+                real = _online(trips, stations, transition, window, policy,
+                               checked_order, _earliest_start)
+                table = None
         else:
             real = first if policy == "primero_libre" else smallest
         cascade = loss_cascade(len(stations) * window, product, packed.minutes,
@@ -2590,6 +2614,8 @@ def hetero_receipt_from_case(catalogue: tuple[int, ...] | list[int],
         if policy in MIGRATION_POLICIES:
             block = real.as_dict()
             block.update(_migration_block(real, len(trips)))
+            if table is not None:
+                block["bellman"] = table.as_dict()
             arrival_block[policy] = block
         if potential is not None:
             arrival_block["potencial_semigrupo"] = potential.as_dict()
@@ -2750,11 +2776,13 @@ def hetero_receipt_text(catalogue: tuple[int, ...] | list[int],
                         cancelled: int | None = None, at: int = 0,
                         plan=None, labels=None, order=None,
                         policy: str = "primero_libre",
-                        agenda: bool = False) -> str:
+                        agenda: bool = False,
+                        certificate: bool = False) -> str:
     """One line: the receipt plus the digest of the receipt without the digest."""
     payload = hetero_receipt_from_case(catalogue, transition, catalogues,
                                        window, bookings, name, cancelled, at,
-                                       plan, labels, order, policy, agenda)
+                                       plan, labels, order, policy, agenda,
+                                       certificate)
     payload["sha256"] = digest(payload)
     return canonical(payload)
 
@@ -2807,6 +2835,13 @@ def verify_hetero_receipt_text(text: str) -> int:
                                f"stations and a plan: {exc}") from exc
     if not isinstance(name, str):
         raise AmbiguousReceipt("rotulo must be a string")
+    certificate = None
+    if policy in MIGRATION_POLICIES:
+        block = payload.get("llegada")
+        if isinstance(block, dict):
+            schedule = block.get(policy)
+            if isinstance(schedule, dict) and "bellman" in schedule:
+                certificate = schedule.pop("bellman")
     try:
         expected = hetero_receipt_from_case(catalogue, transition, stations,
                                             window, trips, name, cancelled, at,
@@ -2819,6 +2854,18 @@ def verify_hetero_receipt_text(text: str) -> int:
             if payload.get(key) != expected.get(key))
         raise AmbiguousReceipt(
             "fields do not reproduce from the model: " + ", ".join(differing))
+    if certificate is not None:
+        from .minimax import verify_bellman_certificate
+
+        try:
+            verify_bellman_certificate(
+                certificate, catalogue, transition, stations, window, 30,
+                "holgada", trips, order,
+                policy == "migracion_minimo_peor_caso",
+                expected["llegada"][policy]["minutos_ciclo"])
+        except ValueError as exc:
+            raise AmbiguousReceipt(f"bellman: {exc}") from exc
+        expected["llegada"][policy]["bellman"] = certificate
     if digest(expected) != claimed:
         raise AmbiguousReceipt("sha256 does not match the canonical receipt")
     return 0
@@ -3587,7 +3634,8 @@ def _migration_verifier_text() -> str:
     return text
 
 
-def hetero_autonomous_verifier_text(policy: str = "primero_libre") -> str:
+def hetero_autonomous_verifier_text(policy: str = "primero_libre",
+                                    certificate: bool = False) -> str:
     """The standalone heterogeneous verifier, as the exact text written out.
 
     The base text is returned byte for byte for every earlier policy.  Only
@@ -3603,7 +3651,8 @@ def hetero_autonomous_verifier_text(policy: str = "primero_libre") -> str:
     if policy == "reserva_especialista":
         return _reserva_verifier_text()
     if policy in MIGRATION_POLICIES:
-        return _migration_verifier_text()
+        text = _migration_verifier_text()
+        return _bellman_verifier_text() if certificate else text
     return _HETERO_VERIFIER_TEXT
 
 
@@ -3772,22 +3821,26 @@ def hetero_package(catalogue: tuple[int, ...] | list[int], transition: int,
                    window: int, bookings, name: str = "diagnostico",
                    cancelled: int | None = None, at: int = 0, plan=None,
                    labels=None, order=None,
-                   policy: str = "primero_libre") -> dict[str, str]:
+                   policy: str = "primero_libre",
+                   certificate: bool = False) -> dict[str, str]:
     """The three deterministic artifacts of the heterogeneous diagnostic.
 
     The package carries the arrival simulation and the four-term loss cascade;
     the one-line receipt keeps the H_ELQ_6 shape byte for byte.  When the policy
     is ``potencial_semigrupo`` or ``escasez_semigrupo`` the receipt also carries
     that schedule and its efficiency, and the verifier is the extended copy of
-    the same template.
+    the same template.  With ``certificate`` a migration rule also carries the
+    H_ELQ_14b Bellman table and the verifier checks it locally.
     """
+    if certificate and policy not in MIGRATION_POLICIES:
+        raise ValueError("the Bellman certificate needs a migration policy")
     text = hetero_receipt_text(catalogue, transition, catalogues, window,
                                bookings, name, cancelled, at, plan, labels,
-                               order, policy, True)
+                               order, policy, True, certificate)
     return {
         "recibo_heterogeneo.json": text + "\n",
         "verificar_heterogeneo_autonomo.py":
-            hetero_autonomous_verifier_text(policy),
+            hetero_autonomous_verifier_text(policy, certificate),
         "HOJA_HETEROGENEA.md": hetero_sheet(json.loads(text)),
     }
 
@@ -3808,6 +3861,335 @@ def write_hetero_package(directory: str, files: dict[str, str]
 
 
 _ORACLE_NOTE = "H_ELQ_11b: optimo exacto con ventanas"
+
+_BELLMAN_CHECK = '''def bellman_state(raw):
+    if not isinstance(raw, list) or len(raw) != 4:
+        raise ValueError("un estado no es [restantes, ocupado, servidos, cuentas]")
+    remaining, busy, served, counts = raw
+    if (not isinstance(remaining, int) or isinstance(remaining, bool)
+            or not isinstance(served, int) or isinstance(served, bool)):
+        raise ValueError("restantes y servidos deben ser enteros")
+    spans = []
+    for station in busy:
+        local = []
+        for span in station:
+            if not isinstance(span, list) or len(span) != 2:
+                raise ValueError("un tramo ocupado no es [inicio, fin]")
+            start, end = span
+            if (not isinstance(start, int) or isinstance(start, bool)
+                    or not isinstance(end, int) or isinstance(end, bool)
+                    or start < 0 or end <= start):
+                raise ValueError("un tramo ocupado es invalido")
+            local.append((start, end))
+        if tuple(sorted(local)) != tuple(local) or len(set(local)) != len(local):
+            raise ValueError("los tramos de una estacion no estan ordenados")
+        spans.append(tuple(local))
+    counts = tuple(counts)
+    if any(not isinstance(c, int) or isinstance(c, bool) or c < 0
+           for c in counts):
+        raise ValueError("las cuentas deben ser enteros no negativos")
+    return (remaining, tuple(spans), served, counts)
+
+
+def bellman_value(raw):
+    if not isinstance(raw, str) or raw.count("/") != 1:
+        raise ValueError("un valor no es n/d")
+    num, den = raw.split("/")
+    if (not num.lstrip("-").isdigit() or not den.isdigit()
+            or int(den) <= 0):
+        raise ValueError("un valor no es n/d con d > 0")
+    value = Fraction(int(num), int(den))
+    if f"{value.numerator}/{value.denominator}" != raw:
+        raise ValueError("un valor no esta en terminos minimos")
+    return value
+
+
+def bellman_check(model, block, served):
+    tau = int(model["transicion"])
+    capacity = int(model["ventana"])
+    declared = tuple(sorted(set(int(d) for d in model["catalogo"])))
+    stations = tuple(tuple(sorted(set(int(d) for d in pair[1])))
+                     for pair in model["estaciones"])
+    trips = tuple(sorted((int(d), int(a), int(b))
+                         for d, a, b in model["citas"]))
+    effective = tuple(sorted(
+        {duration for station in stations for duration in station}
+        | {duration for duration, _, _ in trips}))
+    order = tuple(int(i) for i in model["llegada"])
+    policy = model.get("politica")
+    if not isinstance(block, dict):
+        raise ValueError("la tabla no es un objeto")
+    if block.get("politica") != "minimo_peor_caso":
+        raise ValueError("la tabla no es la del juego minimax")
+    announced = block.get("catalogo")
+    if (not isinstance(announced, list) or not announced
+            or any(not isinstance(d, int) or isinstance(d, bool)
+                   for d in announced)
+            or sorted(set(announced)) != announced):
+        raise ValueError("el catalogo de la tabla no es entero y ordenado")
+    if (not set(effective) <= set(announced)
+            or not set(announced) <= set(declared)):
+        raise ValueError("el catalogo de la tabla no es el del modelo")
+    catalogue = tuple(announced)
+    if (tuple(tuple(int(d) for d in station) for station in block["perfil"])
+            != stations):
+        raise ValueError("el perfil de la tabla no es el del modelo")
+    if int(block["ventana"]) != capacity:
+        raise ValueError("la ventana de la tabla no es la del modelo")
+    if block.get("modo_ventanas") != "holgada":
+        raise ValueError("la tabla no usa la ventana holgada")
+    if not int(block.get("paso", 0)) > 0:
+        raise ValueError("la tabla no registra un paso positivo")
+    rows = block.get("estados")
+    if not isinstance(rows, list) or not rows:
+        raise ValueError("la tabla no lleva estados")
+    states = {}
+    for row in rows:
+        if not isinstance(row, dict) or "estado" not in row or "valor" not in row:
+            raise ValueError("una fila no es {estado, valor}")
+        state = bellman_state(row["estado"])
+        if state in states:
+            raise ValueError("un estado aparece dos veces")
+        if (state[0] < 0 or state[0] > len(trips)
+                or len(state[3]) != len(catalogue)):
+            raise ValueError("un estado esta fuera del tamano anunciado")
+        states[state] = bellman_value(row["valor"])
+    root = (len(trips), tuple(() for _ in stations), 0,
+            (0,) * len(catalogue))
+    if bellman_state(block["raiz"]) != root:
+        raise ValueError("la raiz no es el juego vacio")
+    if bellman_value(block["valor_raiz"]) != states.get(root):
+        raise ValueError("el valor de la raiz no es su fila")
+    bounds = dict((duration, capacity - duration - tau)
+                  for duration in catalogue)
+
+    def children(state, duration, a, b):
+        remaining, busy, minutes, counts = state
+        cycle = duration + tau
+        found = []
+        for station, offered in enumerate(stations):
+            if duration not in offered:
+                continue
+            start = earliest_start(busy[station], a, b, cycle, capacity)
+            if start is None:
+                continue
+            spans = tuple(sorted(busy[station] + ((start, start + cycle),)))
+            next_busy = busy[:station] + (spans,) + busy[station + 1:]
+            next_counts = list(counts)
+            next_counts[catalogue.index(duration)] += 1
+            found.append((remaining - 1, next_busy, minutes + cycle,
+                          tuple(next_counts)))
+        return tuple(found)
+
+    def dropped(state, duration):
+        remaining, busy, minutes, counts = state
+        next_counts = list(counts)
+        next_counts[catalogue.index(duration)] += 1
+        return (remaining - 1, busy, minutes, tuple(next_counts))
+
+    def placeability(busy):
+        values = []
+        for duration in catalogue:
+            cycle = duration + tau
+            fits = False
+            for station, offered in enumerate(stations):
+                if duration not in offered:
+                    continue
+                if earliest_start(busy[station], 0, bounds[duration],
+                                  cycle, capacity) is not None:
+                    fits = True
+                    break
+            values.append(fits)
+        return tuple(values)
+
+    for state in states:
+        remaining, busy, minutes, counts = state
+        if remaining == 0:
+            demand = []
+            for duration, count in zip(catalogue, counts):
+                demand.extend([duration] * count)
+            if demand:
+                packed = schedule(
+                    tuple((d, 0, capacity - d - tau) for d in demand),
+                    stations, capacity, tau)[0]
+            else:
+                packed = 0
+            expected = Fraction(minutes, packed) if packed else Fraction(1, 1)
+            if states[state] != expected:
+                raise ValueError("un estado terminal no es el optimo offline")
+            continue
+        worst = None
+        for duration in catalogue:
+            if bounds[duration] < 0:
+                continue
+            kids = children(state, duration, 0, bounds[duration])
+            if kids:
+                for kid in kids:
+                    if kid not in states:
+                        raise ValueError("la tabla no cierra un hijo")
+                value = max(states[kid] for kid in kids)
+            else:
+                kid = dropped(state, duration)
+                if kid not in states:
+                    raise ValueError("la tabla no cierra un descarte")
+                value = states[kid]
+            if worst is None or value < worst:
+                worst = value
+        if states[state] != (Fraction(1, 1) if worst is None else worst):
+            raise ValueError("un estado no cumple la ecuacion de Bellman")
+
+    trajectory = block.get("trayectoria")
+    if not isinstance(trajectory, list) or len(trajectory) != len(trips):
+        raise ValueError("la trayectoria no cubre las citas")
+    previous = root
+    for position, row in enumerate(trajectory):
+        if not isinstance(row, dict) or row.get("cita") != order[position]:
+            raise ValueError("la trayectoria no sigue el orden")
+        before = bellman_state(row["antes"])
+        after = bellman_state(row["despues"])
+        if before != previous:
+            raise ValueError("la trayectoria no es una cadena")
+        if before not in states or after not in states:
+            raise ValueError("un estado de la trayectoria no esta en la tabla")
+        value = bellman_value(row["valor"])
+        if value != states[after]:
+            raise ValueError("un potencial no es el de la tabla")
+        duration, a, b = trips[row["cita"]]
+        action = row.get("accion")
+        kids = children(before, duration, a, b)
+        if action == "coloca":
+            if not kids or after not in kids:
+                raise ValueError("una colocacion no es hija de su estado")
+            if value != max(states[kid] for kid in kids):
+                raise ValueError("una colocacion no alcanza su maximo")
+            if row.get("movimiento") is not None:
+                raise ValueError("una colocacion no lleva movimiento")
+        elif action == "descarta":
+            if kids:
+                raise ValueError("se descarta una cita que aun cabe")
+            if after != dropped(before, duration):
+                raise ValueError("un descarte no llega al estado descartado")
+            if row.get("movimiento") is not None:
+                raise ValueError("un descarte no lleva movimiento")
+        elif action == "migra":
+            move = row.get("movimiento")
+            if not isinstance(move, dict):
+                raise ValueError("una migracion no lleva su movimiento")
+            other = move.get("otro")
+            origin = move.get("origen")
+            destination = move.get("destino")
+            for item in (other, origin, destination):
+                if not isinstance(item, int) or isinstance(item, bool):
+                    raise ValueError("el movimiento no es entero")
+            if not 0 <= other < len(trips) or other == row["cita"]:
+                raise ValueError("el movimiento apunta fuera")
+            if origin == destination:
+                raise ValueError("un servicio no migra a su estacion")
+            if trips[other][0] not in stations[destination]:
+                raise ValueError("el destino no ofrece el servicio")
+            exclusive = [station for station, offered in enumerate(stations)
+                         if duration in offered]
+            if exclusive != [origin]:
+                raise ValueError("el movimiento no libera una estacion exclusiva")
+            previous_busy = bellman_state(
+                [before[0], move["previo"], before[2], before[3]])[1]
+            before_busy = before[1]
+            for station in range(len(before_busy)):
+                if station in (origin, destination):
+                    continue
+                if previous_busy[station] != before_busy[station]:
+                    raise ValueError("el movimiento toca otra estacion")
+            removed = [span for span in before_busy[origin]
+                       if span not in previous_busy[origin]]
+            added = [span for span in previous_busy[origin]
+                     if span not in before_busy[origin]]
+            if len(removed) != 1 or added:
+                raise ValueError("el movimiento no quita exactamente un tramo")
+            span = removed[0]
+            if span[1] - span[0] != trips[other][0] + tau:
+                raise ValueError("el tramo movido no es el ciclo del servicio")
+            gained = [item for item in previous_busy[destination]
+                      if item not in before_busy[destination]]
+            lost = [item for item in before_busy[destination]
+                    if item not in previous_busy[destination]]
+            if gained != [span] or lost:
+                raise ValueError("el movimiento no anade el mismo tramo")
+            moved_state = (before[0], previous_busy, before[2], before[3])
+            candidates = children(moved_state, duration, a, b)
+            if not candidates or after not in candidates:
+                raise ValueError("una colocacion migrada no es candidata")
+            if value != max(states[kid] for kid in candidates):
+                raise ValueError("una colocacion migrada no alcanza su maximo")
+            drop = dropped(before, duration)
+            if drop not in states:
+                raise ValueError("el descarte tras migrar no esta en la tabla")
+            if value < states[drop]:
+                raise ValueError("una migracion pierde contra el descarte")
+            if policy == "migracion_minimo_peor_caso" and before[0] > 1:
+                new = placeability(after[1])
+                old = placeability(before_busy)
+                for fresh, kept in zip(new, old):
+                    if kept and not fresh:
+                        raise ValueError("una migracion protegida gasta capacidad")
+        else:
+            raise ValueError("accion desconocida en la trayectoria")
+        previous = after
+    if previous[0] != 0:
+        raise ValueError("la trayectoria no consume las citas")
+    if previous[2] != served:
+        raise ValueError("la trayectoria no sirve los minutos del recibo")
+    return 0
+
+
+'''
+
+_BELLMAN_MAIN_PICK = '''        claimed = payload.pop("sha256")
+        certificate = None
+        policy = payload.get("modelo", {}).get("politica", "primero_libre")
+        block = payload.get("llegada")
+        if isinstance(block, dict) and isinstance(block.get(policy), dict):
+            certificate = block[policy].pop("bellman", None)
+'''
+
+_BELLMAN_MAIN_CHECK = '''    if payload != expected:
+        print("FALLA  los campos no reproducen desde el modelo")
+        return 1
+    if certificate is not None:
+        try:
+            bellman_check(payload["modelo"], certificate,
+                          expected["llegada"][policy]["minutos_ciclo"])
+        except (ValueError, KeyError, TypeError, IndexError) as exc:
+            print(f"FALLA  {exc}")
+            return 1
+        expected["llegada"][policy]["bellman"] = certificate
+'''
+
+
+def _bellman_verifier_text() -> str:
+    """The migration verifier with the H_ELQ_14b Bellman check grafted in.
+
+    Three exact insertions: the local checker, the extraction of the table
+    before the fields are compared, and the check plus the reinsertion before
+    the digest.  Every graft is checked to land once, so the template cannot
+    drift.
+    """
+    text = _migration_verifier_text()
+    text = _replace_once(
+        text,
+        "\n\ndef build(model):\n",
+        "\n\n" + _BELLMAN_CHECK + "def build(model):\n")
+    text = _replace_once(
+        text,
+        '        claimed = payload.pop("sha256")\n',
+        _BELLMAN_MAIN_PICK)
+    text = _replace_once(
+        text,
+        '    if payload != expected:\n'
+        '        print("FALLA  los campos no reproducen desde el modelo")\n'
+        '        return 1\n',
+        _BELLMAN_MAIN_CHECK)
+    return text
+
 
 _MIGRATION_TRAMOS = '''def recorded_tramos(trips, stations, capacity, tau, order, policy, record):
     if not isinstance(record, dict):

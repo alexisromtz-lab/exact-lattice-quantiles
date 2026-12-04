@@ -1677,6 +1677,17 @@ def _self_test() -> int:
     check("the online loss splits exactly: 20 + 80 + 0 + 100 = 200",
           (tuple(cascade["sumandos"].values()), cascade["suma"],
            cascade["identidad"]), ((20, 80, 0, 100), 200, True))
+    certified = hetero_package(
+        (30, 45, 60, 90), 10, ((30, 45), (30, 60, 90)), 180,
+        ((30, 0, 50), (45, 0, 35), (60, 0, 60)), "demo",
+        order=(0, 1, 2), policy="migracion_minimo_peor_caso",
+        certificate=True)
+    bellman = json.loads(certified["recibo_heterogeneo.json"])["llegada"][
+        "migracion_minimo_peor_caso"]["bellman"]
+    check("the Bellman certificate covers the executed trajectory",
+          (bellman["valor_raiz"], len(bellman["estados"]),
+           [row["accion"] for row in bellman["trayectoria"]]),
+          ("14/17", 118, ["coloca", "migra", "coloca"]))
     return RC_OK if ok else RC_ABOVE_CEILING
 
 
@@ -2033,7 +2044,8 @@ def _print_demand_receipt(catalogue: tuple[int, ...], transition: int,
 
 
 def _print_hetero_receipt(data: dict[str, object], name: str | None,
-                         package: bool, output_dir: str | None) -> int:
+                         package: bool, output_dir: str | None,
+                         certificate: bool = False) -> int:
     """The heterogeneous receipt from a JSON case, or its three-file package."""
     case = case_from_data(data)
     label = name if name is not None else case["rotulo"]
@@ -2051,6 +2063,8 @@ def _print_hetero_receipt(data: dict[str, object], name: str | None,
                      for position, original in enumerate(sorted_positions)}
         arrival = tuple(positions[index] for index in case["llegada"])
     if not package:
+        if certificate:
+            raise ValueError("--certificado-bellman needs --paquete-diagnostico")
         print(hetero_receipt_text(case["catalogo"], case["transicion"],
                                   case["catalogos"], case["ventana"], bookings,
                                   label, cancelled, case["cancelacion_en"]))
@@ -2061,7 +2075,8 @@ def _print_hetero_receipt(data: dict[str, object], name: str | None,
     files = hetero_package(case["catalogo"], case["transicion"],
                            case["catalogos"], case["ventana"], bookings, label,
                            cancelled, case["cancelacion_en"],
-                           order=arrival, policy=case["politica"])
+                           order=arrival, policy=case["politica"],
+                           certificate=certificate)
     for path in write_hetero_package(output_dir, files):
         print(path)
     return RC_OK
@@ -2934,6 +2949,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--politica", default="primero_libre",
         help="desk rule used with --llegada (the capacity receipt is"
              " homogeneous, so only primero_libre has a distinct meaning)")
+    p_demand_receipt.add_argument(
+        "--certificado-bellman", action="store_true",
+        help="with --paquete-diagnostico and a migration policy, add the"
+             " H_ELQ_14b Bellman table that certifies every potential")
 
     p_demand_verify = sub.add_parser(
         "demand-verify",
@@ -3436,7 +3455,8 @@ def main(argv: list[str] | None = None) -> int:
                     raise ValueError("the case is a JSON object")
                 return _print_hetero_receipt(data, args.nombre,
                                              args.paquete_diagnostico,
-                                             args.salida_dir)
+                                             args.salida_dir,
+                                             args.certificado_bellman)
             if (args.durations is None or args.window is None
                     or args.demanda is None):
                 raise ValueError("--durations, --window and --demanda are "

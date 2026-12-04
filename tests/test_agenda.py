@@ -70,6 +70,8 @@ from exact_lattice_quantiles.minimax import (H_ELQ_11_GAP, H_ELQ_11_VALUE,
                                              migration_witness, minimax_census,
                                              minimax_value, minimo_peor_caso,
                                              minimo_peor_caso_migracion,
+                                             minimo_peor_caso_migracion_tabla,
+                                             verify_bellman_certificate,
                                              wait_floor, wait_witness)
 
 TRANSITION = 10
@@ -1745,6 +1747,215 @@ class MigrationTramosTest(unittest.TestCase):
                     self.assertEqual(refused.returncode, 1)
         if not checked:
             self.skipTest("no Python 3.9 on this machine")
+
+
+class BellmanCertificateTest(unittest.TestCase):
+    """H_ELQ_14b: the package certifies every potential without re-solving."""
+
+    profile = ((30, 45), (30, 60, 90))
+    trips = ((30, 0, 50), (45, 0, 35), (60, 0, 60))
+    order = (0, 1, 2)
+
+    def package(self, policy: str = "migracion_minimo_peor_caso",
+                certificate: bool = True) -> dict[str, str]:
+        return hetero_package(CATALOGUE, TRANSITION, self.profile, 180,
+                              self.trips, "demo", order=self.order,
+                              policy=policy, certificate=certificate)
+
+    def test_the_table_certifies_the_executed_trajectory(self) -> None:
+        files = self.package()
+        payload = json.loads(files["recibo_heterogeneo.json"])
+        block = payload["llegada"]["migracion_minimo_peor_caso"]["bellman"]
+        self.assertEqual(block["politica"], MINIMAX_POLICY)
+        self.assertEqual(block["catalogo"], list(CATALOGUE))
+        self.assertEqual(block["perfil"], [list(station)
+                                           for station in self.profile])
+        self.assertEqual(block["ventana"], 180)
+        self.assertEqual(block["modo_ventanas"], "holgada")
+        self.assertEqual(block["valor_raiz"], "14/17")
+        self.assertEqual(len(block["estados"]), 118)
+        self.assertEqual(len({json.dumps(row["estado"])
+                              for row in block["estados"]}), 118)
+        actions = [row["accion"] for row in block["trayectoria"]]
+        self.assertEqual(actions, ["coloca", "migra", "coloca"])
+        moved = block["trayectoria"][1]["movimiento"]
+        self.assertEqual((moved["otro"], moved["origen"], moved["destino"]),
+                         (0, 0, 1))
+        self.assertEqual(verify_hetero_receipt_text(
+            files["recibo_heterogeneo.json"]), 0)
+        self.assertEqual(files, self.package())
+
+    def test_the_default_receipt_carries_no_table(self) -> None:
+        plain = self.package(certificate=False)
+        payload = json.loads(plain["recibo_heterogeneo.json"])
+        self.assertNotIn(
+            "bellman", payload["llegada"]["migracion_minimo_peor_caso"])
+        self.assertEqual(plain["verificar_heterogeneo_autonomo.py"],
+                         hetero_autonomous_verifier_text(
+                             "migracion_minimo_peor_caso"))
+        certified = self.package()
+        self.assertNotEqual(plain["recibo_heterogeneo.json"],
+                            certified["recibo_heterogeneo.json"])
+        self.assertNotEqual(plain["verificar_heterogeneo_autonomo.py"],
+                            certified["verificar_heterogeneo_autonomo.py"])
+
+    def test_the_certificate_needs_a_migration_policy(self) -> None:
+        with self.assertRaises(ValueError):
+            hetero_package(CATALOGUE, TRANSITION, self.profile, 180,
+                           self.trips, "demo", order=self.order,
+                           policy="primero_libre", certificate=True)
+
+    def test_the_table_uses_the_effective_catalogue(self) -> None:
+        files = hetero_package(CATALOGUE, TRANSITION, ((30, 60), (60,)), 180,
+                               ((30, 0, 35), (30, 0, 35), (60, 0, 20)),
+                               "demo", order=(0, 1, 2),
+                               policy="migracion_minimo_peor_caso",
+                               certificate=True)
+        payload = json.loads(files["recibo_heterogeneo.json"])
+        block = payload["llegada"]["migracion_minimo_peor_caso"]["bellman"]
+        self.assertEqual(block["catalogo"], [30, 60])
+        self.assertEqual(verify_hetero_receipt_text(
+            files["recibo_heterogeneo.json"]), 0)
+        with tempfile.TemporaryDirectory() as directory:
+            write_hetero_package(directory, files)
+            accepted = subprocess.run(
+                [sys.executable, "-B",
+                 str(Path(directory) / "verificar_heterogeneo_autonomo.py"),
+                 str(Path(directory) / "recibo_heterogeneo.json")],
+                capture_output=True)
+        self.assertEqual(accepted.returncode, 0, accepted.stderr)
+
+    def test_the_standalone_verifier_checks_the_table(self) -> None:
+        files = self.package()
+        with tempfile.TemporaryDirectory() as directory:
+            write_hetero_package(directory, files)
+            receipt = Path(directory) / "recibo_heterogeneo.json"
+            verifier = Path(directory) / "verificar_heterogeneo_autonomo.py"
+            accepted = subprocess.run([sys.executable, "-B", str(verifier),
+                                       str(receipt)], capture_output=True,
+                                      text=True)
+            self.assertEqual(accepted.returncode, 0, accepted.stderr)
+            raw = bytearray(receipt.read_bytes())
+            marker = b'"valor_raiz":"14/17"'
+            index = raw.index(marker) + len(marker) - 2
+            self.assertEqual(raw[index], ord("7"))
+            raw[index] = ord("8")
+            receipt.write_bytes(bytes(raw))
+            refused = subprocess.run([sys.executable, "-B", str(verifier),
+                                      str(receipt)], capture_output=True,
+                                     text=True)
+        self.assertEqual(refused.returncode, 1)
+        self.assertIn("FALLA", refused.stdout)
+
+    def test_the_verifier_under_python_39(self) -> None:
+        files = self.package()
+        candidates = [path for path in ("/usr/bin/python3", "python3")
+                      if Path(path).exists() or path == "python3"]
+        checked = False
+        with tempfile.TemporaryDirectory() as directory:
+            receipt = Path(directory) / "recibo_heterogeneo.json"
+            verifier = Path(directory) / "verificar_heterogeneo_autonomo.py"
+            write_hetero_package(directory, files)
+            pristine = receipt.read_bytes()
+            for python in candidates:
+                version = subprocess.run([python, "-V"],
+                                         capture_output=True, text=True)
+                text = (version.stdout + version.stderr).strip()
+                if "3.9" not in text:
+                    continue
+                checked = True
+                receipt.write_bytes(pristine)
+                accepted = subprocess.run(
+                    [python, "-B", str(verifier), str(receipt)],
+                    capture_output=True)
+                self.assertEqual(accepted.returncode, 0, accepted.stderr)
+                raw = bytearray(receipt.read_bytes())
+                marker = b'"valor_raiz":"14/17"'
+                index = raw.index(marker) + len(marker) - 2
+                raw[index] = ord("8")
+                receipt.write_bytes(bytes(raw))
+                refused = subprocess.run(
+                    [python, "-B", str(verifier), str(receipt)],
+                    capture_output=True)
+                self.assertEqual(refused.returncode, 1)
+        if not checked:
+            self.skipTest("no Python 3.9 on this machine")
+
+
+class BellmanCheckerTest(unittest.TestCase):
+    """The in-package checker reproduces the table in ``O(|S||A|)``."""
+
+    profile = ((30, 45), (30, 60, 90))
+    trips = ((30, 0, 50), (45, 0, 35), (60, 0, 60))
+    order = (0, 1, 2)
+
+    def build(self):
+        schedule, table = minimo_peor_caso_migracion_tabla(
+            CATALOGUE, TRANSITION, self.profile, 180, 30, self.trips,
+            self.order, "holgada", True)
+        return schedule, table.as_dict()
+
+    def check(self, certificate, served=None):
+        schedule, _ = self.build()
+        return verify_bellman_certificate(
+            certificate, CATALOGUE, TRANSITION, self.profile, 180, 30,
+            "holgada", self.trips, self.order, True,
+            schedule.minutes if served is None else served)
+
+    def test_the_checker_accepts_the_table(self) -> None:
+        schedule, certificate = self.build()
+        self.assertEqual(schedule.minutes, 165)
+        self.assertEqual(self.check(certificate), 0)
+
+    def test_every_tampered_value_is_refused(self) -> None:
+        _, certificate = self.build()
+        for position in (0, 5, 50, 117):
+            tampered = json.loads(json.dumps(certificate))
+            row = tampered["estados"][position]
+            row["valor"] = "1/1" if row["valor"] != "1/1" else "0/1"
+            with self.assertRaises(ValueError):
+                self.check(tampered)
+
+    def test_a_missing_child_is_refused(self) -> None:
+        _, certificate = self.build()
+        tampered = json.loads(json.dumps(certificate))
+        tampered["estados"].pop()
+        with self.assertRaises(ValueError):
+            self.check(tampered)
+
+    def test_the_served_minutes_must_match_the_schedule(self) -> None:
+        _, certificate = self.build()
+        with self.assertRaises(ValueError):
+            self.check(certificate, served=999)
+
+    def test_the_value_is_exact(self) -> None:
+        _, certificate = self.build()
+        values = {json.dumps(row["estado"]): row["valor"]
+                  for row in certificate["estados"]}
+        root = json.dumps(certificate["raiz"])
+        self.assertEqual(values[root], "14/17")
+        self.assertEqual(certificate["valor_raiz"], "14/17")
+        self.assertTrue(all("/" in value for value in values.values()))
+
+    def test_the_checker_accepts_a_table_on_a_superset(self) -> None:
+        profile = ((30, 60), (60,))
+        trips = ((30, 0, 35), (30, 0, 35), (60, 0, 20))
+        order = (0, 1, 2)
+        schedule, table = minimo_peor_caso_migracion_tabla(
+            CATALOGUE, TRANSITION, profile, 180, 30, trips, order,
+            "holgada", False)
+        certificate = table.as_dict()
+        self.assertEqual(certificate["catalogo"], list(CATALOGUE))
+        self.assertEqual(verify_bellman_certificate(
+            certificate, CATALOGUE, TRANSITION, profile, 180, 30, "holgada",
+            trips, order, False, schedule.minutes), 0)
+
+    def test_a_catalogue_outside_the_model_is_refused(self) -> None:
+        _, certificate = self.build()
+        tampered = json.loads(json.dumps(certificate))
+        tampered["catalogo"] = list(CATALOGUE) + [120]
+        with self.assertRaises(ValueError):
+            self.check(tampered)
 
 
 class MigrationOraclePackageTest(unittest.TestCase):

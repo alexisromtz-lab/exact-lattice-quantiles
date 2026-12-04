@@ -192,6 +192,133 @@ class _Game:
             raise ValueError("the announced size must be positive")
         return self._dp(size, self.empty, 0, self.zero)
 
+    def _placement_states(self, state: tuple, duration: int, a: int,
+                          b: int) -> tuple[tuple, ...]:
+        """Every state a placement of ``duration`` in ``[a, b]`` can reach.
+
+        This mirrors :meth:`children` without asking the dynamic program for
+        the value of the child: the certificate enumerates the graph first and
+        solves it afterwards, so the table is not read from the solver it is
+        meant to certify.
+        """
+        remaining, busy, served, counts = state
+        cycle = duration + self.transition
+        found = []
+        for station, offered in enumerate(self.profile):
+            if duration not in offered:
+                continue
+            if self.wait:
+                starts = _wait_starts(busy[station], a, b, cycle, self.window)
+            else:
+                start = _earliest_start(busy[station], a, b, cycle,
+                                        self.window)
+                starts = () if start is None else (start,)
+            for start in starts:
+                spans = tuple(sorted(busy[station]
+                                     + ((start, start + cycle),)))
+                next_busy = (busy[:station] + (spans,)
+                             + busy[station + 1:])
+                next_counts = list(counts)
+                next_counts[self.index[duration]] += 1
+                found.append((remaining - 1, next_busy, served + cycle,
+                              tuple(next_counts)))
+        return tuple(found)
+
+    def _drop_state(self, state: tuple, duration: int) -> tuple:
+        remaining, busy, served, counts = state
+        next_counts = list(counts)
+        next_counts[self.index[duration]] += 1
+        return (remaining - 1, busy, served, tuple(next_counts))
+
+    def _closure(self, roots) -> set[tuple]:
+        """Every state reachable from ``roots`` by a placement or a drop."""
+        seen: set[tuple] = set()
+        frontier = list(roots)
+        while frontier:
+            state = frontier.pop()
+            if state in seen:
+                continue
+            seen.add(state)
+            if state[0] == 0:
+                continue
+            for duration in self.catalogue:
+                if self.bounds[duration] < 0:
+                    continue
+                children = self._placement_states(
+                    state, duration, 0, self.bounds[duration])
+                if children:
+                    frontier.extend(children)
+                else:
+                    frontier.append(self._drop_state(state, duration))
+        return seen
+
+    def _table_values(self, states) -> dict[tuple, Fraction]:
+        """Solve the Bellman equations on a closed, acyclic state set."""
+        table: dict[tuple, Fraction] = {}
+        for state in sorted(states, key=lambda row: row[0]):
+            remaining, _, served, counts = state
+            if remaining == 0:
+                denominator = self.offline(counts)
+                table[state] = (Fraction(served, denominator) if denominator
+                                else Fraction(1, 1))
+                continue
+            worst = None
+            for duration in self.catalogue:
+                if self.bounds[duration] < 0:
+                    continue
+                children = self._placement_states(
+                    state, duration, 0, self.bounds[duration])
+                if children:
+                    value = max(table[child] for child in children)
+                else:
+                    value = table[self._drop_state(state, duration)]
+                if worst is None or value < worst:
+                    worst = value
+            table[state] = Fraction(1, 1) if worst is None else worst
+        return table
+
+    def bellman(self, roots, trajectory: tuple = (),
+                durations: tuple[int, ...] = (),
+                windows: tuple[tuple[int, int], ...] = ()) -> "BellmanTable":
+        """The exact potential table over the states reachable from ``roots``.
+
+        ``trajectory`` is a sequence of ``(booking, action, before, after,
+        move)`` rows recorded by :meth:`migration_play`.  Both ends of every
+        step join the closure, and the children of every step under the
+        booking's real window join it too, so a placement that only fits a
+        tight appointment is certified by the same recursion as the states the
+        full-window rule can reach.  ``move`` is ``None`` or ``(other, origin,
+        destination, busy)``, the layout after the service ``other`` moved.
+        """
+        roots = tuple(roots)
+        if not roots:
+            raise ValueError("the table needs at least one root")
+        if trajectory and (len(durations) != len(trajectory)
+                           or len(windows) != len(trajectory)):
+            raise ValueError("every trajectory row needs its booking window")
+        extra = list(roots)
+        for row, duration, window in zip(trajectory, durations, windows):
+            _, _, before, after, move = row
+            extra.append(before)
+            extra.append(after)
+            extra.extend(self._placement_states(
+                before, duration, window[0], window[1]))
+            extra.append(self._drop_state(before, duration))
+            if move is not None:
+                _, _, _, busy = move
+                previous = (before[0], busy, before[2], before[3])
+                extra.append(previous)
+                extra.extend(self._placement_states(
+                    previous, duration, window[0], window[1]))
+        states = self._closure(tuple(extra))
+        values = self._table_values(states)
+        return BellmanTable(
+            self.catalogue, self.profile, self.window, self.step,
+            self.window_mode, roots[0], values[roots[0]],
+            tuple(sorted(values.items())),
+            tuple((index, action, before, after, values[after], move)
+                  for index, action, before, after, move in trajectory))
+
     def play(self, bookings: tuple[tuple[int, int, int], ...],
              order: tuple[int, ...]) -> tuple[OnlineSchedule, tuple]:
         """Replay one exact arrival order under the minimax desk rule."""
@@ -269,7 +396,8 @@ class _Game:
 
     def migration_play(self, bookings: tuple[tuple[int, int, int], ...],
                        order: tuple[int, ...],
-                       protect: bool = False) -> OnlineSchedule:
+                       protect: bool = False,
+                       trace: list | None = None) -> OnlineSchedule:
         """Replay one order under the minimax rule plus one causal move.
 
         The desk follows :meth:`play` exactly -- every arrival is placed by its
@@ -304,8 +432,11 @@ class _Game:
             () for _ in bookings]
         for index in checked:
             duration, a, b = bookings[index]
+            before_state = (remaining, busy, served, counts)
+            move = None
             found = self.children(remaining, busy, served, counts, duration,
                                   a, b)
+            migrated = False
             if not found:
                 moved = self._migration(bookings, placed, starts, stations,
                                         busy, remaining, served, counts,
@@ -317,6 +448,8 @@ class _Game:
                     drop_value = self._dp(remaining - 1, busy, served,
                                           tuple(next_counts))
                     if max(row[0] for row in candidate) >= drop_value:
+                        move = (other, stations[other], destination,
+                                tuple(moved_busy))
                         busy = moved_busy
                         found = candidate
                         stations[other] = destination
@@ -326,6 +459,7 @@ class _Game:
                                             moved_start + moved_duration,
                                             destination),)
                         migrations += 1
+                        migrated = True
             if found:
                 _, place, busy, counts, cycle = max(
                     found, key=lambda row: row[0])
@@ -341,6 +475,15 @@ class _Game:
                 next_counts = list(counts)
                 next_counts[self.index[duration]] += 1
                 counts = tuple(next_counts)
+            if trace is not None:
+                if migrated:
+                    action = "migra"
+                elif found:
+                    action = "coloca"
+                else:
+                    action = "descarta"
+                trace.append((index, action, before_state,
+                              (remaining - 1, busy, served, counts), move))
             remaining -= 1
         policy = ("migracion_minimo_peor_caso" if protect
                   else "reasignacion_minima")
@@ -492,6 +635,82 @@ class MinimaxGame:
             "orden": list(self.order),
             "minutos_en_linea": self.served,
             "minutos_offline": self.offline,
+        }
+
+
+def _state_json(state: tuple) -> list:
+    """A state as ``[restantes, ocupado, servidos, cuentas]``, all integers."""
+    remaining, busy, served, counts = state
+    return [
+        int(remaining),
+        [[[int(start), int(end)] for start, end in spans] for spans in busy],
+        int(served),
+        [int(count) for count in counts],
+    ]
+
+
+@dataclass(frozen=True)
+class BellmanTable:
+    """The exact potentials ``V(s)`` over the reachable states of one game.
+
+    Every row is a state and its value.  The value satisfies the Bellman
+    equation locally -- terminal states by the offline optimum of the realised
+    multiset, the rest by ``min_d max_a V(child)`` -- so an independent reader
+    can certify the table in ``O(|S||A|)`` without running the dynamic program.
+    ``trajectory`` also records the executed arrival path, so the same reader
+    can check that every step the desk took used one of those potentials.
+    """
+
+    catalogue: tuple[int, ...]
+    profile: tuple[tuple[int, ...], ...]
+    window: int
+    step: int
+    window_mode: str
+    root: tuple
+    value: Fraction
+    states: tuple[tuple[tuple, Fraction], ...]
+    trajectory: tuple[tuple[int, str, tuple, tuple, Fraction, object], ...]
+
+    def as_dict(self) -> dict[str, object]:
+        def fraction(value: Fraction) -> str:
+            return f"{value.numerator}/{value.denominator}"
+
+        def move_json(move: object) -> object:
+            if move is None:
+                return None
+            other, origin, destination, busy = move
+            return {
+                "otro": int(other),
+                "origen": int(origin),
+                "destino": int(destination),
+                "previo": [[[int(start), int(end)] for start, end in spans]
+                           for spans in busy],
+            }
+
+        return {
+            "politica": MINIMAX_POLICY,
+            "catalogo": list(self.catalogue),
+            "perfil": [list(station) for station in self.profile],
+            "ventana": self.window,
+            "paso": self.step,
+            "modo_ventanas": self.window_mode,
+            "raiz": _state_json(self.root),
+            "valor_raiz": fraction(self.value),
+            "estados": [
+                {"estado": _state_json(state), "valor": fraction(value)}
+                for state, value in self.states
+            ],
+            "trayectoria": [
+                {
+                    "cita": index,
+                    "accion": action,
+                    "antes": _state_json(before),
+                    "despues": _state_json(after),
+                    "valor": fraction(value),
+                    "movimiento": move_json(move),
+                }
+                for index, action, before, after, value, move in self.trajectory
+            ],
         }
 
 
@@ -2190,7 +2409,8 @@ def minimo_peor_caso_migracion(
         window: int, step: int,
         bookings, order: tuple[int, ...] | list[int] | None = None,
         window_mode: str = "ajustada",
-        protect: bool = False) -> OnlineSchedule:
+        protect: bool = False,
+        trace: list | None = None) -> OnlineSchedule:
     """The minimax desk rule with one causal reassignment per blocked arrival.
 
     This is the H_ELQ_12b policy.  It starts from the exact worst-case rule of
@@ -2214,4 +2434,299 @@ def minimo_peor_caso_migracion(
     checked_order = (tuple(range(len(trips))) if order is None
                      else _check_order(order, len(trips)))
     game = _Game(known, transition, checked[0], window, step, window_mode)
-    return game.migration_play(trips, checked_order, protect)
+    return game.migration_play(trips, checked_order, protect, trace)
+
+
+def minimo_peor_caso_migracion_tabla(
+        catalogue: tuple[int, ...] | list[int], transition: int,
+        profile: tuple[tuple[int, ...], ...] | list[tuple[int, ...]],
+        window: int, step: int,
+        bookings, order: tuple[int, ...] | list[int] | None = None,
+        window_mode: str = "ajustada",
+        protect: bool = False) -> tuple[OnlineSchedule, "BellmanTable"]:
+    """The migration rule plus the Bellman table that certifies its values.
+
+    The schedule is exactly :func:`minimo_peor_caso_migracion`; the table is
+    built from the same game and the recorded trajectory, so a reader can check
+    every potential the rule used without re-running the dynamic program.
+    """
+    known, checked = _checked(catalogue, transition, (profile,))
+    _check_window(window)
+    _check_positive(step, "step")
+    if window_mode not in ("holgada", "ajustada"):
+        raise ValueError(f"unknown window mode {window_mode!r}")
+    trips = tuple((int(duration), int(a), int(b))
+                  for duration, a, b in bookings)
+    if not trips:
+        raise ValueError("at least one booking is required")
+    checked_order = (tuple(range(len(trips))) if order is None
+                     else _check_order(order, len(trips)))
+    trace: list = []
+    game = _Game(known, transition, checked[0], window, step, window_mode)
+    schedule = game.migration_play(trips, checked_order, protect, trace)
+    root = (len(trips), game.empty, 0, game.zero)
+    table = game.bellman(
+        (root,), tuple(trace),
+        tuple(trips[row[0]][0] for row in trace),
+        tuple((trips[row[0]][1], trips[row[0]][2]) for row in trace))
+    return schedule, table
+
+
+def _state_from_json(raw) -> tuple:
+    """Read ``[restantes, ocupado, servidos, cuentas]`` back into a state."""
+    if not isinstance(raw, (list, tuple)) or len(raw) != 4:
+        raise ValueError("a state is [remaining, busy, served, counts]")
+    remaining, busy, served, counts = raw
+    if not isinstance(remaining, int) or isinstance(remaining, bool):
+        raise ValueError("remaining must be an integer")
+    if not isinstance(served, int) or isinstance(served, bool):
+        raise ValueError("served must be an integer")
+    if not isinstance(busy, (list, tuple)) or not isinstance(counts, (list, tuple)):
+        raise ValueError("busy is a list of stations and counts a list")
+    spans = []
+    for station in busy:
+        if not isinstance(station, (list, tuple)):
+            raise ValueError("every station carries a list of spans")
+        local = []
+        for span in station:
+            if not isinstance(span, (list, tuple)) or len(span) != 2:
+                raise ValueError("a span is [start, end]")
+            start, end = span
+            if (not isinstance(start, int) or isinstance(start, bool)
+                    or not isinstance(end, int) or isinstance(end, bool)):
+                raise ValueError("span bounds must be integers")
+            if start < 0 or end <= start:
+                raise ValueError("a span must satisfy 0 <= start < end")
+            local.append((start, end))
+        if tuple(sorted(local)) != tuple(local):
+            raise ValueError("spans of a station must be sorted")
+        if len(set(local)) != len(local):
+            raise ValueError("a station cannot carry the same span twice")
+        spans.append(tuple(local))
+    if any(not isinstance(count, int) or isinstance(count, bool) or count < 0
+           for count in counts):
+        raise ValueError("counts must be non-negative integers")
+    return (remaining, tuple(spans), served, tuple(counts))
+
+
+def _fraction_from_text(raw) -> Fraction:
+    if not isinstance(raw, str) or raw.count("/") != 1:
+        raise ValueError(f"a value is n/d, got {raw!r}")
+    numerator, denominator = raw.split("/")
+    if (not numerator.lstrip("-").isdigit() or not denominator.isdigit()
+            or int(denominator) <= 0):
+        raise ValueError(f"a value is n/d with d > 0, got {raw!r}")
+    value = Fraction(int(numerator), int(denominator))
+    if f"{value.numerator}/{value.denominator}" != raw:
+        raise ValueError(f"the value {raw!r} is not in lowest terms")
+    return value
+
+
+def verify_bellman_certificate(certificate: dict, catalogue,
+                               transition: int, profile, window: int,
+                               step: int, window_mode: str, bookings,
+                               order, protect: bool = False,
+                               served: int | None = None) -> int:
+    """Check a Bellman certificate in ``O(|S||A|)`` without solving the game.
+
+    The table is read from the certificate, never from :meth:`_Game.value`.
+    Every state must satisfy its local Bellman equation, every child of every
+    state and of every executed step must be in the table, the root value must
+    be the table's, and each step of the recorded trajectory must use an
+    action that attains the maximum of its own candidate set.  A migration step
+    must relocate exactly one service and must not lose value against dropping
+    the arrival, and the protected rule must also preserve placeability.
+    Raises ``ValueError`` on the first broken equation; returns ``0``.
+    """
+    known, checked = _checked(catalogue, transition, (profile,))
+    _check_window(window)
+    _check_positive(step, "step")
+    if window_mode not in ("holgada", "ajustada"):
+        raise ValueError(f"unknown window mode {window_mode!r}")
+    trips = tuple((int(duration), int(a), int(b))
+                  for duration, a, b in bookings)
+    effective = tuple(sorted(
+        {duration for station in checked[0] for duration in station}
+        | {duration for duration, _, _ in trips}))
+    if not set(effective) <= set(known):
+        raise ValueError("a booking duration is outside the catalogue")
+    declared = known
+    checked_order = _check_order(order, len(trips))
+    if not isinstance(certificate, dict):
+        raise ValueError("the certificate is a JSON object")
+    if certificate.get("politica") != MINIMAX_POLICY:
+        raise ValueError("the certificate is not a minimax table")
+    announced = certificate.get("catalogo", ())
+    if not isinstance(announced, (list, tuple)) or not announced:
+        raise ValueError("the certificate carries no catalogue")
+    if (any(not isinstance(item, int) or isinstance(item, bool)
+            for item in announced)
+            or tuple(sorted(set(announced))) != tuple(announced)):
+        raise ValueError("the certificate catalogue is not sorted integers")
+    if (not set(effective) <= set(announced)
+            or not set(announced) <= set(declared)):
+        raise ValueError("the certificate catalogue is not the model's")
+    known, checked = _checked(announced, transition, (profile,))
+    if (tuple(tuple(station) for station in certificate.get("perfil", ()))
+            != checked[0]):
+        raise ValueError("the certificate profile is not the model's")
+    for field, expected in (("ventana", window), ("paso", step),
+                            ("modo_ventanas", window_mode)):
+        if certificate.get(field) != expected:
+            raise ValueError(f"the certificate {field} is not the model's")
+    rows = certificate.get("estados")
+    if not isinstance(rows, list) or not rows:
+        raise ValueError("the certificate carries no states")
+    values: dict[tuple, Fraction] = {}
+    for row in rows:
+        if not isinstance(row, dict) or "estado" not in row or "valor" not in row:
+            raise ValueError("a row is {estado, valor}")
+        state = _state_from_json(row["estado"])
+        if state in values:
+            raise ValueError("the same state appears twice")
+        if state[0] < 0 or state[0] > len(trips) or len(state[3]) != len(known):
+            raise ValueError("a state is outside the announced size")
+        values[state] = _fraction_from_text(row["valor"])
+    game = _Game(known, transition, checked[0], window, step, window_mode)
+    root = (len(trips), game.empty, 0, game.zero)
+    if _state_from_json(certificate.get("raiz")) != root:
+        raise ValueError("the certificate root is not the empty game")
+    if (_fraction_from_text(certificate.get("valor_raiz"))
+            != values.get(root)):
+        raise ValueError("the root value is not the table's root row")
+    for state in values:
+        remaining, busy, servered, counts = state
+        if remaining == 0:
+            denominator = game.offline(counts)
+            expected = (Fraction(servered, denominator) if denominator
+                        else Fraction(1, 1))
+            if values[state] != expected:
+                raise ValueError("a terminal state is not the offline optimum")
+            continue
+        worst = None
+        for duration in known:
+            if game.bounds[duration] < 0:
+                continue
+            children = game._placement_states(
+                state, duration, 0, game.bounds[duration])
+            if children:
+                for child in children:
+                    if child not in values:
+                        raise ValueError("the table is not closed under a child")
+                value = max(values[child] for child in children)
+            else:
+                dropped = game._drop_state(state, duration)
+                if dropped not in values:
+                    raise ValueError("the table is not closed under a drop")
+                value = values[dropped]
+            if worst is None or value < worst:
+                worst = value
+        expected = Fraction(1, 1) if worst is None else worst
+        if values[state] != expected:
+            raise ValueError("a state does not satisfy the Bellman equation")
+    trajectory = certificate.get("trayectoria")
+    if not isinstance(trajectory, list) or len(trajectory) != len(trips):
+        raise ValueError("the trajectory does not cover every arrival")
+    previous = root
+    for position, row in enumerate(trajectory):
+        if not isinstance(row, dict):
+            raise ValueError("a trajectory row is an object")
+        index = row.get("cita")
+        if index != checked_order[position]:
+            raise ValueError("the trajectory does not follow the arrival order")
+        before = _state_from_json(row.get("antes"))
+        after = _state_from_json(row.get("despues"))
+        if before != previous:
+            raise ValueError("the trajectory is not a chain")
+        if before not in values or after not in values:
+            raise ValueError("a trajectory state is outside the table")
+        value = _fraction_from_text(row.get("valor"))
+        if value != values[after]:
+            raise ValueError("a recorded potential is not the table's")
+        duration, a, b = trips[index]
+        action = row.get("accion")
+        children = game._placement_states(before, duration, a, b)
+        if action == "coloca":
+            if not children or after not in children:
+                raise ValueError("a placement is not a child of its state")
+            if value != max(values[child] for child in children):
+                raise ValueError("a placement does not attain its maximum")
+            if row.get("movimiento") is not None:
+                raise ValueError("a placement carries no move")
+        elif action == "descarta":
+            if children:
+                raise ValueError("a dropped arrival still fits")
+            dropped = game._drop_state(before, duration)
+            if after != dropped or value != values[dropped]:
+                raise ValueError("a drop does not reach the dropped state")
+            if row.get("movimiento") is not None:
+                raise ValueError("a drop carries no move")
+        elif action == "migra":
+            move = row.get("movimiento")
+            if not isinstance(move, dict):
+                raise ValueError("a migration carries its move")
+            other = move.get("otro")
+            origin = move.get("origen")
+            destination = move.get("destino")
+            if any(not isinstance(item, int) or isinstance(item, bool)
+                   for item in (other, origin, destination)):
+                raise ValueError("the move fields are integers")
+            if not 0 <= other < len(trips) or other == index:
+                raise ValueError("the move points outside the placed bookings")
+            if origin == destination:
+                raise ValueError("a service cannot move to its own station")
+            if trips[other][0] not in checked[0][destination]:
+                raise ValueError("the destination does not offer the service")
+            compatible = [station for station, offered in enumerate(checked[0])
+                          if duration in offered]
+            if compatible != [origin]:
+                raise ValueError("the move does not free an exclusive station")
+            busy = _state_from_json(
+                [before[0], move["previo"], before[2], before[3]])[1]
+            before_busy = before[1]
+            if any(busy[station] != before_busy[station]
+                   for station in range(len(before_busy))
+                   if station not in (origin, destination)):
+                raise ValueError("the move touches an unrelated station")
+            removed = [span for span in before_busy[origin]
+                       if span not in busy[origin]]
+            added = [span for span in busy[origin]
+                     if span not in before_busy[origin]]
+            if len(removed) != 1 or added:
+                raise ValueError("the move must take exactly one span")
+            span = removed[0]
+            if span not in before_busy[origin]:
+                raise ValueError("the moved span was not placed")
+            if span[1] - span[0] != trips[other][0] + transition:
+                raise ValueError("the moved span is not the service's cycle")
+            gained = [item for item in busy[destination]
+                      if item not in before_busy[destination]]
+            lost = [item for item in before_busy[destination]
+                    if item not in busy[destination]]
+            if gained != [span] or lost:
+                raise ValueError("the move must add exactly the same span")
+            previous_state = (before[0], busy, before[2], before[3])
+            candidates = game._placement_states(previous_state, duration, a, b)
+            if not candidates or after not in candidates:
+                raise ValueError("a migrated placement is not a candidate")
+            if value != max(values[child] for child in candidates):
+                raise ValueError("a migrated placement does not attain its max")
+            dropped = game._drop_state(before, duration)
+            if dropped not in values:
+                raise ValueError("the drop after a migration is not tabulated")
+            if value < values[dropped]:
+                raise ValueError("a migration loses value against dropping")
+            if protect and before[0] > 1:
+                if not _Game._protects(game._placeability(after[1]),
+                                       game._placeability(before_busy)):
+                    raise ValueError("a protected migration spends capacity")
+        else:
+            raise ValueError(f"unknown action {action!r}")
+        previous = after
+    if previous[0] != 0:
+        raise ValueError("the trajectory does not consume every arrival")
+    if previous[3] and sum(previous[3]) != len(trips):
+        raise ValueError("the trajectory loses a booking count")
+    if served is not None and previous[2] != served:
+        raise ValueError("the trajectory served minutes are not the schedule's")
+    return 0
