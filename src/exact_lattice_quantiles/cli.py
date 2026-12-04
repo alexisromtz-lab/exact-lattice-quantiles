@@ -44,6 +44,11 @@ from .parallel import (first_strict_window, parallel_adjudicate,
                        parallel_sweep, verify_parallel_receipt_text)
 from .demand import (bin_pack_optimum, demand_census, demand_receipt_text,
                      demand_sweep, verify_demand_receipt_text)
+from .sequence import (autonomous_verifier_text, cancellation_residual,
+                       diagnostic_package, diagnostic_receipt_text,
+                       schedule_oracle, schedule_optimum, sequence_sweep,
+                       verify_diagnostic_receipt_text,
+                       write_diagnostic_package)
 from .lattice import (TABLE_BUDGET, MaskTableTooLarge, carriers, cell_widths,
                       grids, mask_table, median_oracle_census, period_of,
                       universe)
@@ -1604,6 +1609,55 @@ def _self_test() -> int:
           (demand_census_all.pure_gap_cases > 0,
            demand_census_all.shared_cases > 0,
            demand_census_all.discrepancies), (True, True, 0))
+    witness = schedule_optimum((100, 100, 100), ((0, 0), (0, 0), (0, 0)),
+                               2, 250)
+    check("three bookings at the opening minute keep only two",
+          (witness, bin_pack_optimum((100, 100, 100), 2, 250)), ((200, 2),
+                                                                 (300, 3)))
+    check("the appointment optimum is the exhaustive oracle",
+          schedule_oracle((100, 100, 100), ((0, 0), (0, 0), (0, 0)), 2, 250),
+          witness)
+    check("the same demand staggered has no loss at all",
+          schedule_optimum((100, 100, 100), ((0, 0), (70, 70), (140, 140)),
+                           2, 250), (300, 3))
+    check("the loss is the appointment window, exact in minutes",
+          bin_pack_optimum((100,) * 5, 2, 300)[0]
+          - schedule_optimum((100,) * 5, ((0, 0),) * 5, 2, 300)[0], 300)
+    early = cancellation_residual((30, 45, 60, 90), 10, 250, 211)
+    check("39 minutes recover nothing at cycles of 40",
+          (early.horizon, early.recoverable, early.unrecoverable), (39, 0, 39))
+    check("a whole cycle is absorbed",
+          cancellation_residual((30, 45, 60, 90), 10, 250, 210).absorbed, True)
+    diagnostic = diagnostic_receipt_text(
+        (30, 45, 60, 90), 10, 2, 250, (90, 90, 90),
+        ((0, 0), (0, 0), (0, 0)), 170, "consulta")
+    check("the capacity receipt reproduces from its own model",
+          verify_diagnostic_receipt_text(diagnostic), 0)
+    check("the standalone verifier is one page and imports no package",
+          (len(autonomous_verifier_text().splitlines()) < 180,
+           "exact_lattice_quantiles" in autonomous_verifier_text()),
+          (True, False))
+    import subprocess
+    import tempfile
+    from pathlib import Path
+
+    with tempfile.TemporaryDirectory() as directory:
+        write_diagnostic_package(
+            directory,
+            diagnostic_package((30, 45, 60, 90), 10, 2, 250, (90, 90, 90),
+                               ((0, 0), (0, 0), (0, 0)), 170, "consulta"))
+        receipt = Path(directory) / "recibo_capacidad.json"
+        verifier = Path(directory) / "verificar_capacidad_autonomo.py"
+        command = [sys.executable, "-B", str(verifier), str(receipt)]
+        accepted = subprocess.run(command, capture_output=True)
+        check("the standalone verifier accepts its own package",
+              accepted.returncode, 0)
+        receipt.write_text(
+            receipt.read_text(encoding="utf-8").replace(
+                '"estaciones":2', '"estaciones":3'), encoding="utf-8")
+        refused = subprocess.run(command, capture_output=True)
+        check("one changed byte makes the standalone verifier refuse",
+              refused.returncode, 1)
     return RC_OK if ok else RC_ABOVE_CEILING
 
 
@@ -1915,11 +1969,110 @@ def _print_demand_sweep(catalogue: tuple[int, ...], transition: int,
 
 def _print_demand_receipt(catalogue: tuple[int, ...], transition: int,
                           stations: int, window: int,
-                          demand: tuple[int, ...], name: str) -> int:
-    """The one-line per-demand receipt, with its digest."""
-    print(demand_receipt_text(catalogue, transition, stations, window, demand,
-                              name))
+                          demand: tuple[int, ...], name: str,
+                          windows: tuple[tuple[int, int], ...] | None = None,
+                          cancel_at: int = 0,
+                          package: bool = False,
+                          output_dir: str | None = None) -> int:
+    """The one-line per-demand receipt, or the three-file diagnostic package.
+
+    Without ``package`` this is exactly H_ELQ_4's receipt.  With it the receipt
+    grows appointments and a cancellation, and the command writes the receipt,
+    the standalone verifier and the one-page sheet.
+    """
+    if not package:
+        if windows is not None:
+            raise ValueError("--ventanas needs --paquete-diagnostico")
+        print(demand_receipt_text(catalogue, transition, stations, window,
+                                  demand, name))
+        return RC_OK
+    if output_dir is None:
+        raise ValueError("--paquete-diagnostico needs --salida-dir")
+    if windows is None:
+        raise ValueError("--paquete-diagnostico needs --ventanas, one a:b per "
+                         "booking")
+    if len(windows) != len(demand):
+        raise ValueError(f"{len(demand)} bookings but {len(windows)} windows")
+    files = diagnostic_package(catalogue, transition, stations, window, demand,
+                               windows, cancel_at, name)
+    for path in write_diagnostic_package(output_dir, files):
+        print(path)
     return RC_OK
+
+
+def _print_sequence_sweep(catalogue: tuple[int, ...], transition: int,
+                          stations: tuple[int, ...], first: int, last: int,
+                          step: int, max_items: int, oracle_items: int,
+                          as_json: bool) -> int:
+    """Every multiset under every appointment profile, against the oracle."""
+    result = sequence_sweep(catalogue, transition, stations, first, last, step,
+                            max_items, oracle_items)
+    if as_json:
+        print(canonical(result.as_dict()))
+        return RC_OK if result.verdict == "CONFIRMADA" else RC_REFUTED
+    print(f"catalogue {','.join(str(d) for d in sorted(set(catalogue)))}"
+          f"  transition {transition}"
+          f"  stations {','.join(str(m) for m in stations)}"
+          f"  windows {first}..{last} step {step}"
+          f"  up to {max_items} bookings")
+    print(f"  cases                      {result.cases}")
+    print(f"  cases with a loss          {result.loss_cases}")
+    print(f"  cases against the oracle   {result.oracle_cases}")
+    print(f"  lost minutes               {result.lost_minutes}"
+          f"  of {result.requested_minutes} requested in loss cases"
+          f"  ({result.fraction.numerator}/{result.fraction.denominator})")
+    print(f"  discrepancies              {result.discrepancies}")
+
+    def witness_text(bookings: tuple[tuple[int, int, int], ...]) -> str:
+        return " ".join(f"{duration}@[{a},{b}]"
+                        for duration, a, b in bookings)
+
+    bookings, m, window, loss = result.minimal_witness
+    print(f"  minimal witness            {witness_text(bookings)}"
+          f"  stations {m}  window {window}  {loss} min")
+    bookings, m, window, loss = result.best_loss
+    print(f"  largest loss               {witness_text(bookings)}"
+          f"  stations {m}  window {window}  {loss} min")
+    print(f"  VERDICT                    {result.verdict}")
+    return RC_OK if result.verdict == "CONFIRMADA" else RC_REFUTED
+
+
+def _print_diagnostic_verify(path: str) -> int:
+    """Recompute a capacity receipt from its own model."""
+    if path == "-":
+        text = sys.stdin.read()
+    else:
+        try:
+            with open(path, "r", encoding="utf-8") as handle:
+                text = handle.read()
+        except OSError as exc:
+            print(f"NO_MEDIDO: {exc}")
+            return RC_NO_MEDIDO
+    try:
+        verify_diagnostic_receipt_text(text.strip())
+    except AmbiguousReceipt as exc:
+        print(f"FALLA  el recibo no reproduce: {exc}")
+        return RC_REFUTED
+    print("ok     el recibo de capacidad reproduce su modelo y su sha256")
+    return RC_OK
+
+
+def _window_list(text: str) -> tuple[tuple[int, int], ...]:
+    """``a:b,a:b`` -- one appointment per booking, refused by name otherwise."""
+    pairs = [part.strip() for part in text.split(",") if part.strip()]
+    windows: list[tuple[int, int]] = []
+    for pair in pairs:
+        pieces = pair.split(":")
+        if len(pieces) != 2:
+            raise ValueError(f"a window is a:b, got {pair!r}")
+        try:
+            a, b = (int(piece) for piece in pieces)
+        except ValueError as exc:
+            raise ValueError(f"a window is a:b, got {pair!r}") from exc
+        windows.append((a, b))
+    if not windows:
+        raise ValueError("the window list is empty")
+    return tuple(windows)
 
 
 def _print_demand_verify(path: str) -> int:
@@ -2294,6 +2447,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_demand_receipt.add_argument("--nombre", default="diagnostico",
                                   help="free label carried by the receipt and"
                                        " pinned by its digest")
+    p_demand_receipt.add_argument(
+        "--ventanas", default=None,
+        help="one a:b appointment per booking, required by the package")
+    p_demand_receipt.add_argument("--cancelacion", type=int, default=0,
+                                  help="minute a booking is cancelled, for the"
+                                       " package's residual")
+    p_demand_receipt.add_argument("--paquete-diagnostico", action="store_true",
+                                  help="write the receipt, the standalone"
+                                       " verifier and the one-page sheet")
+    p_demand_receipt.add_argument("--salida-dir", default=None,
+                                  help="directory the diagnostic package is"
+                                       " written to")
 
     p_demand_verify = sub.add_parser(
         "demand-verify",
@@ -2301,6 +2466,30 @@ def build_parser() -> argparse.ArgumentParser:
              " reproduces field by field and by digest")
     p_demand_verify.add_argument("receipt",
                                  help="path to the receipt, or - for stdin")
+
+    p_sequence_sweep = sub.add_parser(
+        "sequence-sweep",
+        help="every multiset under hard appointment windows, against an"
+             " exhaustive oracle")
+    p_sequence_sweep.add_argument("--durations", required=True)
+    p_sequence_sweep.add_argument("--transition", type=int, default=10)
+    p_sequence_sweep.add_argument("--stations", default="2,3")
+    p_sequence_sweep.add_argument("--first", type=int, default=240)
+    p_sequence_sweep.add_argument("--last", type=int, default=360)
+    p_sequence_sweep.add_argument("--step", type=int, default=60)
+    p_sequence_sweep.add_argument("--max-items", type=int, default=5)
+    p_sequence_sweep.add_argument(
+        "--oracle-items", type=int, default=4,
+        help="largest demand the oracle enumerates")
+    p_sequence_sweep.add_argument("--json", action="store_true")
+
+    p_diagnostic_verify = sub.add_parser(
+        "diagnostic-verify",
+        help="recompute the diagnostic receipt from its own model; rc 0 iff"
+             " it reproduces field by field and by digest")
+    p_diagnostic_verify.add_argument("receipt",
+                                     help="path to the receipt, or - for stdin")
+
     return parser
 
 
@@ -2665,10 +2854,23 @@ def main(argv: list[str] | None = None) -> int:
             chosen = _int_list(args.stations)
             if len(chosen) != 1:
                 raise ValueError("a receipt names exactly one station count")
+            windows = (_window_list(args.ventanas)
+                       if args.ventanas is not None else None)
             return _print_demand_receipt(_int_list(args.durations),
                                          args.transition, chosen[0],
                                          args.window, _int_list(args.demanda),
-                                         args.nombre)
+                                         args.nombre, windows,
+                                         args.cancelacion,
+                                         args.paquete_diagnostico,
+                                         args.salida_dir)
+        if args.command == "sequence-sweep":
+            return _print_sequence_sweep(_int_list(args.durations),
+                                         args.transition,
+                                         _int_list(args.stations), args.first,
+                                         args.last, args.step, args.max_items,
+                                         args.oracle_items, args.json)
+        if args.command == "diagnostic-verify":
+            return _print_diagnostic_verify(args.receipt)
         if args.command == "demand-verify":
             return _print_demand_verify(args.receipt)
     except MaskTableTooLarge as exc:

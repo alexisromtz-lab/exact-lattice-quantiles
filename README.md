@@ -2286,6 +2286,110 @@ ok     el recibo de demanda reproduce su modelo y su sha256
 it is still refused, and the arithmetic carries no float. The free label
 `--nombre` is pinned by the digest but never enters a calculation.
 
+## When the appointment has a time
+
+The two mechanisms above keep one grant of the product law: a booking may sit
+anywhere in a window of width `W`, and the packing optimizer decides the order
+within a station. A real calendar grants that one even less often. A booking has
+an appointment, `a <= start <= b`, and on one station the booking with the
+earlier deadline often has to go first: the schedule is a permutation of
+bookings over stations, not a set of loads. Forcing the start into its interval
+can only remove schedules, so the commutative packing optimum is an upper bound
+and the gap is exact in integer minutes:
+
+```
+loss = empaquetado - agenda_con_ventanas >= 0
+```
+
+**A witness.** Three 90-minute services with ten minutes of turnover, all booked
+for the opening minute, on two stations of 250 minutes. The packing optimum keeps
+all three -- `200 + 100` in the two bins -- and the appointments keep two,
+because only two stations are free at minute zero. The loss is 100 minutes,
+`1/3` of the requested cycles. The same three bookings at 0, 70 and 140 minutes
+have no loss at all: the loss belongs to the appointments, not to the demand.
+
+The decision procedure is a Pareto front over `(served mask, sorted station end
+times)`: a state dominates another when it is no later on every station, and
+starting as early as possible is optimal for a fixed order. The oracle is a
+different program -- every subset, every permutation, every composition of the
+bookings into station blocks -- so a wrong dominance rule is reported rather
+than repeated.
+
+**A cancellation.** When a booking is cancelled at `t0`, the station is free for
+the remaining horizon `L = W - t0`. What can still be sold is the largest
+reachable total of `S = <C>` at most `L`; the rest is unrecoverable granularity:
+
+```
+residual = L - max_upto(L),        0 <= residual <= L
+```
+
+and `residual = 0` exactly when `L` itself belongs to `S`. At `W = 250` with
+cycles `{40, 55, 70, 100}`, a cancellation at minute 211 leaves 39 minutes and
+recovers none of them: all 39 are unrecoverable. A cancellation at minute 210
+leaves 40, which is a cycle, and recovers every minute of it.
+
+The census runs every multiset of the catalogue up to five bookings, at two and
+three stations, under every deterministic appointment profile -- loose, opening
+minute, staggered and reversed -- and compares the Pareto front with the
+independent oracle:
+
+```
+$ PYTHONPATH=src python -m exact_lattice_quantiles.cli sequence-sweep \
+    --durations 30,45,60,90 --transition 10 --stations 2,3 \
+    --first 240 --last 360 --step 60 --max-items 5 --oracle-items 4
+catalogue 30,45,60,90  transition 10  stations 2,3  windows 240..360 step 60  up to 5 bookings
+  cases                      6520
+  cases with a loss          1411
+  cases against the oracle   3832
+  lost minutes               130155  of 447035 requested in loss cases  (26031/89407)
+  discrepancies              0
+  minimal witness            90@[0,0] 90@[0,0] 90@[0,0]  stations 2  window 240  100 min
+  largest loss               90@[0,0] 90@[0,0] 90@[0,0] 90@[0,0] 90@[0,0]  stations 2  window 300  300 min
+  VERDICT                    CONFIRMADA
+```
+
+The minimal witness is three bookings at the opening minute; the largest loss is
+five, all at minute zero on two stations of 300, where the appointment keeps only
+two cycles and 300 minutes disappear. Every loss is charged against the packing
+optimum, so no minute is counted twice.
+
+### A one-page diagnostic anyone can check
+
+`demand-receipt` keeps its H_ELQ_4 line unchanged. With
+`--paquete-diagnostico` it also writes three deterministic artifacts: the
+self-contained receipt, the one-page sheet, and a standalone verifier that
+imports only the standard library. The verifier recomputes every derived field
+from `modelo` -- the catalogue, the transition, the stations, the window, the
+bookings with their appointments and the cancellation time -- and checks the
+receipt's SHA-256. Nothing in the package is imported, so the check does not
+share the library's arithmetic:
+
+```
+$ PYTHONPATH=src python -m exact_lattice_quantiles.cli demand-receipt \
+    --durations 30,45,60,90 --transition 10 --stations 2 --window 250 \
+    --demanda 90,90,90 --ventanas 0:0,0:0,0:0 --cancelacion 170 \
+    --paquete-diagnostico --salida-dir diagnostico/
+diagnostico/HOJA_DIAGNOSTICO.md
+diagnostico/recibo_capacidad.json
+diagnostico/verificar_capacidad_autonomo.py
+$ python3 diagnostico/verificar_capacidad_autonomo.py \
+    diagnostico/recibo_capacidad.json
+ok     el recibo de capacidad reproduce su modelo y su sha256
+```
+
+`diagnostic-verify receipt.json` performs the same recomputation from inside
+the library; it shares the code it checks, so the standalone verifier is the
+independent reading and the shipped manifest is reproduced by both.
+
+The sheet is one page in Spanish, with minutes and exact fractions, no date and
+no path: two runs are byte-identical. It states the divisible bound (`500`), the
+exact packing (`300`), the appointment result (`200`), the loss (`100 = 1/3`)
+and the cancellation residual (`0/1`, absorbed). One changed byte makes the
+verifier exit 1; a derived field edited and re-hashed is refused as well. The
+shipped receipt
+[recibo_ventanas_20261203.json](src/exact_lattice_quantiles/manifests/recibo_ventanas_20261203.json)
+is the witness above and reproduces from its own model.
+
 ## Exactness
 
 Everything the library computes and returns is `int` or
@@ -2300,8 +2404,8 @@ located with `Fraction` and confirmed with `int`, floors included.
 ## Verification
 
 ```
-python -m unittest discover -s tests -t .     # 583 tests
-exact-lattice-quantiles --self-test           # 157 checks, RC 0
+python -m unittest discover -s tests -t .     # 628 tests
+exact-lattice-quantiles --self-test           # 167 checks, RC 0
 exact-lattice-quantiles median-oracle --max-period 6000    # 0 splits, RC 0
 exact-lattice-quantiles carrier-law --max-divisor 3000     # 245 gaps of 2999, RC 0
 exact-lattice-quantiles carrier-law --max-divisor 6000     # rungs 1..6, 2 names on the top, RC 0

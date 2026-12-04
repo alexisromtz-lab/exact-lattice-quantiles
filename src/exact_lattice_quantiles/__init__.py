@@ -52,6 +52,13 @@ from .demand import (DemandAdjudication, DemandCensus, bin_pack_feasible,
                      demand_sweep, divisible_totals, grid_optimum,
                      shared_turnover_feasible, shared_turnover_optimum,
                      verify_demand_receipt_text)
+from .sequence import (CancellationResidual, SequenceAdjudication,
+                       SequenceCensus, cancellation_residual,
+                       diagnostic_package, diagnostic_receipt_from_case,
+                       diagnostic_receipt_text, diagnostic_sheet,
+                       schedule_optimum, schedule_oracle, sequence_census,
+                       sequence_sweep, verify_diagnostic_receipt_text,
+                       window_families, write_diagnostic_package)
 from .ceiling import (Ceiling, InfeasibleAboveInstanceCeiling,
                       OddPeriodUnsupported, ceiling_by_product,
                       ceiling_by_scan, ceiling_census, instance_ceiling)
@@ -96,7 +103,7 @@ from .solve import (OK, PROBES_INSUFFICIENT, UNDERCOVERED,
                     InfeasibleWithinBudget, Schedule, ladder,
                     solve_lattice_schedule)
 
-__version__ = "0.31.0"
+__version__ = "0.32.0"
 
 __all__ = [
     "Ceiling",
@@ -258,4 +265,19 @@ __all__ = [
     "shared_turnover_feasible",
     "shared_turnover_optimum",
     "verify_demand_receipt_text",
+    "CancellationResidual",
+    "SequenceAdjudication",
+    "SequenceCensus",
+    "cancellation_residual",
+    "diagnostic_package",
+    "diagnostic_receipt_from_case",
+    "diagnostic_receipt_text",
+    "diagnostic_sheet",
+    "schedule_optimum",
+    "schedule_oracle",
+    "sequence_census",
+    "sequence_sweep",
+    "verify_diagnostic_receipt_text",
+    "window_families",
+    "write_diagnostic_package",
 ]
