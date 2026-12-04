@@ -2100,6 +2100,102 @@ from `catalogo`, `transicion` and `ventana`, so a field edited and re-hashed is
 still refused — the digest pins the bytes, the model pins the arithmetic. Every
 percentage travels as an exact `"num/den"` string; the receipt has no float.
 
+## m stations: the defect multiplies
+
+The next degree of freedom is `m` stations running side by side, each booking
+routed to whichever one is free. It sounds like the routing should create
+capacity that no single station can, and it does not: a booking occupies exactly
+one station, so every generator is `c * e_j`, a move that changes one coordinate
+and leaves the other `m - 1` untouched. The reachable per-station totals are
+therefore independent, the reachable profile set is the Cartesian product
+`S x ... x S`, and the maximum is `m * max_upto(W)`, attained by filling every
+station the same way. With `m` independent fixed grids the total is
+`m * uniform_max_upto(W)`, so the recovered minutes are exactly `m` times the
+one-station answer:
+
+```
+recovered(m) = m * (max_upto(W) - uniform_max_upto(W))
+```
+
+Adding identical stations multiplies the defect; it never cancels it. The
+simultaneity that routing really buys is a timeline fact — two bookings can
+share a wall-clock minute — not a total-capacity fact, and the totals are what a
+window sells. The boundary is the same integer test as in one dimension: all
+cycles multiples of the smallest, so no `m` can help. A range that merely ties
+is a short horizon, not a boundary, and the two are kept apart by name.
+
+```
+$ PYTHONPATH=src python -m exact_lattice_quantiles.cli stations \
+    --durations 30,45,60,90 --transition 10 --stations 2,3 --first 240 --last 720
+catalogue 30,45,60,90  transition 10  cycles 40,55,70,100  windows 240..720
+  --- 2 stations
+  coupled capacity        459840 min
+  independent capacity    450990 min
+  recovered               8850 min
+  windows improved        345/481
+  unsold (coupled)        1920 min  (2/481)
+  unsold (independent)    10770 min
+  DP disagreements        not checked above the oracle limit
+  boundary                no  (permanent, by cycles)
+  --- 3 stations
+  coupled capacity        689760 min
+  independent capacity    676485 min
+  recovered               13275 min
+  windows improved        345/481
+  unsold (coupled)        2880 min  (2/481)
+  unsold (independent)    16155 min
+  DP disagreements        not checked above the oracle limit
+  boundary                no  (permanent, by cycles)
+```
+
+`8850 = 2 * 4425` and `13275 = 3 * 4425`: the one-station receipt scaled
+exactly. The census over `U(180)` is run against an exact `m`-dimensional
+dynamic program that enumerates the profiles themselves, not the closed form:
+
+```
+$ PYTHONPATH=src python -m exact_lattice_quantiles.cli stations-sweep \
+    --period 180 --stations 2,3 --transitions 0,10,15 \
+    --first 0 --last 240 --max-size 12 --oracle-limit 12
+period 180  source carriers  stations 2,3  transitions 0,10,15  windows 0..240
+  catalogues                 24570
+  windows measured           5921370
+  windows against the DP     319410
+  DP disagreements           0
+  catalogues that improve    24186
+  catalogues tied in range   384  (of which horizon 0, unresolved 0)
+  boundary contradictions    0  (all-multiples catalogue that improved: must be 0)
+  recovered minutes          25014540 min
+  best case                  18,45  transition 10  stations 3  window 83  +81 min
+  VERDICT                    CONFIRMADA
+```
+
+The DP agrees with the product law on both the maximum total and the number of
+reachable profiles in all 319,410 windows it is run for. The best case is
+`81 = 3 * 27`, the one-station maximum multiplied by the station count, which is
+the scaling law in a single number. A catalogue like `{2, 45}` with ten minutes
+of turnover ties from `0` to `60` and starts improving at `67`; the sweep
+follows such cases past its range and reports `horizon`, so a short window is
+never mistaken for a permanent boundary.
+
+The multi-station receipt carries both dead-minute figures, the exact recovered
+fraction and the digest:
+
+```
+$ PYTHONPATH=src python -m exact_lattice_quantiles.cli stations-receipt \
+    --durations 30,45,60,90 --transition 10 --stations 2 --window 475
+{"acoplado":{"capacidad":950,"minutos_muertos":0}, ...,
+ "capacidad_recuperada_frac":"7/95","capacidad_recuperada_minutos":70,
+ "minutos_muertos_acoplado":0,"minutos_muertos_independiente":70, ...}
+$ PYTHONPATH=src python -m exact_lattice_quantiles.cli stations-verify receipt.json
+ok     el recibo multiestacion reproduce su modelo y su sha256
+```
+
+Two stations sell 950 of 950 minutes at `W = 475` while two fixed grids leave
+70 unsold; `70/950 = 7/95`. `stations-verify` recomputes the receipt from
+`catalogo`, `transicion`, `estaciones` and `ventana`, so editing a field and
+re-hashing the result is still refused, and a one-byte change to the digest is
+refused too.
+
 ## Exactness
 
 Everything the library computes and returns is `int` or
@@ -2114,8 +2210,8 @@ located with `Fraction` and confirmed with `int`, floors included.
 ## Verification
 
 ```
-python -m unittest discover -s tests -t .     # 520 tests
-exact-lattice-quantiles --self-test           # 136 checks, RC 0
+python -m unittest discover -s tests -t .     # 545 tests
+exact-lattice-quantiles --self-test           # 149 checks, RC 0
 exact-lattice-quantiles median-oracle --max-period 6000    # 0 splits, RC 0
 exact-lattice-quantiles carrier-law --max-divisor 3000     # 245 gaps of 2999, RC 0
 exact-lattice-quantiles carrier-law --max-divisor 6000     # rungs 1..6, 2 names on the top, RC 0

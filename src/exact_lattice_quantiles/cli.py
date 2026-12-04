@@ -39,6 +39,9 @@ from .capacity import (AmbiguousReceipt, adjudicate, apery, belongs, canonical,
                        cycles, gamma, max_upto, receipt_text, sweep,
                        tied_to_single_lattice, uniform_max_upto,
                        verify_receipt_text)
+from .parallel import (first_strict_window, parallel_adjudicate,
+                       parallel_receipt_from_catalogue, parallel_receipt_text,
+                       parallel_sweep, verify_parallel_receipt_text)
 from .lattice import (TABLE_BUDGET, MaskTableTooLarge, carriers, cell_widths,
                       grids, mask_table, median_oracle_census, period_of,
                       universe)
@@ -1554,6 +1557,23 @@ def _self_test() -> int:
     receipt = receipt_text((30, 45), 0, 83)
     check("the receipt reproduces from its own model",
           verify_receipt_text(receipt), 0)
+    stations = parallel_receipt_from_catalogue((30, 45, 60, 90), 10, 2, 475)
+    check("two stations recover 70 minutes at window 475",
+          stations["capacidad_recuperada_minutos"], 70)
+    check("the recovered share is the exact fraction 7/95",
+          stations["capacidad_recuperada_frac"], "7/95")
+    check("the multi-station DP agrees at every window it is run for",
+          parallel_sweep((30, 45), 0, 2, 0, 60).discrepancies, 0)
+    check("a single lattice ties for every station count",
+          (parallel_sweep((30, 60), 0, 3, 0, 240).strict,
+           parallel_sweep((30, 60), 0, 3, 0, 240).globally_tied),
+          (0, True))
+    check("a short range is a horizon, not a boundary",
+          (parallel_sweep((2, 45), 10, 2, 0, 60).globally_tied,
+           first_strict_window((2, 45), 10, 0, 200)), (False, 67))
+    check("the multi-station receipt reproduces from its own model",
+          verify_parallel_receipt_text(
+              parallel_receipt_text((30, 45, 60, 90), 10, 2, 475)), 0)
     return RC_OK if ok else RC_ABOVE_CEILING
 
 
@@ -1652,6 +1672,110 @@ def _print_capacity_verify(path: str) -> int:
         print(f"FALLA  el recibo no reproduce: {exc}")
         return RC_REFUTED
     print("ok     el recibo reproduce su modelo campo por campo y su sha256")
+    return RC_OK
+
+
+def _print_stations(catalogue: tuple[int, ...], transition: int,
+                    stations: tuple[int, ...], first: int, last: int,
+                    as_json: bool) -> int:
+    """One catalogue over a range of windows, for every station count."""
+    censuses = [parallel_sweep(catalogue, transition, m, first, last)
+                for m in stations]
+    bad = sum(c.discrepancies for c in censuses)
+    if as_json:
+        print(canonical({"catalogo": sorted(set(catalogue)),
+                         "transicion": transition,
+                         "ventanas": [first, last],
+                         "censos": [c.as_dict() for c in censuses]}))
+        return RC_OK if not bad else RC_REFUTED
+    cycle_list = cycles(catalogue, transition)
+    print(f"catalogue {','.join(str(d) for d in sorted(set(catalogue)))}"
+          f"  transition {transition}"
+          f"  cycles {','.join(str(c) for c in cycle_list)}"
+          f"  windows {first}..{last}")
+    for census in censuses:
+        print(f"  --- {census.stations} stations")
+        print(f"  coupled capacity        {census.minutes_coupled} min")
+        print(f"  independent capacity    {census.minutes_independent} min")
+        print(f"  recovered               {census.recovered} min")
+        print(f"  windows improved        {census.strict}/{census.windows}")
+        if census.no_improvement_in_range and not census.globally_tied:
+            strict_at = first_strict_window(census.catalogue, transition,
+                                            last + 1,
+                                            last + 4 * max(cycles(catalogue,
+                                                                  transition)))
+            print(f"  horizon                 first strict window {strict_at}"
+                  "  (not a boundary)")
+        print(f"  unsold (coupled)        {census.minutes_free_coupled} min"
+              f"  ({census.dead_fraction_coupled})")
+        print(f"  unsold (independent)    {census.minutes_free_independent} min")
+        if census.oracle_windows:
+            print(f"  DP disagreements        {census.discrepancies}"
+                  f"  over {census.oracle_windows} windows")
+        else:
+            print("  DP disagreements        not checked above the oracle limit")
+        print(f"  boundary                {'yes' if census.globally_tied else 'no'}"
+              f"  (permanent, by cycles)")
+    return RC_OK if not bad else RC_REFUTED
+
+
+def _print_stations_sweep(period: int, stations: tuple[int, ...],
+                          transitions: tuple[int, ...], first: int, last: int,
+                          source: str, max_size: int, oracle_limit: int | None,
+                          as_json: bool) -> int:
+    """Every catalogue in a universe, over every station count, adjudicated."""
+    result = parallel_adjudicate(period, stations, transitions, first, last,
+                                 source, max_size, oracle_limit)
+    if as_json:
+        print(canonical(result.as_dict()))
+        return RC_OK if result.verdict == "CONFIRMADA" else RC_REFUTED
+    print(f"period {period}  source {source}  stations"
+          f" {','.join(str(m) for m in stations)}  transitions"
+          f" {','.join(str(t) for t in transitions)}  windows {first}..{last}")
+    print(f"  catalogues                 {result.cases}")
+    print(f"  windows measured           {result.windows_measured}")
+    print(f"  windows against the DP     {result.oracle_windows}")
+    print(f"  DP disagreements           {result.discrepancies}")
+    print(f"  catalogues that improve    {result.strict_cases}")
+    print(f"  catalogues tied in range   {result.tied_cases}"
+          f"  (of which horizon {result.horizon_cases},"
+          f" unresolved {result.horizon_unresolved})")
+    print(f"  boundary contradictions    {result.boundary_discrepancies}"
+          "  (all-multiples catalogue that improved: must be 0)")
+    print(f"  recovered minutes          {result.recovered_minutes} min")
+    print(f"  best case                  {','.join(str(d) for d in result.best_catalogue)}"
+          f"  transition {result.best_transition}"
+          f"  stations {result.best_stations}"
+          f"  window {result.best_window}"
+          f"  +{result.best_recovered} min")
+    print(f"  VERDICT                    {result.verdict}")
+    return RC_OK if result.verdict == "CONFIRMADA" else RC_REFUTED
+
+
+def _print_stations_receipt(catalogue: tuple[int, ...], transition: int,
+                            stations: int, window: int) -> int:
+    """The one-line multi-station receipt, with its digest."""
+    print(parallel_receipt_text(catalogue, transition, stations, window))
+    return RC_OK
+
+
+def _print_stations_verify(path: str) -> int:
+    """Recompute a multi-station receipt from its own model."""
+    if path == "-":
+        text = sys.stdin.read()
+    else:
+        try:
+            with open(path, "r", encoding="utf-8") as handle:
+                text = handle.read()
+        except OSError as exc:
+            print(f"NO_MEDIDO: {exc}")
+            return RC_NO_MEDIDO
+    try:
+        verify_parallel_receipt_text(text.strip())
+    except AmbiguousReceipt as exc:
+        print(f"FALLA  el recibo no reproduce: {exc}")
+        return RC_REFUTED
+    print("ok     el recibo multiestacion reproduce su modelo y su sha256")
     return RC_OK
 
 
@@ -1927,6 +2051,53 @@ def build_parser() -> argparse.ArgumentParser:
         help="recompute a capacity receipt from its own model; rc 0 iff it"
              " reproduces field by field and by digest")
     p_recv_verify.add_argument("receipt", help="path to the receipt, or - for stdin")
+
+    p_stations = sub.add_parser(
+        "stations",
+        help="the same window over m parallel stations: the coupled capacity"
+             " against m independent fixed grids")
+    p_stations.add_argument("--durations", required=True,
+                            help="comma separated service durations, e.g. 30,45,60,90")
+    p_stations.add_argument("--transition", type=int, default=0,
+                            help="turnover after each service; the cycle is d + tau")
+    p_stations.add_argument("--stations", default="2,3",
+                            help="comma separated station counts, e.g. 2,3")
+    p_stations.add_argument("--first", type=int, default=240)
+    p_stations.add_argument("--last", type=int, default=720)
+    p_stations.add_argument("--json", action="store_true")
+
+    p_stations_sweep = sub.add_parser(
+        "stations-sweep",
+        help="every catalogue of a universe, every station count, adjudicated"
+             " against an exact m-dimensional dynamic program")
+    p_stations_sweep.add_argument("--period", type=int, default=180)
+    p_stations_sweep.add_argument("--stations", default="2,3")
+    p_stations_sweep.add_argument("--transitions", default="0,10,15")
+    p_stations_sweep.add_argument("--first", type=int, default=0)
+    p_stations_sweep.add_argument("--last", type=int, default=240)
+    p_stations_sweep.add_argument("--source", choices=("carriers", "divisors"),
+                                  default="carriers")
+    p_stations_sweep.add_argument("--max-size", type=int, default=4)
+    p_stations_sweep.add_argument(
+        "--oracle-limit", type=int, default=16,
+        help="largest window the exact m-dimensional DP is run for; 0 skips"
+             " the oracle and keeps only the closed form")
+    p_stations_sweep.add_argument("--json", action="store_true")
+
+    p_stations_receipt = sub.add_parser(
+        "stations-receipt",
+        help="one line: the multi-station capacity receipt, with its sha256")
+    p_stations_receipt.add_argument("--durations", required=True)
+    p_stations_receipt.add_argument("--transition", type=int, default=0)
+    p_stations_receipt.add_argument("--stations", default="2")
+    p_stations_receipt.add_argument("--window", type=int, required=True)
+
+    p_stations_verify = sub.add_parser(
+        "stations-verify",
+        help="recompute a multi-station receipt from its own model; rc 0 iff"
+             " it reproduces field by field and by digest")
+    p_stations_verify.add_argument("receipt",
+                                   help="path to the receipt, or - for stdin")
     return parser
 
 
@@ -2258,6 +2429,25 @@ def main(argv: list[str] | None = None) -> int:
                                            args.transition, args.window)
         if args.command == "capacity-verify":
             return _print_capacity_verify(args.receipt)
+        if args.command == "stations":
+            return _print_stations(_int_list(args.durations), args.transition,
+                                   _int_list(args.stations), args.first,
+                                   args.last, args.json)
+        if args.command == "stations-sweep":
+            return _print_stations_sweep(args.period, _int_list(args.stations),
+                                         _int_list(args.transitions),
+                                         args.first, args.last, args.source,
+                                         args.max_size, args.oracle_limit,
+                                         args.json)
+        if args.command == "stations-receipt":
+            chosen = _int_list(args.stations)
+            if len(chosen) != 1:
+                raise ValueError("a receipt names exactly one station count")
+            return _print_stations_receipt(_int_list(args.durations),
+                                           args.transition, chosen[0],
+                                           args.window)
+        if args.command == "stations-verify":
+            return _print_stations_verify(args.receipt)
     except MaskTableTooLarge as exc:
         print(f"BEYOND_TABLE_BUDGET: {exc}", file=sys.stderr)
         return RC_BEYOND_TABLE_BUDGET

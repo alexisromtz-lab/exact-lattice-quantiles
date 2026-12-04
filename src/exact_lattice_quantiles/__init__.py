@@ -40,6 +40,12 @@ from .capacity import (Adjudication, AmbiguousReceipt, WindowCensus, adjudicate,
                        receipt_from_catalogue, receipt_text, sweep,
                        tied_to_single_lattice, uniform_max_upto,
                        verify_receipt_text)
+from .parallel import (ParallelAdjudication, StationCensus, coupled_capacity,
+                       first_strict_window, independent_capacity,
+                       parallel_adjudicate, parallel_receipt_from_catalogue,
+                       parallel_receipt_text, parallel_sweep, profile_count,
+                       profile_max, reachable_profiles,
+                       verify_parallel_receipt_text)
 from .ceiling import (Ceiling, InfeasibleAboveInstanceCeiling,
                       OddPeriodUnsupported, ceiling_by_product,
                       ceiling_by_scan, ceiling_census, instance_ceiling)
@@ -84,7 +90,7 @@ from .solve import (OK, PROBES_INSUFFICIENT, UNDERCOVERED,
                     InfeasibleWithinBudget, Schedule, ladder,
                     solve_lattice_schedule)
 
-__version__ = "0.29.0"
+__version__ = "0.30.0"
 
 __all__ = [
     "Ceiling",
@@ -219,4 +225,17 @@ __all__ = [
     "tied_to_single_lattice",
     "uniform_max_upto",
     "verify_receipt_text",
+    "ParallelAdjudication",
+    "StationCensus",
+    "coupled_capacity",
+    "first_strict_window",
+    "independent_capacity",
+    "parallel_adjudicate",
+    "parallel_receipt_from_catalogue",
+    "parallel_receipt_text",
+    "parallel_sweep",
+    "profile_count",
+    "profile_max",
+    "reachable_profiles",
+    "verify_parallel_receipt_text",
 ]
