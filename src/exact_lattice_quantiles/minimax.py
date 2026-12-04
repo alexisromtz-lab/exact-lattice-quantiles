@@ -37,14 +37,16 @@ from fractions import Fraction
 from functools import lru_cache
 from itertools import combinations_with_replacement, permutations
 
-from .hetero import (OnlineSchedule, _check_order, _check_positive,
-                     _check_transition, _check_window, _durations,
-                     _earliest_start, _online, _schedule, _window_mode,
-                     station_catalogues)
+from .hetero import (LossDecomposition, OnlineSchedule, _check_order,
+                     _check_positive, _check_transition, _check_window,
+                     _durations, _earliest_start, _online, _schedule,
+                     _window_mode, optimo_offline, station_catalogues)
 
 MINIMAX_POLICY = "minimo_peor_caso"
 H_ELQ_8_FLOOR = Fraction(8, 19)
 H_ELQ_9_VALUE = Fraction(4, 9)
+H_ELQ_11_VALUE = Fraction(11, 20)
+H_ELQ_11_GAP = H_ELQ_11_VALUE - H_ELQ_9_VALUE
 H_ELQ_9_WITNESS_PROFILE = ((30, 45), (30, 60, 90))
 H_ELQ_9_WITNESS_WINDOW = 180
 H_ELQ_9_WITNESS_TRIPS = ((30, 0, 80), (30, 0, 80), (90, 0, 20), (90, 0, 20))
@@ -584,6 +586,383 @@ def wait_floor(catalogue: tuple[int, ...] | list[int], transition: int,
                      witness_restricted, witness_liberal, fixed)
 
 
+class _MigrationGame:
+    """The arrival game when an accepted booking can never be un-promised.
+
+    The adversary announces ``size`` durations, one at a time.  On each arrival
+    the desk either rejects it -- the booking is gone -- or accepts it, and the
+    accepted set must remain schedulable *as a whole*: the desk may repack the
+    accepted bookings at any mesh point, but it cannot cancel one it already
+    accepted.  Acceptance is therefore irrevocable while the layout is not.  A
+    set is feasible exactly when the exact offline optimum serves all of it,
+    ``offline(accepted) == total(accepted)``.
+
+    The terminal ratio is ``total(accepted) / offline(realised)``: the minutes
+    the desk promised over the minutes a clairvoyant desk could have served
+    from the same realised demand.  The desk maximises, the adversary
+    minimises, and both play with full knowledge of the rules.
+    """
+
+    def __init__(self, catalogue: tuple[int, ...], transition: int,
+                 profile: tuple[tuple[int, ...], ...], window: int,
+                 step: int, window_mode: str = "ajustada") -> None:
+        self.catalogue = catalogue
+        self.transition = transition
+        self.profile = profile
+        self.window = window
+        self.step = step
+        self.window_mode = window_mode
+        self.index = {duration: position
+                      for position, duration in enumerate(catalogue)}
+        self.bounds = {
+            duration: _window_mode(window_mode, duration, transition, window,
+                                   step)[1]
+            for duration in catalogue
+        }
+        self.zero = (0,) * len(catalogue)
+        self.table = _Game(catalogue, transition, profile, window, step,
+                           window_mode)
+        self._dp = lru_cache(maxsize=None)(self._value)
+
+    def total(self, counts: tuple[int, ...]) -> int:
+        return sum((duration + self.transition) * count
+                   for duration, count in zip(self.catalogue, counts))
+
+    def offline(self, counts: tuple[int, ...]) -> int:
+        return self.table.offline(counts)
+
+    def feasible(self, counts: tuple[int, ...]) -> bool:
+        return self.offline(counts) == self.total(counts)
+
+    def _value(self, remaining: int, accepted: tuple[int, ...],
+               realised: tuple[int, ...]) -> Fraction:
+        if remaining == 0:
+            denominator = self.offline(realised)
+            return (Fraction(self.total(accepted), denominator)
+                    if denominator else Fraction(1, 1))
+        worst = None
+        for duration in self.catalogue:
+            if self.bounds[duration] < 0:
+                continue
+            position = self.index[duration]
+            next_realised = list(realised)
+            next_realised[position] += 1
+            next_realised = tuple(next_realised)
+            best = self._dp(remaining - 1, accepted, next_realised)
+            next_accepted = list(accepted)
+            next_accepted[position] += 1
+            next_accepted = tuple(next_accepted)
+            if self.feasible(next_accepted):
+                candidate = self._dp(remaining - 1, next_accepted,
+                                     next_realised)
+                if candidate > best:
+                    best = candidate
+            if worst is None or best < worst:
+                worst = best
+        return Fraction(1, 1) if worst is None else worst
+
+    def value(self, size: int) -> Fraction:
+        if not isinstance(size, int) or isinstance(size, bool) or size < 1:
+            raise ValueError("the announced size must be positive")
+        return self._dp(size, self.zero, self.zero)
+
+    def play(self, bookings: tuple[tuple[int, int, int], ...],
+             order: tuple[int, ...]) -> "MigrationPlay":
+        """Replay one fixed arrival order under the migration desk rule."""
+        checked = _check_order(order, len(bookings))
+        accepted = self.zero
+        realised = self.zero
+        remaining = len(checked)
+        served = 0
+        decisions = []
+        chosen = []
+        for index in checked:
+            duration, a, b = bookings[index]
+            if a != 0 or b != self.bounds[duration]:
+                raise ValueError(
+                    "the migration game uses a=0 and b=window-duration-"
+                    f"transition-step; got [{a}, {b}] for {duration}")
+            position = self.index[duration]
+            next_realised = list(realised)
+            next_realised[position] += 1
+            next_realised = tuple(next_realised)
+            reject = self._dp(remaining - 1, accepted, next_realised)
+            next_accepted = list(accepted)
+            next_accepted[position] += 1
+            next_accepted = tuple(next_accepted)
+            accept = None
+            if self.feasible(next_accepted):
+                accept = self._dp(remaining - 1, next_accepted,
+                                  next_realised)
+            if accept is not None and accept >= reject:
+                accepted = next_accepted
+                realised = next_realised
+                served += duration + self.transition
+                decisions.append(True)
+                chosen.append(index)
+            else:
+                realised = next_realised
+                decisions.append(False)
+            remaining -= 1
+        denominator = self.offline(realised)
+        return MigrationPlay(tuple(bookings), self.profile, self.window,
+                             checked, tuple(chosen), tuple(decisions),
+                             served, denominator)
+
+
+@dataclass(frozen=True)
+class MigrationPlay:
+    """One fixed arrival order replayed by the irrevocable-acceptance desk."""
+
+    trips: tuple[tuple[int, int, int], ...]
+    profile: tuple[tuple[int, ...], ...]
+    window: int
+    order: tuple[int, ...]
+    accepted: tuple[int, ...]
+    decisions: tuple[bool, ...]
+    served: int
+    offline: int
+
+    @property
+    def ratio(self) -> Fraction:
+        return (Fraction(self.served, self.offline) if self.offline
+                else Fraction(1, 1))
+
+    @property
+    def rejected(self) -> tuple[int, ...]:
+        kept = set(self.accepted)
+        return tuple(index for index in self.order if index not in kept)
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "citas": [list(trip) for trip in self.trips],
+            "estaciones": [list(station) for station in self.profile],
+            "ventana": self.window,
+            "orden": list(self.order),
+            "aceptadas": [list(self.trips[index]) for index in self.accepted],
+            "rechazadas": [list(self.trips[index]) for index in self.rejected],
+            "decisiones": list(self.decisions),
+            "minutos_aceptados": self.served,
+            "minutos_offline": self.offline,
+            "fraccion": f"{self.ratio.numerator}/"
+                        f"{self.ratio.denominator}",
+        }
+
+
+@dataclass(frozen=True)
+class MigrationGame:
+    """The exact value of one migration game, and its best fixed sequence."""
+
+    catalogue: tuple[int, ...]
+    transition: int
+    profile: tuple[tuple[int, ...], ...]
+    window: int
+    step: int
+    size: int
+    window_mode: str
+    value: Fraction
+    witness: MigrationPlay
+
+    @property
+    def attained(self) -> bool:
+        return self.witness.ratio == self.value
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "estaciones": [list(station) for station in self.profile],
+            "ventana": self.window,
+            "paso": self.step,
+            "citas": self.size,
+            "modo_ventanas": self.window_mode,
+            "fraccion": f"{self.value.numerator}/{self.value.denominator}",
+            "testigo": self.witness.as_dict(),
+            "testigo_alcanza_el_valor": self.attained,
+        }
+
+
+def migration_value(catalogue: tuple[int, ...] | list[int], transition: int,
+                    profile: tuple[tuple[int, ...], ...]
+                    | list[tuple[int, ...]],
+                    window: int, step: int = 30, size: int = 4,
+                    window_mode: str = "ajustada") -> MigrationGame:
+    """Solve the irrevocable-acceptance game for one profile and size.
+
+    The value comes from the backward induction of :class:`_MigrationGame`.
+    The witness is the fixed realised multiset and order whose replayed ratio
+    is the smallest found; the flag ``attained`` says whether that fixed
+    sequence realises the game value exactly.
+    """
+    known, checked = _checked(catalogue, transition, (profile,))
+    _check_window(window)
+    _check_positive(step, "step")
+    if window_mode not in ("holgada", "ajustada"):
+        raise ValueError(f"unknown window mode {window_mode!r}")
+    if not isinstance(size, int) or isinstance(size, bool) or size < 1:
+        raise ValueError("size must be a positive integer")
+    game = _MigrationGame(known, transition, checked[0], window, step,
+                          window_mode)
+    value = game.value(size)
+    best = None
+    for demand in combinations_with_replacement(known, size):
+        bounds = tuple(_window_mode(window_mode, duration, transition, window,
+                                    step)[1] for duration in demand)
+        if any(bound < 0 for bound in bounds):
+            continue
+        trips = tuple((duration, 0, bound)
+                      for duration, bound in zip(demand, bounds))
+        seen = set()
+        for order in permutations(range(len(trips))):
+            signature = tuple(trips[index] for index in order)
+            if signature in seen:
+                continue
+            seen.add(signature)
+            play = game.play(trips, order)
+            if best is None or play.ratio < best.ratio:
+                best = play
+    if best is None:
+        best = MigrationPlay((), checked[0], window, (), (), (), 0, 0)
+    return MigrationGame(known, transition, checked[0], window, step, size,
+                         window_mode, value, best)
+
+
+def migration_witness(catalogue: tuple[int, ...] | list[int] = (30, 45, 60, 90),
+                      transition: int = 10, step: int = 60,
+                      window_mode: str = "ajustada") -> MigrationPlay:
+    """Replay the H_ELQ_9 fixed witness with irrevocable acceptance.
+
+    The same four bookings that force ``80/180`` on the arrival game let the
+    migration desk accept ``30, 30, 90`` and refuse only the second ``90``,
+    which fills the window: ``180/180``.  The witness is reported apart from
+    the game value on purpose; it shows what repacking buys on one sequence,
+    not that the adversary has lost the family.
+    """
+    known, checked = _checked(catalogue, transition,
+                              (H_ELQ_9_WITNESS_PROFILE,))
+    _check_window(H_ELQ_9_WITNESS_WINDOW)
+    _check_positive(step, "step")
+    if window_mode not in ("holgada", "ajustada"):
+        raise ValueError(f"unknown window mode {window_mode!r}")
+    durations = tuple(trip[0] for trip in H_ELQ_9_WITNESS_TRIPS)
+    bounds = tuple(_window_mode(window_mode, duration, transition,
+                                H_ELQ_9_WITNESS_WINDOW, step)[1]
+                   for duration in durations)
+    trips = tuple((duration, 0, bound)
+                  for duration, bound in zip(durations, bounds))
+    if trips != H_ELQ_9_WITNESS_TRIPS:
+        raise ValueError("the H_ELQ_9 witness needs b = 80, 80, 20, 20; "
+                         f"got {trips}")
+    game = _MigrationGame(known, transition, checked[0],
+                          H_ELQ_9_WITNESS_WINDOW, step, window_mode)
+    return game.play(trips, H_ELQ_9_WITNESS_ORDER)
+
+
+@dataclass(frozen=True)
+class MigrationFloor:
+    """The migration game over a family, against the no-migration floor."""
+
+    catalogue: tuple[int, ...]
+    transition: int
+    profiles: tuple[tuple[tuple[int, ...], ...], ...]
+    first: int
+    last: int
+    step: int
+    max_items: int
+    window_mode: str
+    restricted: Fraction
+    migration: Fraction
+    gap: Fraction
+    witness_restricted: tuple
+    witness_migration: tuple
+    fixed: MigrationPlay | None
+
+    @property
+    def verdict(self) -> str:
+        if self.fixed is None:
+            return "NO_CONCLUYENTE"
+        return "CONFIRMADA" if self.migration > self.restricted else "REFUTADA"
+
+    def as_dict(self) -> dict[str, object]:
+        def fraction(value: Fraction) -> str:
+            return f"{value.numerator}/{value.denominator}"
+
+        def case(item) -> dict[str, object]:
+            profile, window, size, value = item
+            return {
+                "estaciones": [list(station) for station in profile],
+                "ventana": window,
+                "citas": size,
+                "fraccion": fraction(value),
+            }
+
+        return {
+            "catalogo": list(self.catalogue),
+            "transicion": self.transition,
+            "perfiles": [[list(station) for station in profile]
+                         for profile in self.profiles],
+            "ventanas": [self.first, self.last, self.step],
+            "citas_maximas": self.max_items,
+            "modo_ventanas": self.window_mode,
+            "sin_migracion": fraction(self.restricted),
+            "con_migracion": fraction(self.migration),
+            "delta_irrev": fraction(self.gap),
+            "hipotesis": f"rho_mig* > {fraction(self.restricted)}",
+            "veredicto": self.verdict,
+            "testigo_del_juego": case(self.witness_migration),
+            "testigo_restringido": case(self.witness_restricted),
+            "testigo_fijo": self.fixed.as_dict() if self.fixed else None,
+        }
+
+
+def migration_floor(catalogue: tuple[int, ...] | list[int], transition: int,
+                    profiles: tuple[tuple[tuple[int, ...], ...], ...]
+                    | list[tuple[tuple[int, ...], ...]],
+                    first: int, last: int, step: int = 30,
+                    max_items: int = 4,
+                    window_mode: str = "ajustada") -> MigrationFloor:
+    """The migration value over a whole census family, and the gap it opens.
+
+    Every profile, window and announced size is solved twice -- once on the
+    arrival game of H_ELQ_9 and once with irrevocable acceptance -- and the
+    family value is the smallest ratio over all of them.  The fixed H_ELQ_9
+    witness is replayed separately when the base catalogue is the one it
+    belongs to, never mixed into the family value.
+    """
+    known, checked = _checked(catalogue, transition, profiles)
+    _check_positive(step, "step")
+    _check_positive(max_items, "max_items")
+    if first < 0 or last < first:
+        raise ValueError(f"bad window range {first}..{last}")
+    if window_mode not in ("holgada", "ajustada"):
+        raise ValueError(f"unknown window mode {window_mode!r}")
+    restricted = Fraction(1, 1)
+    migration = Fraction(1, 1)
+    witness_restricted = ((), checked[0], 0, Fraction(1, 1))
+    witness_migration = ((), checked[0], 0, Fraction(1, 1))
+    for window in range(first, last + 1, step):
+        for profile in checked:
+            quick = _Game(known, transition, profile, window, step,
+                          window_mode, False)
+            strict = _MigrationGame(known, transition, profile, window, step,
+                                    window_mode)
+            for size in range(1, max_items + 1):
+                value = quick.value(size)
+                if value < restricted:
+                    restricted = value
+                    witness_restricted = (profile, window, size, value)
+                value = strict.value(size)
+                if value < migration:
+                    migration = value
+                    witness_migration = (profile, window, size, value)
+    fixed = None
+    if (known == (30, 45, 60, 90) and transition == 10 and step == 60
+            and window_mode == "ajustada"):
+        fixed = migration_witness(known, transition, step, window_mode)
+    return MigrationFloor(known, transition, checked, first, last, step,
+                          max_items, window_mode, restricted, migration,
+                          migration - restricted, witness_restricted,
+                          witness_migration, fixed)
+
+
 @dataclass(frozen=True)
 class MinimaxCensus:
     """Every arrival order under the minimax desk rule, and the online rules."""
@@ -624,6 +1003,9 @@ class MinimaxCensus:
     potential_worse_minutes: int
     discrepancies: int
     policy_losses: tuple[tuple[str, int, int], ...] = ()
+    decomposition: tuple[tuple[str, LossDecomposition], ...] = ()
+    decomposition_violations: int = 0
+    oracle_nodes: int = 0
 
     @property
     def net(self) -> int:
@@ -639,7 +1021,7 @@ class MinimaxCensus:
 
     @property
     def verdict(self) -> str:
-        if self.discrepancies:
+        if self.discrepancies or self.decomposition_violations:
             return "NO_CONCLUYENTE"
         return "REFUTADA" if self.beats_bound else "CONFIRMADA"
 
@@ -707,6 +1089,12 @@ class MinimaxCensus:
                 {"politica": policy, "casos": cases, "minutos": minutes}
                 for policy, cases, minutes in self.policy_losses
             ],
+            "descomposicion_perdida": [
+                dict(politica=policy, **decomposition.as_dict())
+                for policy, decomposition in self.decomposition
+            ],
+            "descomposicion_violaciones": self.decomposition_violations,
+            "nodos_oraculo": self.oracle_nodes,
             "contra_menor_catalogo": {
                 "mejora": {"casos": self.better_cases,
                             "minutos": self.better_minutes},
@@ -781,6 +1169,13 @@ def minimax_census(catalogue: tuple[int, ...] | list[int], transition: int,
     potential_worse_cases = 0
     potential_worse_minutes = 0
     discrepancies = 0
+    oracle_minutes = 0
+    oracle_nodes = 0
+    decomposition_violations = 0
+    served_by_policy = {policy: 0 for policy in
+                        ("primero_libre", "menor_catalogo",
+                         "potencial_semigrupo", "escasez_semigrupo",
+                         "reserva_especialista", "minimo_peor_caso")}
     for window in range(first, last + 1, step):
         for profile in checked:
             game = games[(profile, window)]
@@ -795,6 +1190,11 @@ def minimax_census(catalogue: tuple[int, ...] | list[int], transition: int,
                               for duration, (a, b) in zip(demand, windows))
                 scheduled = _schedule(demand, transition, profile, window,
                                       windows, (0,) * len(profile)).minutes
+                optimum = optimo_offline(known, transition, profile, window,
+                                         demand, windows)
+                oracle_nodes += optimum.nodes
+                if scheduled != optimum.minutes:
+                    decomposition_violations += 1
                 orders = []
                 for order in permutations(range(len(trips))):
                     signature = tuple(trips[index] for index in order)
@@ -820,6 +1220,7 @@ def minimax_census(catalogue: tuple[int, ...] | list[int], transition: int,
                     cases += 1
                     requested_minutes += sum(
                         duration + transition for duration in demand)
+                    oracle_minutes += optimum.minutes
                     if served.minutes > scheduled:
                         discrepancies += 1
                     loss = scheduled - served.minutes
@@ -833,6 +1234,9 @@ def minimax_census(catalogue: tuple[int, ...] | list[int], transition: int,
                             ("escasez_semigrupo", scarcity),
                             ("reserva_especialista", reserve),
                             ("minimo_peor_caso", served)):
+                        served_by_policy[policy] += schedule.minutes
+                        if schedule.minutes > optimum.minutes:
+                            decomposition_violations += 1
                         policy_loss = scheduled - schedule.minutes
                         if policy_loss:
                             tally = policy_losses[policy]
@@ -902,7 +1306,14 @@ def minimax_census(catalogue: tuple[int, ...] | list[int], transition: int,
         potential_better_minutes, potential_worse_cases,
         potential_worse_minutes, discrepancies,
         tuple((policy, tally[0], tally[1])
-              for policy, tally in policy_losses.items()))
+              for policy, tally in policy_losses.items()),
+        tuple(
+            (policy, LossDecomposition(
+                requested_minutes, oracle_minutes, served_by_policy[policy],
+                requested_minutes - oracle_minutes,
+                oracle_minutes - served_by_policy[policy], oracle_nodes))
+            for policy in served_by_policy),
+        decomposition_violations, oracle_nodes)
 
 
 def minimo_peor_caso(catalogue: tuple[int, ...] | list[int], transition: int,

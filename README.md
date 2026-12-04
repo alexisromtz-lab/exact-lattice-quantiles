@@ -2816,6 +2816,78 @@ is untouched; the reservation copy is the same template with its own branch,
 accepted name, simulation and fields grafted in, and it verifies under Python
 3.9. One changed byte gives RC 1.
 
+## Accepting is irrevocable
+
+H_ELQ_11 asks whether the desk can escape the arrival game by accepting a
+booking and then repacking the accepted set at every grid point. The semantics
+matter: a booking that is turned away is gone, but an accepted booking may be
+moved to another station later — the desk may not un-accept it. The adversary
+chooses the order and the bookings; the desk accepts or refuses each arrival,
+and after each acceptance it may re-solve the whole packing of what it kept.
+Feasibility of a kept set is exact: the offline optimum of those bookings must
+equal their total cycle time, so a set is accepted only when it can actually be
+served.
+
+The game is solved by backward induction over the acceptance decisions, with
+each feasible state measured by its exact offline packing. On the same
+four-profile family the arrival game of H_ELQ_9 is still `4/9`, and the
+irrevocable-acceptance game is
+
+    rho_mig* = 11/20,    delta_irrev = 11/20 - 4/9 = 19/180 > 0
+
+So H_ELQ_11a is **CONFIRMADA**: repacking after the fact is worth `19/180` of
+the horizon in the worst case, and the value is attained by a fixed sequence
+(profile `30,45,60,90 | 30`, window 180, two bookings), not only as a limit.
+The pre-registered witness behaves as claimed: on
+`30 in [0,80]; 30 in [0,80]; 90 in [0,20]; 90 in [0,20]` the desk accepts the
+two `30`s and one `90` and refuses the second `90`, filling the window exactly,
+`80/180 = 4/9` without migration becomes `180/180 = 1` with it. The value and
+the witness are reported separately on purpose: one sequence reaching `1` does
+not mean every sequence does, which is exactly why the game value is `11/20`.
+
+## Two causes of the same lost minute
+
+H_ELQ_11b removes the last ambiguity in the loss. For each demand there is an
+exact offline optimum `OPT` — the branch-and-bound in `hetero.py` searches the
+feasible packings with an exact multiple-knapsack bound and reports the best
+served minutes and number of bookings — and the online rule serves `Servido`.
+Then, always,
+
+    Servido <= OPT <= Demanda,
+    Demanda - Servido = (Demanda - OPT) + (OPT - Servido).
+
+The first term is **irreducible congestion**: minutes that no policy could
+serve even with perfect foresight. The second is **online regret**: minutes the
+desk loses for not seeing the future. The split is per booking window, in
+minutes, with no estimates, and it is checked case by case and in the totals.
+
+On the 5,440-case census the oracle serves `975,715` of `1,327,120` requested
+minutes, so the irreducible congestion is `351,405` minutes for every policy.
+What changes across policies is only the regret:
+
+| policy | served min | regret min |
+| --- | ---: | ---: |
+| `primero_libre` | 918,065 | 57,650 |
+| `menor_catalogo` | 957,525 | 18,190 |
+| `potencial_semigrupo` | 952,550 | 23,165 |
+| `escasez_semigrupo` | 957,525 | 18,190 |
+| `reserva_especialista` | 957,525 | 18,190 |
+| `minimo_peor_caso` | 957,795 | 17,920 |
+
+`minimo_peor_caso` is again the best of the six, and the decomposition proves
+that its remaining `4/9` is not a packing failure: it is the `351,405` minutes
+that the windows themselves make impossible, plus `17,920` the desk still
+leaves on the table. The oracle is also checked against the independent
+exhaustive enumerator on the witness, with zero disagreements.
+
+The capacity package carries the split by graft, not by rewrite: the base
+receipt, sheet and standalone verifier remain byte for byte what they were, and
+a new wrapper adds `llegada` and `politica` to the model, the oracle, the
+online schedule and `descomposicion_perdida`. The extended verifier recomputes
+the oracle with its own exhaustive schedule, replays the first-free rule and
+rebuilds the identity, so it accepts the package under Python 3.9 and returns
+RC 1 for a single changed byte. `demand-receipt --llegada 0,1,2,3` writes it.
+
 ## Exactness
 
 Everything the library computes and returns is `int` or
@@ -2830,9 +2902,11 @@ located with `Fraction` and confirmed with `int`, floors included.
 ## Verification
 
 ```
-python -m unittest discover -s tests -t .     # 707 tests
+python -m unittest discover -s tests -t .     # 723 tests, 2,490 subtests
 exact-lattice-quantiles --self-test           # 170 checks, RC 0
 exact-lattice-quantiles median-oracle --max-period 6000    # 0 splits, RC 0
+exact-lattice-quantiles agenda-minimax --migrate --first 180 --last 360
+# no migration 4/9, rho_mig* 11/20, delta_irrev 19/180, congestion 351405, RC 0
 exact-lattice-quantiles carrier-law --max-divisor 3000     # 245 gaps of 2999, RC 0
 exact-lattice-quantiles carrier-law --max-divisor 6000     # rungs 1..6, 2 names on the top, RC 0
 ```

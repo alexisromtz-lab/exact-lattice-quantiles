@@ -57,6 +57,8 @@ from itertools import (combinations, combinations_with_replacement,
 
 from .capacity import (AmbiguousReceipt, apery, canonical, cycles, digest,
                        max_upto)
+from .sequence import (autonomous_verifier_text, diagnostic_package,
+                       diagnostic_sheet)
 
 __all__ = [
     "HeteroAdjudication",
@@ -64,10 +66,15 @@ __all__ = [
     "HeteroFirstFit",
     "HeteroPacking",
     "HeteroSchedule",
+    "LossDecomposition",
+    "OfflineOptimum",
     "OnlineAdjudication",
     "OnlineSchedule",
     "RelocationAdjudication",
     "RelocationRescue",
+    "capacity_oracle_package",
+    "capacity_oracle_sheet",
+    "capacity_oracle_verifier_text",
     "case_from_data",
     "example_case",
     "first_fit",
@@ -84,9 +91,11 @@ __all__ = [
     "hetero_autonomous_verifier_text",
     "load_case",
     "loss_cascade",
+    "loss_decomposition",
     "online_oracle",
     "online_schedule",
     "online_sweep",
+    "optimo_offline",
     "potential_loss",
     "relocation_rescue",
     "relocation_sweep",
@@ -468,6 +477,232 @@ def _schedule(demand: tuple[int, ...], transition: int,
         mask, ends = previous_mask, previous_ends
     return HeteroSchedule(best_key[0], best_key[1], best_mask, tuple(stations),
                           tuple(starts), final_ends)
+
+
+@dataclass(frozen=True)
+class OfflineOptimum:
+    """The exact appointment optimum, with the schedule that attains it.
+
+    ``order`` lists the served bookings in service order, as indices into the
+    demand exactly as it was passed in; ``stations`` and ``starts`` are indexed
+    that same way and hold ``-1`` for a dropped booking.  ``nodes`` is the number
+    of branch-and-bound nodes the search opened, and ``bound`` is the capacity
+    upper bound at the root (useful to show that the search was bounded).
+    """
+
+    minutes: int
+    jobs: int
+    order: tuple[int, ...]
+    stations: tuple[int, ...]
+    starts: tuple[int, ...]
+    nodes: int
+    bound: int
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "minutos_ciclo": self.minutes,
+            "citas": self.jobs,
+            "orden": list(self.order),
+            "estaciones": list(self.stations),
+            "inicios": list(self.starts),
+            "nodos": self.nodes,
+            "cota_capacidad": self.bound,
+        }
+
+
+def _capacity_upper(remaining: int, items: tuple[int, ...],
+                    compat: tuple[tuple[bool, ...], ...],
+                    residual: tuple[int, ...]) -> int:
+    """Most minutes the remaining bookings can still add, ignoring the clock.
+
+    This is the multiple-knapsack relaxation of the schedule: every remaining
+    cycle must be placed on one compatible station, and the cycles on station
+    ``j`` cannot exceed the horizon ``residual[j]`` it has left.  Order,
+    release and appointment bounds are dropped, so the value is an upper bound
+    on what any real schedule can serve.  With at most eight candidates the
+    relaxation is solved by enumerating assignments; beyond that the trivial
+    bound ``min(sum(cycles), sum(residual))`` keeps the search finite.
+    """
+    indices = [index for index in range(len(items)) if remaining >> index & 1]
+    if not indices:
+        return 0
+    total = sum(items[index] for index in indices)
+    if len(indices) > 8:
+        return min(total, sum(residual))
+    stations = len(residual)
+    best = 0
+
+    def place(position: int, loads: tuple[int, ...], served: int) -> None:
+        nonlocal best
+        if position == len(indices):
+            if served > best:
+                best = served
+            return
+        index = indices[position]
+        place(position + 1, loads, served)
+        cycle = items[index]
+        for station in range(stations):
+            if not compat[index][station]:
+                continue
+            if loads[station] + cycle > residual[station]:
+                continue
+            nxt = tuple(loads[k] + cycle if k == station else loads[k]
+                        for k in range(stations))
+            place(position + 1, nxt, served + cycle)
+
+    place(0, (0,) * stations, 0)
+    return best
+
+
+def optimo_offline(catalogue: tuple[int, ...] | list[int], transition: int,
+                   catalogues: tuple[tuple[int, ...], ...]
+                   | list[tuple[int, ...]],
+                   window: int, demand: tuple[int, ...] | list[int],
+                   windows: tuple[tuple[int, int], ...]
+                   | list[tuple[int, int]],
+                   release: tuple[int, ...] | list[int] | None = None
+                   ) -> OfflineOptimum:
+    """The exact offline optimum, by branch and bound over schedules.
+
+    This is deliberately a second program, apart from :func:`_schedule`: it
+    builds one appointment at a time, in every order and on every compatible
+    station, and stops a branch only when even the capacity relaxation of
+    :func:`_capacity_upper` cannot beat the best schedule already found.  A
+    branch that has no legal move is a maximal schedule and a candidate; a
+    branch with a legal move is never a candidate, because placing that move
+    adds a positive cycle and strictly improves the minutes served.  The node
+    count is reported so the census can show the bound did some work instead of
+    trusting the first schedule it saw.
+    """
+    known = _durations(catalogue)
+    stations = station_catalogues(known, catalogues)
+    _check_window(window)
+    _check_transition(transition)
+    items = tuple(int(duration) for duration in demand)
+    pairs = tuple(tuple(pair) for pair in windows)
+    if release is None:
+        starts_at = (0,) * len(stations)
+    else:
+        starts_at = tuple(int(value) for value in release)
+    _schedule_checks(known, transition, stations, window, items, pairs,
+                     starts_at)
+    count = len(items)
+    cycles = tuple(duration + transition for duration in items)
+    compat = _compat(items, stations)
+    full = (1 << count) - 1
+    nodes = 0
+    best = (0, 0, ())
+    seen: set[tuple[int, tuple[int, ...]]] = set()
+    root_ends = starts_at
+
+    def walk(mask: int, ends: tuple[int, ...], served: int,
+             taken: tuple[tuple[int, int, int], ...]) -> None:
+        nonlocal nodes, best
+        nodes += 1
+        state = (mask, ends)
+        if state in seen:
+            return
+        seen.add(state)
+        remaining = full ^ mask
+        upper = served + _capacity_upper(
+            remaining, cycles, compat,
+            tuple(window - end for end in ends))
+        if upper < best[0]:
+            return
+        if upper == best[0] and (
+                len(taken) + bin(remaining).count("1") <= best[1]):
+            return
+        moved = False
+        for index in range(count):
+            if mask >> index & 1:
+                continue
+            cycle = cycles[index]
+            a, b = pairs[index]
+            for station in range(len(stations)):
+                if not compat[index][station]:
+                    continue
+                start = max(a, ends[station])
+                if start > b or start + cycle > window:
+                    continue
+                nxt = tuple(start + cycle if k == station else value
+                            for k, value in enumerate(ends))
+                walk(mask | 1 << index, nxt, served + cycle,
+                     taken + ((index, station, start),))
+                moved = True
+        if moved:
+            return
+        candidate = (served, len(taken))
+        if candidate > (best[0], best[1]):
+            best = (served, len(taken), taken)
+
+    walk(0, root_ends, 0, ())
+    stations_out = [-1] * count
+    starts_out = [-1] * count
+    for index, station, start in best[2]:
+        stations_out[index] = station
+        starts_out[index] = start
+    return OfflineOptimum(best[0], best[1],
+                          tuple(index for index, _, _ in best[2]),
+                          tuple(stations_out), tuple(starts_out), nodes,
+                          _capacity_upper(full, cycles, compat,
+                                          tuple(window - value
+                                                for value in root_ends)))
+
+
+@dataclass(frozen=True)
+class LossDecomposition:
+    """The census loss split into irreducible congestion and online regret.
+
+    ``requested`` is the total cycle of the realised multiset, ``optimum`` what
+    an offline desk serves, and ``served`` what the online policy served.  The
+    identity ``congestion + regret == requested - served`` is exact in minutes.
+    """
+
+    requested: int
+    optimum: int
+    served: int
+    congestion: int
+    regret: int
+    nodes: int = 0
+
+    @property
+    def holds(self) -> bool:
+        return (0 <= self.served <= self.optimum <= self.requested
+                and self.congestion == self.requested - self.optimum
+                and self.regret == self.optimum - self.served
+                and self.congestion + self.regret
+                == self.requested - self.served)
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "minutos_solicitados": self.requested,
+            "minutos_optimos": self.optimum,
+            "minutos_servidos": self.served,
+            "congestion_irreducible": self.congestion,
+            "arrepentimiento_online": self.regret,
+            "identidad": self.holds,
+            "nodos_oraculo": self.nodes,
+        }
+
+
+def loss_decomposition(catalogue: tuple[int, ...] | list[int],
+                       transition: int,
+                       catalogues: tuple[tuple[int, ...], ...]
+                       | list[tuple[int, ...]],
+                       window: int, demand: tuple[int, ...] | list[int],
+                       windows: tuple[tuple[int, int], ...]
+                       | list[tuple[int, int]], served: int) -> LossDecomposition:
+    """Split ``requested - served`` into congestion and online regret."""
+    if not isinstance(served, int) or isinstance(served, bool) or served < 0:
+        raise ValueError("served minutes must be a non-negative integer")
+    optimum = optimo_offline(catalogue, transition, catalogues, window,
+                             demand, windows)
+    requested = sum(duration + transition for duration in demand)
+    if served > optimum.minutes:
+        raise ValueError("the online policy cannot beat the offline optimum")
+    return LossDecomposition(requested, optimum.minutes, served,
+                             requested - optimum.minutes,
+                             optimum.minutes - served, optimum.nodes)
 
 
 def hetero_schedule_optimum(catalogue: tuple[int, ...] | list[int],
@@ -3366,3 +3601,252 @@ def write_hetero_package(directory: str, files: dict[str, str]
         target.write_text(files[name], encoding="utf-8", newline="\n")
         written.append(str(target))
     return tuple(written)
+
+
+_ORACLE_NOTE = "H_ELQ_11b: optimo exacto con ventanas"
+
+_ORACLE_FUNCTIONS = '''def earliest_start(busy, a, b, cycle, capacity):
+    cursor = a
+    for start, end in busy:
+        if end <= cursor:
+            continue
+        if cursor + cycle <= start:
+            break
+        cursor = end
+    if cursor > b or cursor + cycle > capacity:
+        return None
+    return cursor
+def online(trips, stations, capacity, tau, order):
+    busy = [[] for _ in range(stations)]
+    minutes = 0
+    jobs = 0
+    mask = 0
+    starts = [-1] * len(trips)
+    assigned = [-1] * len(trips)
+    for index in order:
+        duration, a, b = trips[index]
+        cycle = duration + tau
+        place = None
+        for station in range(stations):
+            start = earliest_start(tuple(busy[station]), a, b, cycle, capacity)
+            if start is not None:
+                place = (station, start)
+                break
+        if place is None:
+            continue
+        station, start = place
+        busy[station].append((start, start + cycle))
+        busy[station].sort()
+        starts[index] = start
+        assigned[index] = station
+        minutes += cycle
+        jobs += 1
+        mask |= 1 << index
+    return {"minutos_ciclo": minutes, "citas": jobs, "mascara": mask,
+            "estaciones": assigned, "inicios": starts}
+'''
+
+_ORACLE_AGENDA = '''    if "llegada" not in model:
+        raise ValueError("el recibo extendido necesita una llegada")
+    order = tuple(int(index) for index in model["llegada"])
+    if sorted(order) != list(range(len(trips))):
+        raise ValueError("llegada no es una permutacion de las citas")
+    policy = model.get("politica", "primero_libre")
+    if policy != "primero_libre":
+        raise ValueError("politica desconocida")
+    real = online(trips, stations, window, tau, order)
+    demand_minutes = sum(cycles)
+    congestion = demand_minutes - minutes
+    regret = minutes - real["minutos_ciclo"]
+    if congestion < 0 or regret < 0:
+        raise ValueError("la descomposicion no es telescopica")
+    agenda = {
+        "oraculo_offline": {
+            "minutos": minutes, "citas": jobs,
+            "nota": "H_ELQ_11b: optimo exacto con ventanas"},
+        "en_linea": {
+            "politica": policy, "orden": list(order),
+            "minutos_ciclo": real["minutos_ciclo"], "citas": real["citas"],
+            "mascara": real["mascara"], "estaciones": real["estaciones"],
+            "inicios": real["inicios"]},
+        "descomposicion_perdida": {
+            "demanda": demand_minutes, "optimo": minutes,
+            "servido": real["minutos_ciclo"],
+            "congestion_irreducible": congestion,
+            "arrepentimiento_online": regret,
+            "fraccion_congestion": fraction_text(congestion, demand_minutes),
+            "fraccion_arrepentimiento": fraction_text(regret,
+                                                      demand_minutes),
+            "identidad": (congestion + regret
+                          == demand_minutes - real["minutos_ciclo"])},
+    }
+'''
+
+
+def capacity_oracle_verifier_text() -> str:
+    """The capacity verifier with the H_ELQ_11b split grafted in.
+
+    Four exact insertions: the first-free ``online`` rule, the arrival block in
+    ``build``, the rebuilt model that carries the order, and the three extra
+    fields.  The base template is the same one the capacity package ships, so
+    every graft is checked to land once and a drifting template fails loudly.
+    """
+    text = autonomous_verifier_text()
+    text = _replace_once(
+        text,
+        "    return max([0] + reachable)\n"
+        "def pack_feasible(items, stations, capacity):\n",
+        "    return max([0] + reachable)\n" + _ORACLE_FUNCTIONS
+        + "def pack_feasible(items, stations, capacity):\n")
+    text = _replace_once(
+        text,
+        "    minutes, jobs = schedule(cycles, windows, stations, window)\n"
+        "    horizon = window - at\n",
+        "    minutes, jobs = schedule(cycles, windows, stations, window)\n"
+        + _ORACLE_AGENDA
+        + "    horizon = window - at\n")
+    text = _replace_once(
+        text,
+        "    loss = packed - minutes\n"
+        "    return {\n"
+        '        "modelo": {"rotulo": model["rotulo"], '
+        '"catalogo": list(catalogue),\n'
+        '                   "transicion": tau, "estaciones": stations,\n'
+        '                   "ventana": window,\n'
+        '                   "citas": [[d, a, b] for d, a, b in trips],\n'
+        '                   "cancelacion_en": at},\n'
+        '        "solicitado": {"citas": len(trips),\n',
+        "    loss = packed - minutes\n"
+        "    rebuilt = {\"rotulo\": model[\"rotulo\"],\n"
+        "               \"catalogo\": list(catalogue), \"transicion\": tau,\n"
+        "               \"estaciones\": stations, \"ventana\": window,\n"
+        "               \"citas\": [[d, a, b] for d, a, b in trips],\n"
+        "               \"cancelacion_en\": at, \"llegada\": list(order),\n"
+        "               \"politica\": policy}\n"
+        "    return {\n"
+        '        "modelo": rebuilt,\n'
+        '        "solicitado": {"citas": len(trips),\n')
+    text = _replace_once(
+        text,
+        '        "hash_scope": "canonical JSON of this object without the '
+        'sha256 field",\n'
+        "    }\n",
+        '        "hash_scope": "canonical JSON of this object without the '
+        'sha256 field",\n'
+        '        "oraculo_offline": agenda["oraculo_offline"],\n'
+        '        "en_linea": agenda["en_linea"],\n'
+        '        "descomposicion_perdida": '
+        'agenda["descomposicion_perdida"],\n'
+        "    }\n")
+    return text
+
+
+def capacity_oracle_sheet(payload: dict[str, object]) -> str:
+    """The base sheet plus the H_ELQ_11b split, from the receipt's numbers."""
+    text = diagnostic_sheet(payload)
+    split = payload["descomposicion_perdida"]
+    oracle = payload["oraculo_offline"]
+    online = payload["en_linea"]
+    lines = [
+        "",
+        "## Descomposición de la pérdida (H_ELQ_11b)",
+        "",
+        f"- Demanda: {split['demanda']} min de ciclo.",
+        f"- Oráculo offline: {oracle['minutos']} min en {oracle['citas']} "
+        "citas con ventanas.",
+        f"- En línea: {online['politica']}, orden {online['orden']} → "
+        f"{online['minutos_ciclo']} min en {online['citas']} citas.",
+        f"- Congestión irreducible: {split['demanda']} − {split['optimo']} = "
+        f"{split['congestion_irreducible']} min "
+        f"({split['fraccion_congestion']} de la demanda).",
+        f"- Arrepentimiento en línea: {split['optimo']} − {split['servido']} = "
+        f"{split['arrepentimiento_online']} min "
+        f"({split['fraccion_arrepentimiento']} de la demanda).",
+        f"- Identidad: {split['congestion_irreducible']} + "
+        f"{split['arrepentimiento_online']} = {split['demanda']} − "
+        f"{split['servido']}.",
+        "",
+        "## Lectura",
+        "",
+        "La congestión es lo que ninguna política puede servir aunque vea el "
+        "futuro; el arrepentimiento es lo que el mostrador pierde por no "
+        "verlo. La suma es exacta, en minutos, sin estimaciones.",
+    ]
+    return text + "\n".join(lines) + "\n"
+
+
+def capacity_oracle_package(catalogue: tuple[int, ...] | list[int],
+                            transition: int, stations: int, window: int,
+                            demand: tuple[int, ...] | list[int],
+                            windows: tuple[tuple[int, int], ...]
+                            | list[tuple[int, int]],
+                            at: int, order, name: str = "diagnostico",
+                            policy: str = "primero_libre"
+                            ) -> dict[str, str]:
+    """The capacity package with the H_ELQ_11b split grafted in.
+
+    The base receipt, sheet and verifier are left byte for byte by
+    :func:`diagnostic_package`; this wrapper adds the arrival order to the model
+    and three derived fields: the exact offline oracle, the online schedule and
+    the split of the loss into irreducible congestion and online regret.  The
+    stations are homogeneous, so ``menor_catalogo`` would pick the same station
+    as ``primero_libre``; only the first-free rule is accepted.
+    """
+    if policy != "primero_libre":
+        raise ValueError("the capacity receipt is homogeneous: every station "
+                         "offers the same catalogue, so only primero_libre "
+                         "has a distinct meaning")
+    if len(demand) != len(windows):
+        raise ValueError(f"{len(demand)} bookings but {len(windows)} windows")
+    bookings = tuple((int(duration), int(a), int(b))
+                     for duration, (a, b) in zip(demand, windows))
+    positions = sorted(range(len(bookings)), key=lambda index: bookings[index])
+    rank = {original: position for position, original in enumerate(positions)}
+    arrival = _check_order(tuple(rank[int(index)] for index in order),
+                           len(bookings))
+    base = diagnostic_package(catalogue, transition, stations, window, demand,
+                              windows, at, name)
+    payload = json.loads(base["recibo_capacidad.json"])
+    payload.pop("sha256")
+    trips = tuple(bookings[index] for index in positions)
+    known = tuple(sorted(set(int(duration) for duration in catalogue)))
+    profile = (known,) * int(stations)
+    services = tuple(duration for duration, _, _ in trips)
+    appointments = tuple((a, b) for _, a, b in trips)
+    optimum = optimo_offline(known, transition, profile, window, services,
+                             appointments)
+    served = online_schedule(known, transition, profile, window, trips,
+                             policy, arrival)
+    split = loss_decomposition(known, transition, profile, window, services,
+                               appointments, served.minutes)
+    base_minutes = payload["ventanas"]["minutos"]
+    if optimum.minutes != base_minutes:
+        raise RuntimeError("the branch-and-bound oracle disagrees with the "
+                           "capacity receipt")
+    if split.requested != payload["solicitado"]["minutos_ciclo"]:
+        raise RuntimeError("the decomposition measures a different demand")
+    payload["modelo"]["llegada"] = list(arrival)
+    payload["modelo"]["politica"] = policy
+    payload["oraculo_offline"] = {"minutos": optimum.minutes,
+                                  "citas": optimum.jobs,
+                                  "nota": _ORACLE_NOTE}
+    payload["en_linea"] = served.as_dict()
+    payload["descomposicion_perdida"] = {
+        "demanda": split.requested,
+        "optimo": split.optimum,
+        "servido": split.served,
+        "congestion_irreducible": split.congestion,
+        "arrepentimiento_online": split.regret,
+        "fraccion_congestion": _fraction_text(
+            Fraction(split.congestion, split.requested)),
+        "fraccion_arrepentimiento": _fraction_text(
+            Fraction(split.regret, split.requested)),
+        "identidad": split.holds,
+    }
+    payload["sha256"] = digest(payload)
+    text = canonical(payload)
+    return {
+        "recibo_capacidad.json": text + "\n",
+        "verificar_capacidad_autonomo.py": capacity_oracle_verifier_text(),
+        "HOJA_DIAGNOSTICO.md": capacity_oracle_sheet(payload),
+    }

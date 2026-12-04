@@ -40,20 +40,31 @@ from itertools import permutations
 from pathlib import Path
 
 from exact_lattice_quantiles.cli import main
-from exact_lattice_quantiles.hetero import (case_from_data, example_case,
+from exact_lattice_quantiles.hetero import (capacity_oracle_package,
+                                            capacity_oracle_sheet,
+                                            capacity_oracle_verifier_text,
+                                            case_from_data, example_case,
                                             hetero_autonomous_verifier_text,
                                             hetero_package,
                                             hetero_receipt_from_case,
                                             hetero_receipt_text,
-                                            loss_cascade, online_oracle,
-                                            online_schedule, online_sweep,
+                                            hetero_schedule_oracle,
+                                            loss_cascade, loss_decomposition,
+                                            online_oracle, online_schedule,
+                                            online_sweep, optimo_offline,
                                             potential_loss,
                                             verify_hetero_receipt_text,
                                             write_hetero_package)
-from exact_lattice_quantiles.minimax import (H_ELQ_8_FLOOR, MINIMAX_POLICY,
-                                             minimax_census, minimax_value,
-                                             minimo_peor_caso, wait_floor,
-                                             wait_witness)
+from exact_lattice_quantiles.sequence import (autonomous_verifier_text,
+                                              diagnostic_package,
+                                              diagnostic_sheet,
+                                              write_diagnostic_package)
+from exact_lattice_quantiles.minimax import (H_ELQ_11_GAP, H_ELQ_11_VALUE,
+                                             H_ELQ_8_FLOOR, MINIMAX_POLICY,
+                                             migration_floor, migration_value,
+                                             migration_witness, minimax_census,
+                                             minimax_value, minimo_peor_caso,
+                                             wait_floor, wait_witness)
 
 TRANSITION = 10
 CATALOGUE = (30, 45, 60, 90)
@@ -634,7 +645,155 @@ class WaitGameTest(unittest.TestCase):
         self.assertIn("claim 5/6 REFUTADA", text)
 
 
-class ReservaReceiptTest(unittest.TestCase):
+class MigrationGameTest(unittest.TestCase):
+    """H_ELQ_11a: acceptance is irrevocable, repacking is not."""
+
+    profiles = (((30, 45, 60, 90), (30,)),
+                ((30, 45, 60, 90), (30, 60)),
+                ((30, 45), (30, 60, 90)),
+                ((30, 60), (60,)))
+
+    def test_the_game_prices_irrevocability_above_four_ninths(self) -> None:
+        floor = migration_floor(CATALOGUE, TRANSITION, self.profiles,
+                                180, 360, 60, 4)
+        self.assertEqual(floor.restricted, Fraction(4, 9))
+        self.assertEqual(floor.migration, H_ELQ_11_VALUE)
+        self.assertEqual(floor.migration, Fraction(11, 20))
+        self.assertEqual(floor.gap, H_ELQ_11_GAP)
+        self.assertEqual(floor.gap, Fraction(19, 180))
+        self.assertEqual(floor.verdict, "CONFIRMADA")
+        profile, window, size, value = floor.witness_migration
+        self.assertEqual(profile, ((30, 45, 60, 90), (30,)))
+        self.assertEqual((window, size), (180, 2))
+        self.assertEqual(value, Fraction(11, 20))
+        self.assertIsNotNone(floor.fixed)
+
+    def test_the_fixed_witness_accepts_three_and_fills_the_window(self) -> None:
+        witness = migration_witness(CATALOGUE, TRANSITION)
+        self.assertEqual(witness.served, 180)
+        self.assertEqual(witness.offline, 180)
+        self.assertEqual(witness.ratio, Fraction(1, 1))
+        self.assertEqual(witness.decisions, (True, True, True, False))
+        self.assertEqual(witness.accepted, (0, 1, 2))
+        self.assertEqual(witness.rejected, (3,))
+        payload = witness.as_dict()
+        self.assertEqual(payload["fraccion"], "1/1")
+        self.assertEqual(len(payload["aceptadas"]), 3)
+
+    def test_the_value_is_attained_by_a_fixed_sequence(self) -> None:
+        game = migration_value(CATALOGUE, TRANSITION,
+                               ((30, 45, 60, 90), (30,)), 180, 60, 2)
+        self.assertEqual(game.value, Fraction(11, 20))
+        self.assertTrue(game.attained)
+        self.assertEqual(game.witness.ratio, game.value)
+        self.assertEqual(game.witness.served, 55)
+        self.assertEqual(game.witness.offline, 100)
+
+    def test_the_short_horizon_value_is_attained_too(self) -> None:
+        game = migration_value(CATALOGUE, TRANSITION,
+                               ((30, 45), (30, 60, 90)), 180, 60, 4)
+        self.assertEqual(game.value, Fraction(9, 13))
+        self.assertTrue(game.attained)
+
+
+class DecompositionTest(unittest.TestCase):
+    """H_ELQ_11b: irreducible congestion plus online regret, exactly."""
+
+    profiles = (((30, 45, 60, 90), (30,)),
+                ((30, 45, 60, 90), (30, 60)),
+                ((30, 45), (30, 60, 90)),
+                ((30, 60), (60,)))
+
+    def test_the_oracle_agrees_with_the_independent_enumerator(self) -> None:
+        profile = ((30, 45), (30, 60, 90))
+        trips = ((30, 0, 80), (30, 0, 80), (90, 0, 20), (90, 0, 20))
+        demand = tuple(duration for duration, _, _ in trips)
+        windows = tuple((a, b) for _, a, b in trips)
+        oracle = optimo_offline(CATALOGUE, TRANSITION, profile, 180,
+                                demand, windows)
+        minutes, jobs = hetero_schedule_oracle(CATALOGUE, TRANSITION, profile,
+                                               180, demand, windows)
+        self.assertEqual((oracle.minutes, oracle.jobs), (minutes, jobs))
+        self.assertEqual(oracle.minutes, 180)
+        self.assertGreater(oracle.nodes, 0)
+
+    def test_the_decomposition_holds_case_by_case(self) -> None:
+        profile = ((30, 45), (30, 60, 90))
+        trips = ((30, 0, 80), (30, 0, 80), (90, 0, 20), (90, 0, 20))
+        demand = tuple(duration for duration, _, _ in trips)
+        windows = tuple((a, b) for _, a, b in trips)
+        served = minimax_value(CATALOGUE, TRANSITION, profile, 180, 60,
+                               4).served
+        self.assertEqual(served, 80)
+        split = loss_decomposition(CATALOGUE, TRANSITION, profile, 180,
+                                   demand, windows, served)
+        self.assertEqual(split.requested, 280)
+        self.assertEqual(split.optimum, 180)
+        self.assertEqual(split.served, 80)
+        self.assertEqual(split.congestion, 100)
+        self.assertEqual(split.regret, 100)
+        self.assertTrue(split.holds)
+        self.assertEqual(split.congestion + split.regret,
+                         split.requested - split.served)
+
+    def test_the_census_totals_the_two_causes(self) -> None:
+        census = minimax_census(CATALOGUE, TRANSITION, self.profiles,
+                                180, 360, 60, 4)
+        self.assertEqual(census.cases, 5440)
+        self.assertEqual(census.decomposition_violations, 0)
+        self.assertGreater(census.oracle_nodes, 0)
+        totals = {policy: split
+                  for policy, split in census.decomposition}
+        self.assertEqual(len(totals), 6)
+        for policy, split in totals.items():
+            self.assertTrue(split.holds, policy)
+            self.assertEqual(split.requested, 1327120)
+            self.assertEqual(split.optimum, 975715)
+            self.assertEqual(split.congestion, 351405)
+        self.assertEqual(totals[MINIMAX_POLICY].served, 957795)
+        self.assertEqual(totals[MINIMAX_POLICY].regret, 17920)
+        self.assertEqual(totals["primero_libre"].regret, 57650)
+        self.assertEqual(totals["menor_catalogo"].regret, 18190)
+        self.assertEqual(totals["potencial_semigrupo"].regret, 23165)
+        self.assertEqual(totals["escasez_semigrupo"].regret, 18190)
+        self.assertEqual(totals["reserva_especialista"].regret, 18190)
+        payload = census.as_dict()
+        self.assertEqual(payload["descomposicion_violaciones"], 0)
+        self.assertEqual(payload["nodos_oraculo"], census.oracle_nodes)
+        self.assertEqual(len(payload["descomposicion_perdida"]), 6)
+
+    def test_the_cli_reports_the_migration_and_the_split_only_when_asked(self) -> None:
+        common = ("agenda-minimax", "--perfiles", "30,45|30,60,90",
+                  "--first", "180", "--last", "180", "--step", "60",
+                  "--max-items", "4", "--json")
+        rc, text = run(*common)
+        self.assertEqual(rc, 0, text)
+        payload = json.loads(text)
+        self.assertNotIn("migracion", payload)
+        self.assertIn("descomposicion_perdida", payload)
+        rc, text = run(*(common + ("--migrate",)))
+        self.assertEqual(rc, 0, text)
+        payload = json.loads(text)
+        migration = payload["migracion"]
+        self.assertEqual(migration["sin_migracion"], "4/9")
+        self.assertEqual(migration["con_migracion"], "9/13")
+        self.assertEqual(migration["delta_irrev"], "29/117")
+        self.assertEqual(migration["veredicto"], "CONFIRMADA")
+        self.assertEqual(migration["testigo_fijo"]["fraccion"], "1/1")
+
+    def test_the_cli_text_names_the_two_numbers(self) -> None:
+        rc, text = run("agenda-minimax", "--perfiles", "30,45|30,60,90",
+                       "--first", "180", "--last", "180", "--step", "60",
+                       "--max-items", "4", "--migrate")
+        self.assertEqual(rc, 0, text)
+        self.assertIn("rho_mig*         9/13", text)
+        self.assertIn("delta_irrev 29/117", text)
+        self.assertIn("congestion", text)
+        self.assertIn("regret", text)
+        self.assertIn("VERDICT H_ELQ_11a", text)
+
+
+
     """H_ELQ_10b: reserva_especialista, in the census and in its package."""
 
     profiles = (((30, 45, 60, 90), (30,)),
@@ -752,6 +911,195 @@ class ReservaReceiptTest(unittest.TestCase):
                                     text=True)
         self.assertEqual(result.returncode, 1)
         self.assertIn("FALLA", result.stdout)
+
+
+class CapacityOraclePackageTest(unittest.TestCase):
+    """H_ELQ_11b: the capacity package carries the exact split of the loss."""
+
+    demand = (30, 30, 45, 90)
+    windows = ((0, 80), (0, 80), (0, 65), (0, 20))
+
+    def package(self) -> dict[str, str]:
+        return capacity_oracle_package(CATALOGUE, TRANSITION, 2, 180,
+                                       self.demand, self.windows, 0,
+                                       (0, 1, 2, 3), "demo")
+
+    def test_the_receipt_splits_the_loss_exactly(self) -> None:
+        payload = json.loads(self.package()["recibo_capacidad.json"])
+        self.assertEqual(payload["modelo"]["llegada"], [0, 1, 2, 3])
+        self.assertEqual(payload["modelo"]["politica"], "primero_libre")
+        self.assertEqual(payload["oraculo_offline"],
+                         {"minutos": 195, "citas": 3,
+                          "nota": "H_ELQ_11b: optimo exacto con ventanas"})
+        self.assertEqual(payload["en_linea"]["minutos_ciclo"], 135)
+        self.assertEqual(payload["en_linea"]["citas"], 3)
+        split = payload["descomposicion_perdida"]
+        self.assertEqual((split["demanda"], split["optimo"],
+                          split["servido"]), (235, 195, 135))
+        self.assertLessEqual(split["servido"], split["optimo"])
+        self.assertLessEqual(split["optimo"], split["demanda"])
+        self.assertEqual(split["congestion_irreducible"], 40)
+        self.assertEqual(split["arrepentimiento_online"], 60)
+        self.assertEqual(split["fraccion_congestion"], "8/47")
+        self.assertEqual(split["fraccion_arrepentimiento"], "12/47")
+        self.assertTrue(split["identidad"])
+        self.assertEqual(split["congestion_irreducible"]
+                         + split["arrepentimiento_online"],
+                         split["demanda"] - split["servido"])
+        optimum = optimo_offline(CATALOGUE, TRANSITION,
+                                 (CATALOGUE, CATALOGUE), 180, self.demand,
+                                 self.windows)
+        self.assertEqual((optimum.minutes, optimum.jobs), (195, 3))
+        self.assertEqual(payload["oraculo_offline"]["minutos"],
+                         optimum.minutes)
+        served = online_schedule(CATALOGUE, TRANSITION,
+                                 (CATALOGUE, CATALOGUE), 180,
+                                 tuple((duration, a, b) for duration, (a, b)
+                                       in zip(self.demand, self.windows)),
+                                 "primero_libre", (0, 1, 2, 3))
+        self.assertEqual(payload["en_linea"], served.as_dict())
+
+    def test_the_base_package_survives_byte_for_byte(self) -> None:
+        files = self.package()
+        extended = json.loads(files["recibo_capacidad.json"])
+        base = diagnostic_package(CATALOGUE, TRANSITION, 2, 180, self.demand,
+                                  self.windows, 0, "demo")
+        base_payload = json.loads(base["recibo_capacidad.json"])
+        base_payload.pop("sha256")
+        for key in ("oraculo_offline", "en_linea",
+                    "descomposicion_perdida", "sha256"):
+            extended.pop(key)
+        extended["modelo"].pop("llegada")
+        extended["modelo"].pop("politica")
+        self.assertEqual(extended, base_payload)
+        self.assertTrue(files["HOJA_DIAGNOSTICO.md"].startswith(
+            diagnostic_sheet(json.loads(files["recibo_capacidad.json"]))))
+        self.assertIn("H_ELQ_11b", files["HOJA_DIAGNOSTICO.md"])
+        base_sheet = diagnostic_sheet(
+            json.loads(base["recibo_capacidad.json"]))
+        self.assertNotIn("H_ELQ_11b", base_sheet)
+        self.assertEqual(autonomous_verifier_text(),
+                         diagnostic_package(CATALOGUE, TRANSITION, 2, 180,
+                                            self.demand, self.windows, 0,
+                                            "demo")
+                         ["verificar_capacidad_autonomo.py"])
+        self.assertNotEqual(files["verificar_capacidad_autonomo.py"],
+                            autonomous_verifier_text())
+        self.assertEqual(files["verificar_capacidad_autonomo.py"],
+                         capacity_oracle_verifier_text())
+        self.assertEqual(files, self.package())
+        for text in files.values():
+            self.assertNotIn("/Users", text)
+            self.assertNotIn("$HOME", text)
+
+    def test_two_runs_are_byte_identical_with_cmp(self) -> None:
+        with tempfile.TemporaryDirectory() as first:
+            with tempfile.TemporaryDirectory() as second:
+                write_diagnostic_package(first, self.package())
+                write_diagnostic_package(second, self.package())
+                for name in ("recibo_capacidad.json",
+                             "HOJA_DIAGNOSTICO.md",
+                             "verificar_capacidad_autonomo.py"):
+                    result = subprocess.run(
+                        ["cmp", "-s", str(Path(first) / name),
+                         str(Path(second) / name)], capture_output=True)
+                    self.assertEqual(result.returncode, 0, name)
+
+    def test_only_the_first_free_rule_is_meaningful(self) -> None:
+        with self.assertRaises(ValueError):
+            capacity_oracle_package(CATALOGUE, TRANSITION, 2, 180,
+                                    self.demand, self.windows, 0,
+                                    (0, 1, 2, 3), "demo", "menor_catalogo")
+        with tempfile.TemporaryDirectory() as directory:
+            rc, text = run("demand-receipt", "--durations", "30,45,60,90",
+                           "--transition", "10", "--stations", "2",
+                           "--window", "180", "--demanda", "30,30,45,90",
+                           "--ventanas", "0:80,0:80,0:65,0:20",
+                           "--politica", "menor_catalogo",
+                           "--paquete-diagnostico", "--salida-dir", directory)
+        self.assertEqual(rc, 3)
+        self.assertIn("--politica needs --llegada", text)
+
+    def test_the_standalone_verifier_accepts_and_refuses_one_byte(self) -> None:
+        files = self.package()
+        with tempfile.TemporaryDirectory() as directory:
+            write_diagnostic_package(directory, files)
+            receipt = Path(directory) / "recibo_capacidad.json"
+            verifier = Path(directory) / "verificar_capacidad_autonomo.py"
+            accepted = subprocess.run([sys.executable, "-B", str(verifier),
+                                       str(receipt)], capture_output=True,
+                                      text=True)
+            self.assertEqual(accepted.returncode, 0, accepted.stderr)
+            raw = bytearray(receipt.read_bytes())
+            marker = b'"arrepentimiento_online":60'
+            index = raw.index(marker) + len(marker) - 1
+            raw[index] = ord("1") if raw[index] != ord("1") else ord("2")
+            receipt.write_bytes(bytes(raw))
+            refused = subprocess.run([sys.executable, "-B", str(verifier),
+                                      str(receipt)], capture_output=True,
+                                     text=True)
+        self.assertEqual(refused.returncode, 1)
+        self.assertIn("FALLA", refused.stdout)
+
+    def test_the_verifier_under_python_39(self) -> None:
+        candidates = [path for path in ("/usr/bin/python3", "python3")
+                      if Path(path).exists() or path == "python3"]
+        files = self.package()
+        checked = False
+        with tempfile.TemporaryDirectory() as directory:
+            write_diagnostic_package(directory, files)
+            receipt = Path(directory) / "recibo_capacidad.json"
+            verifier = Path(directory) / "verificar_capacidad_autonomo.py"
+            pristine = receipt.read_bytes()
+            for python in candidates:
+                version = subprocess.run([python, "-V"], capture_output=True,
+                                         text=True)
+                text = (version.stdout + version.stderr).strip()
+                if "3.9" not in text:
+                    continue
+                checked = True
+                receipt.write_bytes(pristine)
+                accepted = subprocess.run(
+                    [python, "-B", str(verifier), str(receipt)],
+                    capture_output=True)
+                self.assertEqual(accepted.returncode, 0, accepted.stderr)
+                raw = bytearray(receipt.read_bytes())
+                marker = b'"congestion_irreducible":40'
+                index = raw.index(marker) + len(marker) - 1
+                raw[index] = ord("1")
+                receipt.write_bytes(bytes(raw))
+                refused = subprocess.run(
+                    [python, "-B", str(verifier), str(receipt)],
+                    capture_output=True)
+                self.assertEqual(refused.returncode, 1)
+        if not checked:
+            self.skipTest("no Python 3.9 on this machine")
+
+    def test_the_cli_writes_the_extended_package(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            rc, text = run("demand-receipt", "--durations", "30,45,60,90",
+                           "--transition", "10", "--stations", "2",
+                           "--window", "180", "--demanda", "30,30,45,90",
+                           "--ventanas", "0:80,0:80,0:65,0:20",
+                           "--llegada", "0,1,2,3", "--paquete-diagnostico",
+                           "--salida-dir", directory, "--nombre", "demo")
+            self.assertEqual(rc, 0, text)
+            payload = json.loads(
+                (Path(directory) / "recibo_capacidad.json").read_text(
+                    encoding="utf-8"))
+            self.assertEqual(payload["descomposicion_perdida"]["servido"],
+                             135)
+            rc, text = run("demand-receipt", "--durations", "30,45,60,90",
+                           "--transition", "10", "--stations", "2",
+                           "--window", "180", "--demanda", "30,30,45,90",
+                           "--ventanas", "0:80,0:80,0:65,0:20",
+                           "--paquete-diagnostico", "--salida-dir", directory,
+                           "--nombre", "demo")
+            self.assertEqual(rc, 0, text)
+            plain = json.loads(
+                (Path(directory) / "recibo_capacidad.json").read_text(
+                    encoding="utf-8"))
+            self.assertNotIn("descomposicion_perdida", plain)
 
 
 class EscasezReceiptTest(unittest.TestCase):

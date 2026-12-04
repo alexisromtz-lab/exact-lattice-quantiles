@@ -49,12 +49,14 @@ from .sequence import (autonomous_verifier_text, cancellation_residual,
                        schedule_oracle, schedule_optimum, sequence_sweep,
                        verify_diagnostic_receipt_text,
                        write_diagnostic_package)
-from .hetero import (case_from_data, example_case, hetero_package,
-                     hetero_receipt_text, hetero_sweep, loss_cascade,
-                     online_schedule, online_sweep, relocation_sweep,
-                     verify_hetero_receipt_text, write_hetero_package)
+from .hetero import (capacity_oracle_package, case_from_data, example_case,
+                     hetero_package, hetero_receipt_text, hetero_sweep,
+                     loss_cascade, online_schedule, online_sweep,
+                     relocation_sweep, verify_hetero_receipt_text,
+                     write_hetero_package)
 from .minimax import (H_ELQ_8_FLOOR, H_ELQ_9_WITNESS_WINDOW,
-                      MINIMAX_POLICY, minimax_census, wait_floor)
+                      MINIMAX_POLICY, migration_floor, minimax_census,
+                      wait_floor)
 from .lattice import (TABLE_BUDGET, MaskTableTooLarge, carriers, cell_widths,
                       grids, mask_table, median_oracle_census, period_of,
                       universe)
@@ -1990,16 +1992,22 @@ def _print_demand_receipt(catalogue: tuple[int, ...], transition: int,
                           windows: tuple[tuple[int, int], ...] | None = None,
                           cancel_at: int = 0,
                           package: bool = False,
-                          output_dir: str | None = None) -> int:
+                          output_dir: str | None = None,
+                          order: tuple[int, ...] | None = None,
+                          policy: str = "primero_libre") -> int:
     """The one-line per-demand receipt, or the three-file diagnostic package.
 
     Without ``package`` this is exactly H_ELQ_4's receipt.  With it the receipt
     grows appointments and a cancellation, and the command writes the receipt,
-    the standalone verifier and the one-page sheet.
+    the standalone verifier and the one-page sheet.  With ``order`` the package
+    also carries the H_ELQ_11b split: the exact offline oracle, the online
+    schedule and the two causes of the loss.
     """
     if not package:
         if windows is not None:
             raise ValueError("--ventanas needs --paquete-diagnostico")
+        if order is not None:
+            raise ValueError("--llegada needs --paquete-diagnostico")
         print(demand_receipt_text(catalogue, transition, stations, window,
                                   demand, name))
         return RC_OK
@@ -2010,8 +2018,15 @@ def _print_demand_receipt(catalogue: tuple[int, ...], transition: int,
                          "booking")
     if len(windows) != len(demand):
         raise ValueError(f"{len(demand)} bookings but {len(windows)} windows")
-    files = diagnostic_package(catalogue, transition, stations, window, demand,
-                               windows, cancel_at, name)
+    if order is None:
+        if policy != "primero_libre":
+            raise ValueError("--politica needs --llegada")
+        files = diagnostic_package(catalogue, transition, stations, window,
+                                   demand, windows, cancel_at, name)
+    else:
+        files = capacity_oracle_package(catalogue, transition, stations,
+                                        window, demand, windows, cancel_at,
+                                        order, name, policy)
     for path in write_diagnostic_package(output_dir, files):
         print(path)
     return RC_OK
@@ -2235,17 +2250,23 @@ def _print_minimax_sweep(catalogue: tuple[int, ...], transition: int,
                          profiles: tuple[tuple[tuple[int, ...], ...], ...],
                          first: int, last: int, step: int, max_items: int,
                          window_mode: str, as_json: bool,
-                         wait: bool = False) -> int:
+                         wait: bool = False,
+                         migrate: bool = False) -> int:
     """The exact arrival game and the six desk rules on the same census."""
     result = minimax_census(catalogue, transition, profiles, first, last,
                             step, max_items, window_mode)
     floor = (wait_floor(catalogue, transition, profiles, first, last, step,
                         max_items, window_mode) if wait else None)
+    migration = (migration_floor(catalogue, transition, profiles, first, last,
+                                 step, max_items, window_mode)
+                 if migrate else None)
     ok = result.verdict == "REFUTADA"
     if as_json:
         payload = result.as_dict()
         if floor is not None:
             payload["espera_deliberada"] = floor.as_dict()
+        if migration is not None:
+            payload["migracion"] = migration.as_dict()
         print(canonical(payload))
         return RC_OK if ok else RC_REFUTED
     print(f"catalogue {','.join(str(d) for d in result.catalogue)}"
@@ -2283,6 +2304,32 @@ def _print_minimax_sweep(catalogue: tuple[int, ...], transition: int,
                   f"  claim 5/6 "
                   f"{fixed.as_dict()['reclamacion']}")
         print(f"  VERDICT H_ELQ_10a          {floor.verdict}")
+    if migration is not None:
+        fixed = migration.fixed
+        print(f"  H_ELQ_11a no migration     {migration.restricted}"
+              f"  (H_ELQ_9 rule on this family)")
+        print(f"  H_ELQ_11a rho_mig*         {migration.migration}"
+              f"  delta_irrev {migration.gap}")
+        if fixed is None:
+            print(f"  H_ELQ_11a witness          window "
+                  f"{H_ELQ_9_WITNESS_WINDOW} is outside {first}..{last};"
+                  f" the fixed sequence is not measured here")
+        else:
+            print(f"  H_ELQ_11a witness          {fixed.served}"
+                  f"/{fixed.offline}  accepted "
+                  f"{sum(1 for decision in fixed.decisions if decision)}"
+                  f" of {len(fixed.decisions)}"
+                  f"  (H_ELQ_9 fixed sequence)")
+        print(f"  VERDICT H_ELQ_11a          {migration.verdict}")
+    for policy, decomposition in result.decomposition:
+        if policy != MINIMAX_POLICY:
+            continue
+        print(f"  H_ELQ_11b congestion       "
+              f"{decomposition.congestion} min irreducible"
+              f"  of {decomposition.requested} requested")
+        print(f"  H_ELQ_11b regret           "
+              f"{decomposition.regret} min online"
+              f"  ({policy}, {decomposition.nodes} oracle nodes)")
 
     def demand_text(demand: tuple[tuple[int, int, int], ...]) -> str:
         return "; ".join(f"{d} in [{a}, {b}]" for d, a, b in demand)
@@ -2782,6 +2829,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_demand_receipt.add_argument("--salida-dir", default=None,
                                   help="directory the diagnostic package is"
                                        " written to")
+    p_demand_receipt.add_argument(
+        "--llegada", default=None,
+        help="arrival order of the bookings, e.g. 0,2,1; requires"
+             " --paquete-diagnostico and adds the H_ELQ_11b split")
+    p_demand_receipt.add_argument(
+        "--politica", default="primero_libre",
+        help="desk rule used with --llegada (the capacity receipt is"
+             " homogeneous, so only primero_libre has a distinct meaning)")
 
     p_demand_verify = sub.add_parser(
         "demand-verify",
@@ -2869,6 +2924,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--wait", action="store_true",
         help="also solve the game with deliberate waiting inside each window"
              " (H_ELQ_10a)")
+    p_agenda_minimax.add_argument(
+        "--migrate", action="store_true",
+        help="also solve the game with irrevocable acceptance and repacking"
+             " (H_ELQ_11a), and print the loss decomposition (H_ELQ_11b)")
     p_agenda_minimax.add_argument("--json", action="store_true")
 
     p_hetero_verify = sub.add_parser(
@@ -3288,7 +3347,11 @@ def main(argv: list[str] | None = None) -> int:
                                          args.nombre or "diagnostico", windows,
                                          args.cancelacion,
                                          args.paquete_diagnostico,
-                                         args.salida_dir)
+                                         args.salida_dir,
+                                         (_int_list(args.llegada)
+                                          if args.llegada is not None
+                                          else None),
+                                         args.politica)
         if args.command == "sequence-sweep":
             return _print_sequence_sweep(_int_list(args.durations),
                                          args.transition,
@@ -3311,7 +3374,8 @@ def main(argv: list[str] | None = None) -> int:
             return _print_minimax_sweep(
                 _int_list(args.durations), args.transition,
                 _profile_list(args.perfiles), args.first, args.last, args.step,
-                args.max_items, args.modo_ventanas, args.json, args.wait)
+                args.max_items, args.modo_ventanas, args.json, args.wait,
+                args.migrate)
         if args.command == "hetero-verify":
             return _print_diagnostic_verify(args.receipt,
                                             verify_hetero_receipt_text,
