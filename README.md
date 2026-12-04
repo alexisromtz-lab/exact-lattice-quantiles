@@ -2544,9 +2544,10 @@ negative cause. For the recovery witness the split is exact and complete:
 
     20 + 80 + 0 + 100 = 200 = 280 - 80.
 
-The oracle is a separate minute-by-minute scan, not the interval rule. A census
-over four station profiles, every multiset up to four bookings and windows 180
-to 360 checks all 5,440 arrival cases against it:
+The oracle is a separate minute-by-minute scan, not the interval rule. At
+H_ELQ_7 a census over four station profiles, every multiset up to four bookings
+and windows 180 to 360 checked all 5,440 arrival cases against it; the H_ELQ_8
+section adds the third policy to the same census:
 
 ```
 $ PYTHONPATH=src python -m exact_lattice_quantiles.cli agenda-sweep \
@@ -2591,6 +2592,73 @@ no price, no prospect, no path, no clock. It is byte-identical on two runs,
 RC 0; one changed byte gives RC 1. The one-line receipt without a package keeps
 the H_ELQ_6 shape byte for byte.
 
+## A semigroup potential, and what it does not fix
+
+H_ELQ_8 asks whether the minutes can be priced *before* the next booking
+arrives. Each station's catalogue is a numerical semigroup `C_j`. The capacity
+a horizon `H` still sells is the largest element of `C_j` not above `H`,
+`cap_{C_j}(H) = max_upto(H, apery(cycles(C_j)))` — the H_ELQ_3 bound applied to
+one station. Placing a booking that ends at `t'` on a station whose last busy
+end is `t` destroys
+
+    dPhi_j = cap_{C_j}(W - t) - cap_{C_j}(W - t'),   t' = max(t, start + cycle)
+
+minutes of future capacity, and the third policy chooses the compatible station
+that minimises the key `(dPhi_j, |C_j|, start, j)`. A booking that lands in an
+earlier gap has `t' = t`, so it costs nothing: only the tail of the station is
+priced. The quantity is a non-negative integer, computed with `int` and
+`Fraction` only; no future booking is inspected, only the station's own clock
+and semigroup. The interval rule was checked against the minute-by-minute
+oracle for the new policy too: 0 discrepancies over the whole census.
+
+Over the same 5,440 arrival cases:
+
+| policy | losing cases | lost min | vs primero_libre | vs menor_catalogo | ratio |
+| --- | ---: | ---: | --- | --- | ---: |
+| `primero_libre` | 1,063 | 57,650 | — | — | 2/7 |
+| `menor_catalogo` | 548 | 18,190 | +39,795 / −335 in 544 / 13 cases | — | 8/19 |
+| `potencial_semigrupo` | 612 | 23,165 | +34,665 / −180 in 481 / 10 cases | +335 / −5,310 in 5 / 70 cases | 8/19 |
+
+The potential rescues 3 of the 13 regressions of `menor_catalogo`, and leaves
+10. Its net against the smallest catalogue is **−4,975 minutes**: it recovers
+335 in 5 cases and pays 5,310 in 70. The exact competitive ratios are
+`min served/offline` over the 5,320 cases with a positive optimum, held as
+`Fraction`: `2/7` for `primero_libre` and `8/19` for both
+`menor_catalogo` and the potential.
+
+**The pre-registered hierarchy** `rho_pot >= rho_cat >= rho_libre` is
+**CONFIRMADA as a weak inequality and REFUTADA as a strict one**. The potential
+lifts the floor above first-free (`2/7` to `8/19`) but only ties the smallest
+catalogue's floor; it does not raise the guaranteed floor, and it loses on
+aggregate. That is the honest boundary: looking one step along the station's
+semigroup is not enough to dominate the catalogue rule.
+
+**A recovery witness against the smallest catalogue.** Stations
+`A = {30,45,60,90}` and `B = {30,60}`, bookings 30 `[0,80]`, 30 `[0,80]`,
+45 `[0,65]` and 60 `[0,50]`, window 180. `primero_libre` serves 150 minutes,
+`menor_catalogo` 135, the potential all four for 205 — it keeps the long booking
+on the station that can still finish the day.
+
+**A regression witness against the smallest catalogue.** Same stations,
+bookings 45 `[0,125]`, 60 `[0,110]`, 90 `[0,80]`, in that order, window 240.
+`primero_libre` serves 125 minutes, `menor_catalogo` 225, the potential 125: it
+sees what seating the 60 would cost the 90 and refuses, matching first-free's
+loss rather than the catalogue rule's gain.
+
+**A worst-ratio witness.** Bookings 30 `[0,80]` and 90 `[0,20]` on
+`{30,45,60,90}` and `{30}` with window 180: first-free serves 40 of 140
+(`2/7`). The smallest catalogue and the potential both reach `8/19` on four 30
+and 45 minute bookings over `{30,45}` and `{30,60,90}` with window 180 (80 of
+190); neither beats that floor on this census.
+
+The packaged receipt for `policy="potencial_semigrupo"` adds
+`llegada.potencial_semigrupo`, `llegada.perdida_potencial_semigrupo`,
+`llegada.eficiencia_potencial` and recomputes the cascade with the potential's
+minutes. The sheet prints the potential's minutes, loss and efficiency. The
+base standalone verifier is kept **byte for byte** for the earlier policies; the
+extended one is the same template with the third branch grafted in, and it
+rebuilds the receipt under Python 3.9 as well. One changed byte gives RC 1.
+
 ## Exactness
 
 Everything the library computes and returns is `int` or
@@ -2605,7 +2673,7 @@ located with `Fraction` and confirmed with `int`, floors included.
 ## Verification
 
 ```
-python -m unittest discover -s tests -t .     # 678 tests
+python -m unittest discover -s tests -t .     # 687 tests
 exact-lattice-quantiles --self-test           # 170 checks, RC 0
 exact-lattice-quantiles median-oracle --max-period 6000    # 0 splits, RC 0
 exact-lattice-quantiles carrier-law --max-divisor 3000     # 245 gaps of 2999, RC 0

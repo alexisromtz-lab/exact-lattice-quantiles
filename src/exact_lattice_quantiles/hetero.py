@@ -87,6 +87,7 @@ __all__ = [
     "online_oracle",
     "online_schedule",
     "online_sweep",
+    "potential_loss",
     "relocation_rescue",
     "relocation_sweep",
     "station_catalogues",
@@ -588,7 +589,7 @@ class OnlineSchedule:
         }
 
 
-ONLINE_POLICIES = ("primero_libre", "menor_catalogo")
+ONLINE_POLICIES = ("primero_libre", "menor_catalogo", "potencial_semigrupo")
 
 
 def _check_policy(policy: str) -> str:
@@ -635,12 +636,37 @@ def _earliest_start_scan(busy: tuple[tuple[int, int], ...], a: int, b: int,
     return None
 
 
+def potential_loss(offered: tuple[int, ...], transition: int, window: int,
+                   busy: tuple[tuple[int, int], ...], start: int,
+                   cycle: int) -> int:
+    """The exact future capacity this placement destroys on one station.
+
+    The station's sellable horizon is measured with the same Apery bound that
+    H_ELQ_3 uses: ``cap_C(H)`` is the largest sum of cycles of ``C`` not above
+    ``H``.  Before the booking the station is free from its last busy end ``t``;
+    after the booking it is free from ``max(t, start + cycle)``.  The difference
+
+        dPhi = cap_C(window - t) - cap_C(window - max(t, start + cycle))
+
+    is a non-negative integer: starting earlier than ``t`` (in a gap) consumes
+    nothing of the tail horizon, so it costs zero.  No future booking is
+    inspected, only the semigroup of the station and its own clock.
+    """
+    last = max((end for _, end in busy), default=0)
+    after = max(last, start + cycle)
+    pattern = apery(cycles(offered, transition))
+    return (max_upto(window - last, pattern)
+            - max_upto(window - after, pattern))
+
+
 def _online(
         bookings: tuple[tuple[int, int, int], ...],
         catalogues: tuple[tuple[int, ...], ...], transition: int, window: int,
         policy: str, order: tuple[int, ...],
         find_start) -> OnlineSchedule:
     busy: list[list[tuple[int, int]]] = [[] for _ in catalogues]
+    patterns = ([apery(cycles(offered, transition)) for offered in catalogues]
+                if policy == "potencial_semigrupo" else [])
     minutes = 0
     jobs = 0
     mask = 0
@@ -662,6 +688,16 @@ def _online(
             station, start = min(
                 candidates,
                 key=lambda pair: (len(catalogues[pair[0]]), pair[1], pair[0]))
+        elif policy == "potencial_semigrupo":
+            def destruction(pair: tuple[int, int]) -> tuple[int, int, int, int]:
+                candidate, candidate_start = pair
+                last = max((end for _, end in busy[candidate]), default=0)
+                after = max(last, candidate_start + cycle)
+                cost = (max_upto(window - last, patterns[candidate])
+                        - max_upto(window - after, patterns[candidate]))
+                return (cost, len(catalogues[candidate]), candidate_start,
+                        candidate)
+            station, start = min(candidates, key=destruction)
         else:
             # First compatible station in catalogue order, not the earliest one.
             station, start = min(candidates, key=lambda pair: pair[0])
@@ -686,9 +722,13 @@ def online_schedule(catalogue: tuple[int, ...] | list[int], transition: int,
 
     ``primero_libre`` takes the first compatible station in catalogue order;
     ``menor_catalogo`` takes the compatible station with the smallest catalogue,
-    breaking ties by earliest start and then station index.  Both start the
-    booking as early as the appointment allows.  A booking that finds no
-    compatible station with room is dropped, never delayed past its window.
+    breaking ties by earliest start and then station index;
+    ``potencial_semigrupo`` takes the compatible station whose placement destroys
+    the least future semigroup capacity
+    ``cap_C(window - t) - cap_C(window - t')``, breaking ties by smaller
+    catalogue, earliest start and station index.  All three start the booking as
+    early as the appointment allows.  A booking that finds no compatible station
+    with room is dropped, never delayed past its window.
     """
     known = _durations(catalogue)
     stations = station_catalogues(known, catalogues)
@@ -785,7 +825,7 @@ def loss_cascade(ideal_minutes: int, divisible_minutes: int,
 
 @dataclass(frozen=True)
 class OnlineAdjudication:
-    """A census of arrival orders on heterogeneous stations, both policies."""
+    """A census of arrival orders on heterogeneous stations, three policies."""
 
     catalogue: tuple[int, ...]
     transition: int
@@ -811,6 +851,27 @@ class OnlineAdjudication:
     minimal_first_loss: tuple[tuple[int, int, int], ...]
     best_recovery: tuple[tuple[int, int, int], ...]
     worst_regression: tuple[tuple[int, int, int], ...]
+    potential_loss_cases: int
+    potential_lost_minutes: int
+    potential_recovered_cases: int
+    potential_recovered_minutes: int
+    potential_regressed_cases: int
+    potential_regressed_minutes: int
+    potential_better_cases: int
+    potential_better_minutes: int
+    potential_worse_cases: int
+    potential_worse_minutes: int
+    regressions_removed: int
+    ratio_cases: int
+    ratio_first: Fraction
+    ratio_smallest: Fraction
+    ratio_potential: Fraction
+    worst_first_ratio: tuple
+    worst_smallest_ratio: tuple
+    worst_potential_ratio: tuple
+    best_potential: tuple
+    worst_potential: tuple
+    minimal_potential_loss: tuple
 
     def _fraction(self, numerator: int) -> Fraction:
         if not self.requested_minutes:
@@ -820,6 +881,17 @@ class OnlineAdjudication:
     @property
     def net(self) -> int:
         return self.first_lost_minutes - self.smallest_lost_minutes
+
+    @property
+    def net_potential(self) -> int:
+        return (self.potential_recovered_minutes
+                - self.potential_regressed_minutes)
+
+    @property
+    def hierarchy(self) -> bool:
+        """The pre-registered guarantee order, measured, not assumed."""
+        return (self.ratio_potential >= self.ratio_smallest
+                >= self.ratio_first)
 
     @property
     def verdict(self) -> str:
@@ -838,6 +910,19 @@ class OnlineAdjudication:
                 "minutos": value,
             }
 
+        def ratio_witness(item) -> dict[str, object]:
+            demand, profile, window, order, served, offline = item
+            return {
+                "citas": [list(trip) for trip in demand],
+                "estaciones": [list(station) for station in profile],
+                "ventana": window,
+                "llegada": list(order),
+                "minutos_en_linea": served,
+                "minutos_offline": offline,
+                "fraccion": _fraction_text(
+                    Fraction(served, offline) if offline else Fraction(1, 1)),
+            }
+
         return {
             "catalogo": list(self.catalogue),
             "transicion": self.transition,
@@ -849,6 +934,7 @@ class OnlineAdjudication:
             "casos": self.cases,
             "casos_con_perdida_primero_libre": self.first_loss_cases,
             "casos_con_perdida_menor_catalogo": self.smallest_loss_cases,
+            "casos_con_perdida_potencial_semigrupo": self.potential_loss_cases,
             "casos_contra_oraculo": self.oracle_cases,
             "discrepancias_contra_oraculo_exacto": self.discrepancies,
             "minutos_pedidos": self.requested_minutes,
@@ -858,6 +944,9 @@ class OnlineAdjudication:
             "minutos_perdidos_menor_catalogo": self.smallest_lost_minutes,
             "fraccion_perdida_menor_catalogo": _fraction_text(
                 self._fraction(self.smallest_lost_minutes)),
+            "minutos_perdidos_potencial_semigrupo": self.potential_lost_minutes,
+            "fraccion_perdida_potencial_semigrupo": _fraction_text(
+                self._fraction(self.potential_lost_minutes)),
             "casos_que_recuperan": self.recovered_cases,
             "minutos_recuperados": self.recovered_minutes,
             "fraccion_recuperada": _fraction_text(
@@ -868,10 +957,56 @@ class OnlineAdjudication:
                 self._fraction(self.regressed_minutes)),
             "neto_menor_menos_primero": self.net,
             "fraccion_neta": _fraction_text(self._fraction(self.net)),
+            "potencial_menos_primero": {
+                "casos_que_recuperan": self.potential_recovered_cases,
+                "minutos_recuperados": self.potential_recovered_minutes,
+                "casos_que_regresan": self.potential_regressed_cases,
+                "minutos_regresados": self.potential_regressed_minutes,
+                "neto": self.net_potential,
+            },
+            "potencial_menos_menor_catalogo": {
+                "casos_que_recuperan": self.potential_better_cases,
+                "minutos_recuperados": self.potential_better_minutes,
+                "casos_que_regresan": self.potential_worse_cases,
+                "minutos_regresados": self.potential_worse_minutes,
+                "neto": self.potential_better_minutes
+                        - self.potential_worse_minutes,
+            },
+            "regresiones_de_menor_catalogo_que_desaparecen":
+                self.regressions_removed,
+            "razon_competitiva": {
+                "casos_con_optimo_positivo": self.ratio_cases,
+                "primero_libre": {
+                    "fraccion": _fraction_text(self.ratio_first),
+                    "peor_caso": ratio_witness(self.worst_first_ratio),
+                },
+                "menor_catalogo": {
+                    "fraccion": _fraction_text(self.ratio_smallest),
+                    "peor_caso": ratio_witness(self.worst_smallest_ratio),
+                },
+                "potencial_semigrupo": {
+                    "fraccion": _fraction_text(self.ratio_potential),
+                    "peor_caso": ratio_witness(self.worst_potential_ratio),
+                },
+                "jerarquia": {
+                    "potencial_ge_menor_catalogo":
+                        self.ratio_potential >= self.ratio_smallest,
+                    "menor_catalogo_ge_primero_libre":
+                        self.ratio_smallest >= self.ratio_first,
+                    "potencial_ge_primero_libre":
+                        self.ratio_potential >= self.ratio_first,
+                    "veredicto": "CONFIRMADA" if self.hierarchy
+                                 else "REFUTADA",
+                },
+            },
             "testigo_minimo_perdida": witness(self.minimal_first_loss),
             "mejor_perdida": witness(self.best_first_loss),
             "mejor_recuperacion": witness(self.best_recovery),
             "peor_regresion": witness(self.worst_regression),
+            "mejor_potencial_frente_a_primero": witness(self.best_potential),
+            "peor_potencial_frente_a_primero": witness(self.worst_potential),
+            "testigo_minimo_perdida_potencial":
+                witness(self.minimal_potential_loss),
             "veredicto": self.verdict,
         }
 
@@ -891,12 +1026,14 @@ def online_sweep(catalogue: tuple[int, ...] | list[int], transition: int,
                  first: int, last: int, step: int = 30,
                  max_items: int = 4, oracle_items: int = 3,
                  window_mode: str = "ajustada") -> OnlineAdjudication:
-    """Every arrival order of every demand, both policies, window by window.
+    """Every arrival order of every demand, three policies, window by window.
 
     Arrival orders are the distinct permutations of the bookings themselves, so
     two identical bookings do not produce duplicate cases.  The oracle is only
     asked for small demands, because it scans every minute and every
     permutation; the fast interval rule is checked against it where it is cheap.
+    The exact competitive ratio is the minimum of ``served / offline`` over the
+    census, held as a :class:`Fraction`, never as a rounded share.
     """
     known = _durations(catalogue)
     checked = tuple(station_catalogues(known, profile)
@@ -914,15 +1051,34 @@ def online_sweep(catalogue: tuple[int, ...] | list[int], transition: int,
     cases = 0
     first_loss_cases = 0
     smallest_loss_cases = 0
+    potential_loss_cases = 0
     oracle_cases = 0
     discrepancies = 0
     requested_minutes = 0
     first_lost_minutes = 0
     smallest_lost_minutes = 0
+    potential_lost_minutes = 0
     recovered_cases = 0
     recovered_minutes = 0
     regressed_cases = 0
     regressed_minutes = 0
+    potential_recovered_cases = 0
+    potential_recovered_minutes = 0
+    potential_regressed_cases = 0
+    potential_regressed_minutes = 0
+    potential_better_cases = 0
+    potential_better_minutes = 0
+    potential_worse_cases = 0
+    potential_worse_minutes = 0
+    regressions_removed = 0
+    ratio_cases = 0
+    ratio_first = Fraction(1, 1)
+    ratio_smallest = Fraction(1, 1)
+    ratio_potential = Fraction(1, 1)
+    empty_ratio = ((), checked[0], 0, (), 0, 0)
+    worst_first_ratio = empty_ratio
+    worst_smallest_ratio = empty_ratio
+    worst_potential_ratio = empty_ratio
     best_key = (-1, 0)
     best_first_loss = ((), checked[0], 0, (), 0)
     minimal_key = (10 ** 9, 0)
@@ -931,6 +1087,12 @@ def online_sweep(catalogue: tuple[int, ...] | list[int], transition: int,
     best_recovery = ((), checked[0], 0, (), 0)
     worst_regression_key = (-1, 0)
     worst_regression = ((), checked[0], 0, (), 0)
+    best_potential_key = (-1, 0)
+    best_potential = ((), checked[0], 0, (), 0)
+    worst_potential_key = (-1, 0)
+    worst_potential = ((), checked[0], 0, (), 0)
+    minimal_potential_key = (10 ** 9, 0)
+    minimal_potential_loss = ((), checked[0], 0, (), 0)
     for window in range(first, last + 1, step):
         for profile in checked:
             for demand in demands:
@@ -959,29 +1121,71 @@ def online_sweep(catalogue: tuple[int, ...] | list[int], transition: int,
                     served_smallest = _online(
                         trips, profile, transition, window, "menor_catalogo",
                         order, _earliest_start)
+                    served_potential = _online(
+                        trips, profile, transition, window,
+                        "potencial_semigrupo", order, _earliest_start)
                     cases += 1
                     requested_minutes += sum(duration + transition
                                              for duration in demand)
                     first_loss = scheduled.minutes - served_first.minutes
                     smallest_loss = (scheduled.minutes
                                      - served_smallest.minutes)
-                    if first_loss < 0 or smallest_loss < 0:
+                    potential_loss = (scheduled.minutes
+                                      - served_potential.minutes)
+                    if first_loss < 0 or smallest_loss < 0 or potential_loss < 0:
                         discrepancies += 1
                     cascade = loss_cascade(len(profile) * window, divisible,
                                            packed.minutes, scheduled.minutes,
                                            served_first.minutes)
+                    potential_cascade = loss_cascade(
+                        len(profile) * window, divisible, packed.minutes,
+                        scheduled.minutes, served_potential.minutes)
                     if not cascade["identidad"]:
+                        discrepancies += 1
+                    if not potential_cascade["identidad"]:
                         discrepancies += 1
                     if len(demand) <= oracle_items:
                         oracle_cases += 1
                         for policy, served in (
                                 ("primero_libre", served_first),
-                                ("menor_catalogo", served_smallest)):
+                                ("menor_catalogo", served_smallest),
+                                ("potencial_semigrupo", served_potential)):
                             if online_oracle(known, transition, profile, window,
                                             trips, policy,
                                             order) != (served.minutes,
                                                        served.jobs):
                                 discrepancies += 1
+                    if scheduled.minutes:
+                        ratio_cases += 1
+                        ratio = Fraction(served_first.minutes,
+                                         scheduled.minutes)
+                        if ratio > 1:
+                            discrepancies += 1
+                        if ratio < ratio_first:
+                            ratio_first = ratio
+                            worst_first_ratio = (trips, profile, window, order,
+                                                 served_first.minutes,
+                                                 scheduled.minutes)
+                        ratio = Fraction(served_smallest.minutes,
+                                         scheduled.minutes)
+                        if ratio > 1:
+                            discrepancies += 1
+                        if ratio < ratio_smallest:
+                            ratio_smallest = ratio
+                            worst_smallest_ratio = (trips, profile, window,
+                                                    order,
+                                                    served_smallest.minutes,
+                                                    scheduled.minutes)
+                        ratio = Fraction(served_potential.minutes,
+                                         scheduled.minutes)
+                        if ratio > 1:
+                            discrepancies += 1
+                        if ratio < ratio_potential:
+                            ratio_potential = ratio
+                            worst_potential_ratio = (trips, profile, window,
+                                                     order,
+                                                     served_potential.minutes,
+                                                     scheduled.minutes)
                     if first_loss:
                         first_loss_cases += 1
                         first_lost_minutes += first_loss
@@ -998,6 +1202,14 @@ def online_sweep(catalogue: tuple[int, ...] | list[int], transition: int,
                     if smallest_loss:
                         smallest_loss_cases += 1
                         smallest_lost_minutes += smallest_loss
+                    if potential_loss:
+                        potential_loss_cases += 1
+                        potential_lost_minutes += potential_loss
+                        key = (len(demand), -potential_loss)
+                        if key < minimal_potential_key:
+                            minimal_potential_key = key
+                            minimal_potential_loss = (trips, profile, window,
+                                                      order, potential_loss)
                     difference = (served_smallest.minutes
                                   - served_first.minutes)
                     if difference > 0:
@@ -1017,13 +1229,50 @@ def online_sweep(catalogue: tuple[int, ...] | list[int], transition: int,
                             worst_regression_key = key
                             worst_regression = (trips, profile, window, order,
                                                 loss)
+                    against_first = (served_potential.minutes
+                                     - served_first.minutes)
+                    if against_first >= 0 and difference < 0:
+                        regressions_removed += 1
+                    if against_first > 0:
+                        potential_recovered_cases += 1
+                        potential_recovered_minutes += against_first
+                        key = (against_first, -len(demand))
+                        if key > best_potential_key:
+                            best_potential_key = key
+                            best_potential = (trips, profile, window, order,
+                                              against_first)
+                    elif against_first < 0:
+                        potential_regressed_cases += 1
+                        loss = -against_first
+                        potential_regressed_minutes += loss
+                        key = (loss, -len(demand))
+                        if key > worst_potential_key:
+                            worst_potential_key = key
+                            worst_potential = (trips, profile, window, order,
+                                               loss)
+                    against_smallest = (served_potential.minutes
+                                        - served_smallest.minutes)
+                    if against_smallest > 0:
+                        potential_better_cases += 1
+                        potential_better_minutes += against_smallest
+                    elif against_smallest < 0:
+                        potential_worse_cases += 1
+                        potential_worse_minutes += -against_smallest
     return OnlineAdjudication(
         tuple(known), transition, checked, first, last, step, max_items,
         window_mode, cases, first_loss_cases, smallest_loss_cases, oracle_cases,
         discrepancies, requested_minutes, first_lost_minutes,
         smallest_lost_minutes, recovered_cases, recovered_minutes,
         regressed_cases, regressed_minutes, best_first_loss,
-        minimal_first_loss, best_recovery, worst_regression)
+        minimal_first_loss, best_recovery, worst_regression,
+        potential_loss_cases, potential_lost_minutes,
+        potential_recovered_cases, potential_recovered_minutes,
+        potential_regressed_cases, potential_regressed_minutes,
+        potential_better_cases, potential_better_minutes,
+        potential_worse_cases, potential_worse_minutes, regressions_removed,
+        ratio_cases, ratio_first, ratio_smallest, ratio_potential,
+        worst_first_ratio, worst_smallest_ratio, worst_potential_ratio,
+        best_potential, worst_potential, minimal_potential_loss)
 
 
 def example_case() -> dict[str, object]:
@@ -1885,7 +2134,14 @@ def hetero_receipt_from_case(catalogue: tuple[int, ...] | list[int],
                         checked_order, _earliest_start)
         smallest = _online(trips, stations, transition, window,
                            "menor_catalogo", checked_order, _earliest_start)
-        real = first if policy == "primero_libre" else smallest
+        potential = None
+        if policy == "potencial_semigrupo":
+            potential = _online(trips, stations, transition, window,
+                                "potencial_semigrupo", checked_order,
+                                _earliest_start)
+            real = potential
+        else:
+            real = first if policy == "primero_libre" else smallest
         cascade = loss_cascade(len(stations) * window, product, packed.minutes,
                                scheduled.minutes, real.minutes)
         difference = smallest.minutes - first.minutes
@@ -1907,6 +2163,15 @@ def hetero_receipt_from_case(catalogue: tuple[int, ...] | list[int],
                           if scheduled.minutes - real.minutes
                           else "LLEGADA_COMPATIBLE"),
         }
+        if potential is not None:
+            arrival_block["potencial_semigrupo"] = potential.as_dict()
+            arrival_block["perdida_potencial_semigrupo"] = (
+                scheduled.minutes - potential.minutes)
+            arrival_block["eficiencia_potencial"] = _fraction_text(
+                Fraction(potential.minutes, scheduled.minutes)
+                if scheduled.minutes else Fraction(0, 1))
+            arrival_block["mejora_potencial_frente_a_primero"] = (
+                potential.minutes - first.minutes)
     assignment_loss = packed.minutes - myopic.minutes
     window_loss = packed.minutes - plan_minutes
     if assignment_loss:
@@ -2610,8 +2875,95 @@ if __name__ == "__main__":
 '''
 
 
-def hetero_autonomous_verifier_text() -> str:
-    """The standalone heterogeneous verifier, as the exact text written out."""
+_POTENTIAL_ONLINE_BRANCH = '''        elif policy == "potencial_semigrupo":
+            def destruction(pair):
+                candidate, candidate_start = pair
+                last = max([0] + [end for _, end in busy[candidate]])
+                after = max(last, candidate_start + cycle)
+                cost = (max_upto(capacity - last, patterns[candidate])
+                        - max_upto(capacity - after, patterns[candidate]))
+                return (cost, len(stations[candidate]), candidate_start,
+                        candidate)
+            station, start = min(candidates, key=destruction)
+'''
+
+
+def _replace_once(text: str, old: str, new: str) -> str:
+    if text.count(old) != 1:
+        raise RuntimeError("the verifier template no longer matches its graft")
+    return text.replace(old, new, 1)
+
+
+def _potential_verifier_text() -> str:
+    """The base verifier with the semigroup-potential policy grafted in.
+
+    Five exact insertions: the per-station Apery patterns, the third branch of
+    ``online``, the accepted policy name, the third simulation and the extra
+    arrival fields.  Every graft is checked to land once, so a drifting
+    template fails loudly instead of emitting a silent copy.
+    """
+    text = _HETERO_VERIFIER_TEXT
+    text = _replace_once(
+        text,
+        "    busy = [[] for _ in stations]\n    minutes = 0\n",
+        "    busy = [[] for _ in stations]\n"
+        "    patterns = [apery(tuple(sorted(set(d + tau for d in offered))))\n"
+        "                for offered in stations]\n"
+        "    minutes = 0\n")
+    text = _replace_once(
+        text,
+        "        else:\n"
+        "            station, start = min(candidates, key=lambda pair: pair[0])\n",
+        _POTENTIAL_ONLINE_BRANCH
+        + "        else:\n"
+        "            station, start = min(candidates, key=lambda pair: pair[0])\n")
+    text = _replace_once(
+        text,
+        '        if policy not in ("primero_libre", "menor_catalogo"):\n',
+        '        if policy not in ("primero_libre", "menor_catalogo",\n'
+        '                          "potencial_semigrupo"):\n')
+    text = _replace_once(
+        text,
+        '        real = first if policy == "primero_libre" else smallest\n',
+        '        potential = None\n'
+        '        if policy == "potencial_semigrupo":\n'
+        '            potential = online(trips, stations, capacity, tau,\n'
+        '                               "potencial_semigrupo", order)\n'
+        '            real = potential\n'
+        '        else:\n'
+        '            real = first if policy == "primero_libre" else smallest\n')
+    text = _replace_once(
+        text,
+        '            "veredicto": ("LLEGADA_RESTRINGE"\n'
+        '                          if scheduled - real["minutos_ciclo"]\n'
+        '                          else "LLEGADA_COMPATIBLE"),\n'
+        '        }\n',
+        '            "veredicto": ("LLEGADA_RESTRINGE"\n'
+        '                          if scheduled - real["minutos_ciclo"]\n'
+        '                          else "LLEGADA_COMPATIBLE"),\n'
+        '        }\n'
+        '        if potential is not None:\n'
+        '            arrival["potencial_semigrupo"] = potential\n'
+        '            arrival["perdida_potencial_semigrupo"] = (\n'
+        '                scheduled - potential["minutos_ciclo"])\n'
+        '            arrival["eficiencia_potencial"] = fraction_text(\n'
+        '                potential["minutos_ciclo"], scheduled)\n'
+        '            arrival["mejora_potencial_frente_a_primero"] = (\n'
+        '                potential["minutos_ciclo"] - first["minutos_ciclo"])\n')
+    return text
+
+
+def hetero_autonomous_verifier_text(policy: str = "primero_libre") -> str:
+    """The standalone heterogeneous verifier, as the exact text written out.
+
+    The base text is returned byte for byte for every earlier policy.  Only
+    ``potencial_semigrupo`` asks for the extended copy, built by grafting the
+    third branch onto the same template, so packages shipped before H_ELQ_8
+    keep their exact bytes.
+    """
+    _check_policy(policy)
+    if policy == "potencial_semigrupo":
+        return _potential_verifier_text()
     return _HETERO_VERIFIER_TEXT
 
 
@@ -2698,6 +3050,13 @@ def hetero_sheet(payload: dict[str, object]) -> str:
             f"{arrival['perdida_menor_catalogo']}); diferencia "
             f"{arrival['diferencia_menor_menos_primero']} = "
             f"{arrival['fraccion_diferencia']}.")
+        if "potencial_semigrupo" in arrival:
+            potential = arrival["potencial_semigrupo"]
+            lines.append(
+                f"- Potencial de semigrupo: {potential['minutos_ciclo']} min "
+                f"(pérdida {arrival['perdida_potencial_semigrupo']}); "
+                f"eficiencia {arrival['eficiencia_potencial']} frente al "
+                f"óptimo offline; {potential['citas']} citas colocadas.")
     lines.extend([
         "",
         "## Cancelación",
@@ -2763,14 +3122,17 @@ def hetero_package(catalogue: tuple[int, ...] | list[int], transition: int,
     """The three deterministic artifacts of the heterogeneous diagnostic.
 
     The package carries the arrival simulation and the four-term loss cascade;
-    the one-line receipt keeps the H_ELQ_6 shape byte for byte.
+    the one-line receipt keeps the H_ELQ_6 shape byte for byte.  When the policy
+    is ``potencial_semigrupo`` the receipt also carries that schedule and its
+    efficiency, and the verifier is the extended copy of the same template.
     """
     text = hetero_receipt_text(catalogue, transition, catalogues, window,
                                bookings, name, cancelled, at, plan, labels,
                                order, policy, True)
     return {
         "recibo_heterogeneo.json": text + "\n",
-        "verificar_heterogeneo_autonomo.py": _HETERO_VERIFIER_TEXT,
+        "verificar_heterogeneo_autonomo.py":
+            hetero_autonomous_verifier_text(policy),
         "HOJA_HETEROGENEA.md": hetero_sheet(json.loads(text)),
     }
 

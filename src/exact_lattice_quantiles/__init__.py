@@ -68,7 +68,8 @@ from .hetero import (HeteroAdjudication, HeteroCensus, HeteroFirstFit,
                      hetero_receipt_from_case, hetero_receipt_text, hetero_sheet,
                      hetero_schedule_optimum, hetero_schedule_oracle,
                      hetero_sweep, load_case, loss_cascade, online_oracle,
-                     online_schedule, online_sweep, relocation_rescue,
+                     online_schedule, online_sweep, potential_loss,
+                     relocation_rescue,
                      relocation_sweep, station_catalogues,
                      verify_hetero_receipt_text, write_hetero_package)
 from .ceiling import (Ceiling, InfeasibleAboveInstanceCeiling,
@@ -115,7 +116,7 @@ from .solve import (OK, PROBES_INSUFFICIENT, UNDERCOVERED,
                     InfeasibleWithinBudget, Schedule, ladder,
                     solve_lattice_schedule)
 
-__version__ = "0.34.0"
+__version__ = "0.35.0"
 
 __all__ = [
     "Ceiling",
@@ -313,6 +314,7 @@ __all__ = [
     "hetero_schedule_oracle",
     "hetero_sweep",
     "load_case",
+    "potential_loss",
     "relocation_rescue",
     "relocation_sweep",
     "station_catalogues",

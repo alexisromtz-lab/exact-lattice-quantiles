@@ -3,17 +3,22 @@
 H_ELQ_6 measured the catalogue per station and the appointments, but it still
 served the demand in one batch: the optimizer chose the order of the day.  A
 real desk cannot.  Bookings arrive one by one, and when a booking arrives the
-desk either places it in a compatible station with room or drops it.  Two
+desk either places it in a compatible station with room or drops it.  Three
 honest rules are compared:
 
-    primero_libre    the first compatible station in catalogue order,
-    menor_catalogo   the compatible station with the smallest catalogue.
+    primero_libre      the first compatible station in catalogue order,
+    menor_catalogo     the compatible station with the smallest catalogue,
+    potencial_semigrupo the station whose placement destroys the least future
+                       semigroup capacity, ``cap_C(W - t) - cap_C(W - t')``.
 
-Neither dominates.  A small catalogue protects the specialist, but it can also
-send a long booking to the only station that could take a later one.  The exact
-reference is the interval rule checked against a minute-by-minute scan, so a
-wrong earliest start is reported rather than repeated.  The loss against the
-offline plan is split into four non-negative, exact causes:
+None dominates.  A small catalogue protects the specialist, but it can also
+send a long booking to the only station that could take a later one.  The
+semigroup potential looks one step ahead along each station's own clock, so it
+rescues some of those losses and still pays for others; the census reports both
+directions instead of assuming the hierarchy.  The exact reference is the
+interval rule checked against a minute-by-minute scan, so a wrong earliest start
+is reported rather than repeated.  The loss against the offline plan is split
+into four non-negative, exact causes:
 
     ideal >= divisible >= packed >= scheduled >= online,
 
@@ -36,11 +41,13 @@ from pathlib import Path
 
 from exact_lattice_quantiles.cli import main
 from exact_lattice_quantiles.hetero import (case_from_data, example_case,
+                                            hetero_autonomous_verifier_text,
                                             hetero_package,
                                             hetero_receipt_from_case,
                                             hetero_receipt_text,
                                             loss_cascade, online_oracle,
                                             online_schedule, online_sweep,
+                                            potential_loss,
                                             verify_hetero_receipt_text,
                                             write_hetero_package)
 
@@ -129,6 +136,112 @@ class OnlinePolicyTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             online_schedule(CATALOGUE, TRANSITION, profile, 140,
                             ((30, 0, 100),), "primero_libre", (1,))
+
+
+class PotentialPolicyTest(unittest.TestCase):
+    """H_ELQ_8: the semigroup potential, measured and not assumed."""
+
+    def test_the_potential_never_goes_negative(self) -> None:
+        self.assertEqual(potential_loss((30, 60), TRANSITION, 240, (), 0, 40),
+                         40)
+        # Starting inside an earlier gap consumes none of the tail horizon.
+        self.assertEqual(
+            potential_loss((30, 60), TRANSITION, 240, ((60, 100),), 0, 40), 0)
+        self.assertEqual(
+            potential_loss((30, 60), TRANSITION, 240, ((60, 100),), 100, 40),
+            60)
+        for start in range(0, 201):
+            value = potential_loss((30, 60), TRANSITION, 240,
+                                   ((60, 100),), start, 40)
+            self.assertGreaterEqual(value, 0)
+
+    def test_the_semigroup_policy_matches_the_minute_oracle(self) -> None:
+        profiles = (((30, 60), (60,)), ((30, 90), (30,)),
+                    ((30, 45), (30, 60, 90)))
+        demands = [(30,), (60,), (30, 60), (60, 60), (30, 60, 60)]
+        checked = 0
+        for profile in profiles:
+            for demand in demands:
+                for window in (180, 240):
+                    windows = tuple((0, window - duration - TRANSITION)
+                                    for duration in demand)
+                    if any(b < 0 for _, b in windows):
+                        continue
+                    trips = tuple((duration, a, b)
+                                  for duration, (a, b)
+                                  in zip(demand, windows))
+                    seen = set()
+                    for order in permutations(range(len(trips))):
+                        signature = tuple(trips[index] for index in order)
+                        if signature in seen:
+                            continue
+                        seen.add(signature)
+                        served = online_schedule(
+                            CATALOGUE, TRANSITION, profile, window, trips,
+                            "potencial_semigrupo", order)
+                        self.assertEqual(
+                            online_oracle(CATALOGUE, TRANSITION, profile,
+                                          window, trips,
+                                          "potencial_semigrupo", order),
+                            (served.minutes, served.jobs))
+                        checked += 1
+        self.assertGreater(checked, 0)
+
+    def test_the_potential_beats_the_smallest_catalogue_on_a_witness(self) -> None:
+        profile = ((30, 45, 60, 90), (30, 60))
+        trips = ((30, 0, 80), (30, 0, 80), (45, 0, 65), (60, 0, 50))
+        first = online_schedule(CATALOGUE, TRANSITION, profile, 180, trips,
+                                "primero_libre")
+        smallest = online_schedule(CATALOGUE, TRANSITION, profile, 180, trips,
+                                   "menor_catalogo")
+        potential = online_schedule(CATALOGUE, TRANSITION, profile, 180, trips,
+                                    "potencial_semigrupo")
+        self.assertEqual((first.minutes, first.jobs), (150, 3))
+        self.assertEqual((smallest.minutes, smallest.jobs), (135, 3))
+        self.assertEqual((potential.minutes, potential.jobs), (205, 4))
+        self.assertEqual(potential.minutes - smallest.minutes, 70)
+
+    def test_the_potential_still_pays_for_a_long_booking(self) -> None:
+        profile = ((30, 45, 60, 90), (30, 60))
+        trips = ((45, 0, 125), (60, 0, 110), (90, 0, 80))
+        order = (0, 1, 2)
+        first = online_schedule(CATALOGUE, TRANSITION, profile, 240, trips,
+                                "primero_libre", order)
+        smallest = online_schedule(CATALOGUE, TRANSITION, profile, 240, trips,
+                                   "menor_catalogo", order)
+        potential = online_schedule(CATALOGUE, TRANSITION, profile, 240, trips,
+                                    "potencial_semigrupo", order)
+        self.assertEqual(first.minutes, 125)
+        self.assertEqual(smallest.minutes, 225)
+        self.assertEqual(potential.minutes, 125)
+        self.assertEqual(smallest.minutes - potential.minutes, 100)
+
+    def test_the_exact_ratio_is_bounded_and_ordered(self) -> None:
+        census = online_sweep(CATALOGUE, TRANSITION,
+                              (((30, 60), (60,)), ((30, 90), (30,))),
+                              180, 240, 60, 3, 3)
+        ratios = (census.ratio_first, census.ratio_smallest,
+                  census.ratio_potential)
+        for ratio in ratios:
+            self.assertIsInstance(ratio, Fraction)
+            self.assertGreater(ratio, 0)
+            self.assertLessEqual(ratio, 1)
+        self.assertGreaterEqual(census.ratio_potential, census.ratio_smallest)
+        self.assertGreaterEqual(census.ratio_smallest, census.ratio_first)
+        self.assertTrue(census.hierarchy)
+        payload = census.as_dict()
+        self.assertEqual(
+            payload["razon_competitiva"]["jerarquia"]["veredicto"],
+            "CONFIRMADA")
+        for policy in ("primero_libre", "menor_catalogo",
+                       "potencial_semigrupo"):
+            witness = payload["razon_competitiva"][policy]["peor_caso"]
+            if witness["minutos_offline"]:
+                self.assertEqual(Fraction(witness["fraccion"]),
+                                 Fraction(witness["minutos_en_linea"],
+                                          witness["minutos_offline"]))
+            else:
+                self.assertEqual(witness["fraccion"], "1/1")
 
 
 class CascadeTest(unittest.TestCase):
@@ -278,6 +391,92 @@ class ReceiptAgendaTest(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stderr)
             if not checked:
                 self.skipTest("no Python 3.9 on this machine")
+
+
+class PotentialReceiptTest(unittest.TestCase):
+    """H_ELQ_8c: the extended receipt, its sheet and its own verifier."""
+
+    def package(self) -> dict[str, str]:
+        case = case_from_data(example_case())
+        bookings = tuple((duration, a, b)
+                         for duration, (a, b)
+                         in zip(case["demanda"], case["ventanas"]))
+        return hetero_package(case["catalogo"], case["transicion"],
+                              case["catalogos"], case["ventana"], bookings,
+                              case["rotulo"], 0, 0, order=(0, 2, 1),
+                              policy="potencial_semigrupo")
+
+    def test_the_potential_package_carries_the_efficiency(self) -> None:
+        files = self.package()
+        payload = json.loads(files["recibo_heterogeneo.json"])
+        self.assertEqual(payload["modelo"]["politica"],
+                         "potencial_semigrupo")
+        arrival = payload["llegada"]
+        self.assertIn("potencial_semigrupo", arrival)
+        self.assertEqual(arrival["potencial_semigrupo"]["minutos_ciclo"], 110)
+        self.assertEqual(arrival["perdida_potencial_semigrupo"], 0)
+        self.assertEqual(arrival["eficiencia_potencial"], "1/1")
+        self.assertEqual(payload["cascada_perdida"]["real_minutos"], 110)
+        self.assertIn("Potencial de semigrupo",
+                      files["HOJA_HETEROGENEA.md"])
+        self.assertLess(len(files["HOJA_HETEROGENEA.md"].splitlines()), 50)
+        self.assertEqual(verify_hetero_receipt_text(
+            files["recibo_heterogeneo.json"]), 0)
+        for text in files.values():
+            self.assertNotIn("/Users", text)
+            self.assertNotIn("$HOME", text)
+        self.assertEqual(files, self.package())
+
+    def test_the_extended_verifier_leaves_the_base_untouched(self) -> None:
+        base = hetero_autonomous_verifier_text()
+        explicit = hetero_autonomous_verifier_text("primero_libre")
+        self.assertEqual(base, explicit)
+        self.assertNotIn("potencial_semigrupo", base)
+        extended = hetero_autonomous_verifier_text("potencial_semigrupo")
+        self.assertIn("potencial_semigrupo", extended)
+        self.assertGreater(len(extended), len(base))
+        files = self.package()
+        self.assertEqual(files["verificar_heterogeneo_autonomo.py"], extended)
+
+    def test_the_potential_verifier_under_python_39(self) -> None:
+        candidates = [path for path in ("/usr/bin/python3", "python3")
+                      if Path(path).exists() or path == "python3"]
+        files = self.package()
+        with tempfile.TemporaryDirectory() as directory:
+            write_hetero_package(directory, files)
+            receipt = Path(directory) / "recibo_heterogeneo.json"
+            verifier = Path(directory) / "verificar_heterogeneo_autonomo.py"
+            checked = False
+            for python in candidates:
+                version = subprocess.run([python, "-V"], capture_output=True,
+                                         text=True)
+                text = (version.stdout + version.stderr).strip()
+                if "3.9" not in text:
+                    continue
+                checked = True
+                result = subprocess.run(
+                    [python, "-B", str(verifier), str(receipt)],
+                    capture_output=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+            if not checked:
+                self.skipTest("no Python 3.9 on this machine")
+
+    def test_one_changed_potential_byte_is_refused(self) -> None:
+        files = self.package()
+        with tempfile.TemporaryDirectory() as directory:
+            write_hetero_package(directory, files)
+            receipt = Path(directory) / "recibo_heterogeneo.json"
+            verifier = Path(directory) / "verificar_heterogeneo_autonomo.py"
+            raw = bytearray(receipt.read_bytes())
+            marker = b'"perdida_potencial_semigrupo":0'
+            index = raw.index(marker) + len(marker) - 1
+            raw[index] = ord("5")
+            receipt.write_bytes(bytes(raw))
+            result = subprocess.run([sys.executable, "-B", str(verifier),
+                                     str(receipt)], capture_output=True,
+                                    text=True)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("FALLA", result.stdout)
 
 
 class TemplateTest(unittest.TestCase):

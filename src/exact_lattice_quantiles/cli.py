@@ -2148,7 +2148,7 @@ def _print_online_sweep(catalogue: tuple[int, ...], transition: int,
                         first: int, last: int, step: int, max_items: int,
                         oracle_items: int, window_mode: str,
                         as_json: bool) -> int:
-    """Every arrival order, both desk policies, against the exact offline plan."""
+    """Every arrival order, three desk policies, against the exact offline plan."""
     result = online_sweep(catalogue, transition, profiles, first, last, step,
                           max_items, oracle_items, window_mode)
     ok = result.verdict == "CONFIRMADA"
@@ -2163,17 +2163,36 @@ def _print_online_sweep(catalogue: tuple[int, ...], transition: int,
     print(f"  cases                      {result.cases}")
     print(f"  cases with a loss          {result.first_loss_cases}"
           f" (primero_libre) / {result.smallest_loss_cases}"
-          f" (menor_catalogo)")
+          f" (menor_catalogo) / {result.potential_loss_cases}"
+          f" (potencial_semigrupo)")
     print(f"  cases against the oracle   {result.oracle_cases}")
     print(f"  discrepancies              {result.discrepancies}")
     print(f"  lost minutes               "
           f"{result.first_lost_minutes} primero_libre, "
-          f"{result.smallest_lost_minutes} menor_catalogo"
+          f"{result.smallest_lost_minutes} menor_catalogo, "
+          f"{result.potential_lost_minutes} potencial_semigrupo"
           f"  of {result.requested_minutes} requested")
     print(f"  recovered / regressed      {result.recovered_minutes} / "
           f"{result.regressed_minutes} min in {result.recovered_cases} / "
           f"{result.regressed_cases} cases")
     print(f"  net menor - primero        {result.net} min")
+    print(f"  potencial - primero        {result.potential_recovered_minutes} / "
+          f"{result.potential_regressed_minutes} min in "
+          f"{result.potential_recovered_cases} / "
+          f"{result.potential_regressed_cases} cases"
+          f"  net {result.net_potential} min")
+    print(f"  potencial - menor          {result.potential_better_minutes} / "
+          f"{result.potential_worse_minutes} min in "
+          f"{result.potential_better_cases} / "
+          f"{result.potential_worse_cases} cases")
+    print(f"  regressions removed        {result.regressions_removed} of "
+          f"{result.regressed_cases} menor_catalogo regressions")
+    print(f"  competitive ratio          primero_libre "
+          f"{result.ratio_first}  menor_catalogo {result.ratio_smallest}"
+          f"  potencial_semigrupo {result.ratio_potential}"
+          f"  ({result.ratio_cases} cases)")
+    print(f"  ratio hierarchy            "
+          f"{'CONFIRMADA' if result.hierarchy else 'REFUTADA'}")
 
     def demand_text(demand: tuple[tuple[int, int, int], ...]) -> str:
         return "; ".join(f"{d} in [{a}, {b}]" for d, a, b in demand)
@@ -2196,6 +2215,14 @@ def _print_online_sweep(catalogue: tuple[int, ...], transition: int,
           f"  window {window}  order {list(order)}  +{gain} min")
     trips, profile, window, order, loss = result.worst_regression
     print(f"  worst regression           {demand_text(trips)}"
+          f"  stations {profile_text(profile)}"
+          f"  window {window}  order {list(order)}  -{loss} min")
+    trips, profile, window, order, gain = result.best_potential
+    print(f"  best potential gain        {demand_text(trips)}"
+          f"  stations {profile_text(profile)}"
+          f"  window {window}  order {list(order)}  +{gain} min")
+    trips, profile, window, order, loss = result.worst_potential
+    print(f"  worst potential loss       {demand_text(trips)}"
           f"  stations {profile_text(profile)}"
           f"  window {window}  order {list(order)}  -{loss} min")
     print(f"  VERDICT                    {result.verdict}")
