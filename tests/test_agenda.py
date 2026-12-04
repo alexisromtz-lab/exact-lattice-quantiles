@@ -1,0 +1,380 @@
+"""Arrival order on heterogeneous stations: what the desk rule costs online.
+
+H_ELQ_6 measured the catalogue per station and the appointments, but it still
+served the demand in one batch: the optimizer chose the order of the day.  A
+real desk cannot.  Bookings arrive one by one, and when a booking arrives the
+desk either places it in a compatible station with room or drops it.  Two
+honest rules are compared:
+
+    primero_libre    the first compatible station in catalogue order,
+    menor_catalogo   the compatible station with the smallest catalogue.
+
+Neither dominates.  A small catalogue protects the specialist, but it can also
+send a long booking to the only station that could take a later one.  The exact
+reference is the interval rule checked against a minute-by-minute scan, so a
+wrong earliest start is reported rather than repeated.  The loss against the
+offline plan is split into four non-negative, exact causes:
+
+    ideal >= divisible >= packed >= scheduled >= online,
+
+whose telescoping differences sum to ``ideal - online`` with no residue.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from fractions import Fraction
+from itertools import permutations
+from pathlib import Path
+
+from exact_lattice_quantiles.cli import main
+from exact_lattice_quantiles.hetero import (case_from_data, example_case,
+                                            hetero_package,
+                                            hetero_receipt_from_case,
+                                            hetero_receipt_text,
+                                            loss_cascade, online_oracle,
+                                            online_schedule, online_sweep,
+                                            verify_hetero_receipt_text,
+                                            write_hetero_package)
+
+TRANSITION = 10
+CATALOGUE = (30, 45, 60, 90)
+
+
+def run(*argv: str) -> tuple[int, str]:
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+        rc = main(list(argv))
+    return rc, buf.getvalue()
+
+
+def recovery_trips() -> tuple[tuple[int, int, int], ...]:
+    return ((30, 0, 100), (30, 0, 100), (90, 0, 40))
+
+
+def regression_trips() -> tuple[tuple[int, int, int], ...]:
+    # Sorted by (duration, a, b): the 60 with the tight window goes first.
+    return ((30, 0, 70), (60, 0, 30), (60, 0, 40))
+
+
+class OnlinePolicyTest(unittest.TestCase):
+    def test_first_free_drops_the_specialist_booking(self) -> None:
+        profile = ((30, 90), (30,))
+        first = online_schedule(CATALOGUE, TRANSITION, profile, 140,
+                                recovery_trips(), "primero_libre")
+        smallest = online_schedule(CATALOGUE, TRANSITION, profile, 140,
+                                   recovery_trips(), "menor_catalogo")
+        self.assertEqual((first.minutes, first.jobs), (80, 2))
+        self.assertEqual(first.stations, (0, 0, -1))
+        self.assertEqual(first.starts, (0, 40, -1))
+        self.assertEqual((smallest.minutes, smallest.jobs), (180, 3))
+        self.assertEqual(smallest.minutes - first.minutes, 100)
+
+    def test_the_smallest_catalogue_is_not_a_free_upgrade(self) -> None:
+        profile = ((30, 60), (60,))
+        first = online_schedule(CATALOGUE, TRANSITION, profile, 140,
+                                regression_trips(), "primero_libre",
+                                (0, 2, 1))
+        smallest = online_schedule(CATALOGUE, TRANSITION, profile, 140,
+                                   regression_trips(), "menor_catalogo",
+                                   (0, 2, 1))
+        self.assertEqual(first.minutes, 180)
+        self.assertEqual(smallest.minutes, 110)
+        self.assertEqual(first.minutes - smallest.minutes, 70)
+
+    def test_the_interval_rule_matches_the_minute_scan(self) -> None:
+        profiles = (((30, 60), (60,)), ((30, 90), (30,)),
+                    ((30, 45), (30, 60, 90)))
+        demands = [(30,), (60,), (30, 60), (60, 60), (30, 60, 60)]
+        checked = 0
+        for profile in profiles:
+            for demand in demands:
+                for window in (140, 180, 240):
+                    windows = tuple((0, window - duration - TRANSITION)
+                                    for duration in demand)
+                    if any(b < 0 for _, b in windows):
+                        continue
+                    trips = tuple((duration, a, b)
+                                  for duration, (a, b)
+                                  in zip(demand, windows))
+                    seen = set()
+                    for order in permutations(range(len(trips))):
+                        signature = tuple(trips[index] for index in order)
+                        if signature in seen:
+                            continue
+                        seen.add(signature)
+                        for policy in ("primero_libre", "menor_catalogo"):
+                            served = online_schedule(
+                                CATALOGUE, TRANSITION, profile, window, trips,
+                                policy, order)
+                            self.assertEqual(
+                                online_oracle(CATALOGUE, TRANSITION, profile,
+                                              window, trips, policy, order),
+                                (served.minutes, served.jobs))
+                            checked += 1
+        self.assertGreater(checked, 0)
+
+    def test_a_bad_policy_and_a_bad_order_are_refused(self) -> None:
+        profile = ((30,),)
+        with self.assertRaises(ValueError):
+            online_schedule(CATALOGUE, TRANSITION, profile, 140,
+                            ((30, 0, 100),), "codicioso")
+        with self.assertRaises(ValueError):
+            online_schedule(CATALOGUE, TRANSITION, profile, 140,
+                            ((30, 0, 100),), "primero_libre", (1,))
+
+
+class CascadeTest(unittest.TestCase):
+    def test_the_witness_splits_into_four_terms(self) -> None:
+        payload = loss_cascade(280, 260, 180, 180, 80)
+        self.assertEqual(payload["sumandos"],
+                         {"semigrupo_y_tau": 20, "indivisibilidad": 80,
+                          "ventanas_y_orden": 0,
+                          "asignacion_heterogenea": 100})
+        self.assertEqual(payload["suma"], 200)
+        self.assertEqual(payload["perdida_total"], 200)
+        self.assertEqual(payload["fraccion_perdida"], "5/7")
+        self.assertTrue(payload["identidad"])
+        self.assertEqual(sum(payload["sumandos"].values()),
+                         payload["ideal_minutos"] - payload["real_minutos"])
+
+    def test_windows_can_be_the_whole_cause(self) -> None:
+        payload = loss_cascade(240, 240, 120, 80, 80)
+        self.assertEqual(payload["sumandos"]["ventanas_y_orden"], 40)
+        self.assertEqual(payload["suma"], 160)
+
+    def test_a_violated_chain_is_a_defect(self) -> None:
+        with self.assertRaises(RuntimeError):
+            loss_cascade(100, 120, 80, 80, 80)
+        with self.assertRaises(ValueError):
+            loss_cascade(100, 90, 80, 70, -1)
+        with self.assertRaises(ValueError):
+            loss_cascade(100, 90, 80, 70, Fraction(1, 2))
+
+    def test_every_cascade_term_is_non_negative(self) -> None:
+        for values in ((280, 260, 180, 180, 80),
+                       (240, 240, 120, 80, 80),
+                       (200, 180, 150, 120, 100)):
+            payload = loss_cascade(*values)
+            for term in ("semigrupo_y_tau", "indivisibilidad",
+                         "ventanas_y_orden", "asignacion_heterogenea"):
+                self.assertGreaterEqual(payload["sumandos"][term], 0)
+            self.assertEqual(sum(payload["sumandos"].values()),
+                             payload["perdida_total"])
+
+
+class CensusTest(unittest.TestCase):
+    def test_the_census_reports_recovery_and_regression(self) -> None:
+        census = online_sweep(CATALOGUE, TRANSITION,
+                              (((30, 60), (60,)),), 180, 360, 60, 4, 4)
+        payload = census.as_dict()
+        self.assertEqual(payload["casos"], 1360)
+        self.assertEqual(payload["casos_contra_oraculo"], 1360)
+        self.assertEqual(payload["discrepancias_contra_oraculo_exacto"], 0)
+        self.assertGreater(payload["casos_que_recuperan"], 0)
+        self.assertGreater(payload["minutos_recuperados"], 0)
+        self.assertGreater(payload["casos_que_regresan"], 0)
+        self.assertGreater(payload["minutos_regresados"], 0)
+        self.assertEqual(payload["neto_menor_menos_primero"],
+                         payload["minutos_recuperados"]
+                         - payload["minutos_regresados"])
+        self.assertEqual(payload["veredicto"], "CONFIRMADA")
+        self.assertGreater(payload["peor_regresion"]["minutos"], 0)
+
+    def test_the_census_is_deterministic(self) -> None:
+        first = online_sweep(CATALOGUE, TRANSITION, (((30, 60), (60,)),),
+                             180, 240, 60, 3, 3).as_dict()
+        second = online_sweep(CATALOGUE, TRANSITION, (((30, 60), (60,)),),
+                              180, 240, 60, 3, 3).as_dict()
+        self.assertEqual(json.dumps(first, sort_keys=True),
+                         json.dumps(second, sort_keys=True))
+
+
+class ReceiptAgendaTest(unittest.TestCase):
+    def package(self) -> dict[str, str]:
+        case = case_from_data(example_case())
+        bookings = tuple((duration, a, b)
+                         for duration, (a, b)
+                         in zip(case["demanda"], case["ventanas"]))
+        return hetero_package(case["catalogo"], case["transicion"],
+                              case["catalogos"], case["ventana"], bookings,
+                              case["rotulo"], 0, 0, order=(0, 2, 1),
+                              policy="primero_libre")
+
+    def test_the_package_carries_arrival_and_the_cascade(self) -> None:
+        payload = json.loads(self.package()["recibo_heterogeneo.json"])
+        self.assertEqual(payload["modelo"]["llegada"], [0, 2, 1])
+        self.assertEqual(payload["modelo"]["politica"], "primero_libre")
+        self.assertIn("llegada", payload)
+        self.assertIn("cascada_perdida", payload)
+        cascade = payload["cascada_perdida"]
+        self.assertTrue(cascade["identidad"])
+        self.assertEqual(sum(cascade["sumandos"].values()),
+                         cascade["perdida_total"])
+        self.assertEqual(cascade["perdida_total"],
+                         cascade["ideal_minutos"] - cascade["real_minutos"])
+        self.assertEqual(payload["llegada"]["orden"], [0, 2, 1])
+
+    def test_the_receipt_verifies_from_its_own_model(self) -> None:
+        files = self.package()
+        self.assertEqual(verify_hetero_receipt_text(
+            files["recibo_heterogeneo.json"]), 0)
+        self.assertIn("cascada", files["HOJA_HETEROGENEA.md"].lower())
+        self.assertLess(len(files["HOJA_HETEROGENEA.md"].splitlines()), 45)
+        for text in files.values():
+            self.assertNotIn("/Users", text)
+            self.assertNotIn("$HOME", text)
+            self.assertNotIn(str(Path.home()), text)
+
+    def test_the_cascade_matches_the_library(self) -> None:
+        case = case_from_data(example_case())
+        bookings = tuple((duration, a, b) for duration, (a, b)
+                         in zip(case["demanda"], case["ventanas"]))
+        payload = hetero_receipt_from_case(
+            case["catalogo"], case["transicion"], case["catalogos"],
+            case["ventana"], bookings, case["rotulo"], 0, 0,
+            order=(0, 2, 1), agenda=True)
+        self.assertEqual(payload["cascada_perdida"],
+                         loss_cascade(280, 260, 110, 110, 110))
+
+    def test_the_one_line_receipt_stays_without_agenda(self) -> None:
+        case = case_from_data(example_case())
+        bookings = tuple((duration, a, b) for duration, (a, b)
+                         in zip(case["demanda"], case["ventanas"]))
+        text = hetero_receipt_text(case["catalogo"], case["transicion"],
+                                   case["catalogos"], case["ventana"],
+                                   bookings, case["rotulo"], 0, 0)
+        payload = json.loads(text)
+        self.assertNotIn("llegada", payload["modelo"])
+        self.assertNotIn("cascada_perdida", payload)
+        self.assertEqual(verify_hetero_receipt_text(text), 0)
+
+    def test_the_standalone_verifier_under_python_39(self) -> None:
+        candidates = [path for path in ("/usr/bin/python3", "python3")
+                      if Path(path).exists() or path == "python3"]
+        files = self.package()
+        with tempfile.TemporaryDirectory() as directory:
+            write_hetero_package(directory, files)
+            receipt = Path(directory) / "recibo_heterogeneo.json"
+            verifier = Path(directory) / "verificar_heterogeneo_autonomo.py"
+            checked = False
+            for python in candidates:
+                version = subprocess.run([python, "-V"], capture_output=True,
+                                         text=True)
+                text = (version.stdout + version.stderr).strip()
+                if "3.9" not in text:
+                    continue
+                checked = True
+                result = subprocess.run(
+                    [python, "-B", str(verifier), str(receipt)],
+                    capture_output=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+            if not checked:
+                self.skipTest("no Python 3.9 on this machine")
+
+
+class TemplateTest(unittest.TestCase):
+    def test_the_template_is_deterministic_and_neutral(self) -> None:
+        first = run("demand-receipt", "--ejemplo-json")[1]
+        second = run("demand-receipt", "--ejemplo-json")[1]
+        self.assertEqual(first, second)
+        payload = json.loads(first)
+        self.assertIn("llegada", payload)
+        self.assertIn("politica", payload)
+        self.assertNotIn("/Users", first)
+        self.assertNotIn("$HOME", first)
+
+    def test_the_template_packages_and_verifies(self) -> None:
+        rc, template = run("demand-receipt", "--ejemplo-json")
+        self.assertEqual(rc, 0)
+        with tempfile.TemporaryDirectory() as directory:
+            case_path = Path(directory) / "caso.json"
+            case_path.write_text(template, encoding="utf-8")
+            first = Path(directory) / "primero"
+            second = Path(directory) / "segundo"
+            for output in (first, second):
+                rc, text = run("demand-receipt", "--desde-json",
+                               str(case_path), "--paquete-diagnostico",
+                               "--salida-dir", str(output))
+                self.assertEqual(rc, 0, text)
+            for name in ("HOJA_HETEROGENEA.md", "recibo_heterogeneo.json",
+                         "verificar_heterogeneo_autonomo.py"):
+                self.assertEqual((first / name).read_bytes(),
+                                 (second / name).read_bytes(), name)
+            rc, text = run("hetero-verify",
+                           str(first / "recibo_heterogeneo.json"))
+            self.assertEqual(rc, 0, text)
+
+    def test_one_changed_byte_is_refused(self) -> None:
+        rc, template = run("demand-receipt", "--ejemplo-json")
+        self.assertEqual(rc, 0)
+        with tempfile.TemporaryDirectory() as directory:
+            case_path = Path(directory) / "caso.json"
+            case_path.write_text(template, encoding="utf-8")
+            output = Path(directory) / "paquete"
+            rc, _ = run("demand-receipt", "--desde-json", str(case_path),
+                        "--paquete-diagnostico", "--salida-dir", str(output))
+            self.assertEqual(rc, 0)
+            receipt = output / "recibo_heterogeneo.json"
+            raw = bytearray(receipt.read_bytes())
+            index = raw.index(b'"ventana":140') + len(b'"ventana":14')
+            raw[index] = ord("1")
+            receipt.write_bytes(bytes(raw))
+            rc, text = run("hetero-verify", str(receipt))
+        self.assertEqual(rc, 1)
+        self.assertIn("no reproduce", text)
+
+
+class CaseAgendaTest(unittest.TestCase):
+    def test_the_case_file_remaps_arrival_from_file_order(self) -> None:
+        data = {
+            "rotulo": "estudio_modelo",
+            "catalogo": [30, 60],
+            "transicion": 10,
+            "ventana": 140,
+            "estaciones": [
+                {"nombre": "estacion_1", "catalogo": [30, 60]},
+                {"nombre": "estacion_2", "catalogo": [60]},
+            ],
+            "citas": [[30, 0, 70], [60, 0, 40], [60, 0, 30]],
+            "llegada": [0, 1, 2],
+            "politica": "primero_libre",
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "caso.json"
+            path.write_text(json.dumps(data), encoding="utf-8")
+            output = Path(directory) / "paquete"
+            rc, text = run("demand-receipt", "--desde-json", str(path),
+                           "--paquete-diagnostico", "--salida-dir", str(output))
+            self.assertEqual(rc, 0, text)
+            payload = json.loads(
+                (output / "recibo_heterogeneo.json").read_text("utf-8"))
+        self.assertEqual(payload["modelo"]["llegada"], [0, 2, 1])
+        self.assertEqual(payload["llegada"]["diferencia_menor_menos_primero"],
+                         -70)
+        self.assertTrue(payload["llegada"]["regresa"])
+        self.assertEqual(payload["llegada"]["veredicto"],
+                         "LLEGADA_COMPATIBLE")
+        self.assertEqual(verify_hetero_receipt_text(
+            json.dumps(payload)), 0)
+
+    def test_bad_arrival_or_policy_is_refused(self) -> None:
+        base = {"catalogo": [30], "ventana": 120,
+                "citas": [[30, 0, 60], [30, 0, 60]]}
+        with self.assertRaises(ValueError):
+            case_from_data(dict(base, llegada=[0, 0]))
+        with self.assertRaises(ValueError):
+            case_from_data(dict(base, llegada=[0, 1, 2]))
+        with self.assertRaises(ValueError):
+            case_from_data(dict(base, politica="codicioso"))
+
+
+if __name__ == "__main__":
+    unittest.main()

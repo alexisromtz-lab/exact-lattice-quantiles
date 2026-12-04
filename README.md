@@ -2496,6 +2496,101 @@ every derived number is recomputed from `modelo`, and one changed byte gives
 RC 1. Two runs are byte-identical. `hetero-verify` performs the same
 recomputation from inside the library.
 
+## When the bookings arrive in order
+
+H_ELQ_6 still served the demand as one batch: the optimizer chose the order of
+the day. A desk cannot. Bookings arrive one at a time, and when one arrives the
+desk either places it in a compatible station with room or drops it. Two honest
+rules are compared, both starting each booking as early as its window allows:
+
+- `primero_libre`: the first compatible station in catalogue order;
+- `menor_catalogo`: the compatible station with the smallest catalogue, ties by
+  earliest start and then station index.
+
+`menor_catalogo` protects the specialist, but it is not a free upgrade. It can
+send a long booking to the only station that could take a later one. Neither
+policy dominates, so the census reports recovery and regression separately:
+
+    recovered = smallest.minutes - first.minutes  > 0
+    regressed = first.minutes - smallest.minutes  > 0
+
+**A recovery witness.** Stations `A = {30, 90}` and `B = {30}`, bookings
+30, 30 and 90 with windows `[0, 100]`, `[0, 100]`, `[0, 40]`, turnover 10 and a
+window of 140. `primero_libre` puts both 30s on `A` and then has nowhere for the
+90: 80 minutes. `menor_catalogo` sends each 30 to `B` and keeps `A` for the 90:
+all 180 minutes, a recovery of 100.
+
+**A regression witness.** Stations `A = {30, 60}` and `B = {60}`, bookings
+30 `[0, 70]`, 60 `[0, 40]`, 60 `[0, 30]`, in that arrival order. `primero_libre`
+serves all three for 180 minutes. `menor_catalogo` sends the first 60 to the
+smaller station `B` and then cannot fit the second 60: 110 minutes, a regression
+of 70. The rule that protects the specialist can also spend the specialist.
+
+**The cascade.** The loss against the ideal is split into four non-negative,
+exact causes along a telescoping chain:
+
+    ideal = m * W >= cap_div >= cap_pack >= cap_sched >= real_online
+
+    semigrupo_y_tau        = ideal     - cap_div
+    indivisibilidad        = cap_div   - cap_pack
+    ventanas_y_orden       = cap_pack  - cap_sched
+    asignacion_heterogenea = cap_sched - real_online
+
+`cap_div` is the divisible bound of H_ELQ_3, `cap_pack` the exact labelled
+packing of H_ELQ_4, `cap_sched` the appointment optimum of H_ELQ_5 and
+`real_online` the arrival simulation. By construction the four integers sum to
+`ideal - real_online`, and a violated chain raises instead of printing a
+negative cause. For the recovery witness the split is exact and complete:
+
+    20 + 80 + 0 + 100 = 200 = 280 - 80.
+
+The oracle is a separate minute-by-minute scan, not the interval rule. A census
+over four station profiles, every multiset up to four bookings and windows 180
+to 360 checks all 5,440 arrival cases against it:
+
+```
+$ PYTHONPATH=src python -m exact_lattice_quantiles.cli agenda-sweep \
+    --durations 30,45,60,90 --transition 10 \
+    --perfiles '30,45,60,90|30;30,45,60,90|30,60;30,45|30,60,90;30,60|60' \
+    --first 180 --last 360 --step 60 --max-items 4 --oracle-items 4
+  cases                      5440
+  cases with a loss          1063 (primero_libre) / 548 (menor_catalogo)
+  cases against the oracle   5440
+  discrepancies              0
+  lost minutes               57650 primero_libre, 18190 menor_catalogo  of 1327120 requested
+  recovered / regressed      39795 / 335 min in 544 / 13 cases
+  net menor - primero        39460 min
+  worst regression           30 in [0, 80]; 30 in [0, 80]; 45 in [0, 65]; 60 in [0, 50]  stations 30,45,60,90|30,60  window 180  order [0, 2, 1, 3]  -70 min
+  VERDICT                    CONFIRMADA
+```
+
+The smallest catalogue recovers 39,795 minutes and costs 335 in 13 cases; the
+net is 39,460, not a theorem about every profile. The exact fractions are
+`5765/132712` lost by first-free, `7959/265424` recovered and `67/265424`
+regressed. `--json` emits the same integers, the exact fractions and both
+witnesses.
+
+The packaged receipt now carries `modelo.llegada`, `modelo.politica`, the two
+simulated schedules, the recovery/regression comparison and the four-term
+cascade. The standalone verifier rebuilds all of it from the model with the
+standard library only, under Python 3.9 as well. A case file adds the arrival
+permutation in file order and the policy name:
+
+```json
+{"rotulo": "estudio_modelo", "catalogo": [30, 45, 90], "transicion": 10,
+ "ventana": 140,
+ "estaciones": [{"nombre": "estacion_1", "catalogo": [30, 45, 90]},
+                {"nombre": "estacion_2", "catalogo": [30]}],
+ "citas": [[45, 0, 85], [45, 0, 85], [90, 0, 40]],
+ "llegada": [0, 2, 1], "politica": "primero_libre"}
+```
+
+`demand-receipt --ejemplo-json` prints that neutral template and nothing else:
+no price, no prospect, no path, no clock. It is byte-identical on two runs,
+`--desde-json` accepts it with RC 0, and the resulting package verifies with
+RC 0; one changed byte gives RC 1. The one-line receipt without a package keeps
+the H_ELQ_6 shape byte for byte.
+
 ## Exactness
 
 Everything the library computes and returns is `int` or
@@ -2510,8 +2605,8 @@ located with `Fraction` and confirmed with `int`, floors included.
 ## Verification
 
 ```
-python -m unittest discover -s tests -t .     # 658 tests
-exact-lattice-quantiles --self-test           # 167 checks, RC 0
+python -m unittest discover -s tests -t .     # 678 tests
+exact-lattice-quantiles --self-test           # 170 checks, RC 0
 exact-lattice-quantiles median-oracle --max-period 6000    # 0 splits, RC 0
 exact-lattice-quantiles carrier-law --max-divisor 3000     # 245 gaps of 2999, RC 0
 exact-lattice-quantiles carrier-law --max-divisor 6000     # rungs 1..6, 2 names on the top, RC 0

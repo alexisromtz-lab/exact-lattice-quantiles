@@ -49,8 +49,9 @@ from .sequence import (autonomous_verifier_text, cancellation_residual,
                        schedule_oracle, schedule_optimum, sequence_sweep,
                        verify_diagnostic_receipt_text,
                        write_diagnostic_package)
-from .hetero import (case_from_data, hetero_package, hetero_receipt_text,
-                     hetero_sweep, relocation_sweep,
+from .hetero import (case_from_data, example_case, hetero_package,
+                     hetero_receipt_text, hetero_sweep, loss_cascade,
+                     online_schedule, online_sweep, relocation_sweep,
                      verify_hetero_receipt_text, write_hetero_package)
 from .lattice import (TABLE_BUDGET, MaskTableTooLarge, carriers, cell_widths,
                       grids, mask_table, median_oracle_census, period_of,
@@ -1661,6 +1662,17 @@ def _self_test() -> int:
         refused = subprocess.run(command, capture_output=True)
         check("one changed byte makes the standalone verifier refuse",
               refused.returncode, 1)
+    arrival = ((30, 0, 100), (30, 0, 100), (90, 0, 40))
+    check("first-free keeps 80 minutes and drops the specialty booking",
+          online_schedule((30, 90), 10, ((30, 90), (30,)), 140, arrival,
+                          "primero_libre").minutes, 80)
+    check("the smallest compatible catalogue recovers the whole 180",
+          online_schedule((30, 90), 10, ((30, 90), (30,)), 140, arrival,
+                          "menor_catalogo").minutes, 180)
+    cascade = loss_cascade(280, 260, 180, 180, 80)
+    check("the online loss splits exactly: 20 + 80 + 0 + 100 = 200",
+          (tuple(cascade["sumandos"].values()), cascade["suma"],
+           cascade["identidad"]), ((20, 80, 0, 100), 200, True))
     return RC_OK if ok else RC_ABOVE_CEILING
 
 
@@ -2011,10 +2023,16 @@ def _print_hetero_receipt(data: dict[str, object], name: str | None,
     bookings = tuple((duration, a, b)
                      for duration, (a, b) in zip(case["demanda"],
                                                  case["ventanas"]))
+    sorted_positions = sorted(range(len(bookings)),
+                              key=lambda index: bookings[index])
     cancelled = case["cancelada"]
     if cancelled is not None:
-        order = sorted(range(len(bookings)), key=lambda index: bookings[index])
-        cancelled = order.index(cancelled)
+        cancelled = sorted_positions.index(cancelled)
+    arrival = None
+    if case["llegada"] is not None:
+        positions = {original: position
+                     for position, original in enumerate(sorted_positions)}
+        arrival = tuple(positions[index] for index in case["llegada"])
     if not package:
         print(hetero_receipt_text(case["catalogo"], case["transicion"],
                                   case["catalogos"], case["ventana"], bookings,
@@ -2025,7 +2043,8 @@ def _print_hetero_receipt(data: dict[str, object], name: str | None,
                          "--salida-dir")
     files = hetero_package(case["catalogo"], case["transicion"],
                            case["catalogos"], case["ventana"], bookings, label,
-                           cancelled, case["cancelacion_en"])
+                           cancelled, case["cancelacion_en"],
+                           order=arrival, policy=case["politica"])
     for path in write_hetero_package(output_dir, files):
         print(path)
     return RC_OK
@@ -2121,6 +2140,65 @@ def _print_hetero_sweep(catalogue: tuple[int, ...], transition: int,
               f"  {before} -> {frozen} -> {relocated}"
               f"  +{gained} min")
         print(f"  VERDICT                    {rescue.verdict}")
+    return RC_OK if ok else RC_REFUTED
+
+
+def _print_online_sweep(catalogue: tuple[int, ...], transition: int,
+                        profiles: tuple[tuple[tuple[int, ...], ...], ...],
+                        first: int, last: int, step: int, max_items: int,
+                        oracle_items: int, window_mode: str,
+                        as_json: bool) -> int:
+    """Every arrival order, both desk policies, against the exact offline plan."""
+    result = online_sweep(catalogue, transition, profiles, first, last, step,
+                          max_items, oracle_items, window_mode)
+    ok = result.verdict == "CONFIRMADA"
+    if as_json:
+        print(canonical(result.as_dict()))
+        return RC_OK if ok else RC_REFUTED
+    print(f"catalogue {','.join(str(d) for d in result.catalogue)}"
+          f"  transition {transition}"
+          f"  profiles {len(profiles)}"
+          f"  windows {first}..{last} step {step}"
+          f"  up to {max_items} bookings  {window_mode}")
+    print(f"  cases                      {result.cases}")
+    print(f"  cases with a loss          {result.first_loss_cases}"
+          f" (primero_libre) / {result.smallest_loss_cases}"
+          f" (menor_catalogo)")
+    print(f"  cases against the oracle   {result.oracle_cases}")
+    print(f"  discrepancies              {result.discrepancies}")
+    print(f"  lost minutes               "
+          f"{result.first_lost_minutes} primero_libre, "
+          f"{result.smallest_lost_minutes} menor_catalogo"
+          f"  of {result.requested_minutes} requested")
+    print(f"  recovered / regressed      {result.recovered_minutes} / "
+          f"{result.regressed_minutes} min in {result.recovered_cases} / "
+          f"{result.regressed_cases} cases")
+    print(f"  net menor - primero        {result.net} min")
+
+    def demand_text(demand: tuple[tuple[int, int, int], ...]) -> str:
+        return "; ".join(f"{d} in [{a}, {b}]" for d, a, b in demand)
+
+    def profile_text(profile: tuple[tuple[int, ...], ...]) -> str:
+        return "|".join(",".join(str(d) for d in station)
+                        for station in profile)
+
+    trips, profile, window, order, loss = result.minimal_first_loss
+    print(f"  minimal loss               {demand_text(trips)}"
+          f"  stations {profile_text(profile)}"
+          f"  window {window}  order {list(order)}  {loss} min")
+    trips, profile, window, order, loss = result.best_first_loss
+    print(f"  largest loss               {demand_text(trips)}"
+          f"  stations {profile_text(profile)}"
+          f"  window {window}  order {list(order)}  {loss} min")
+    trips, profile, window, order, gain = result.best_recovery
+    print(f"  best recovery              {demand_text(trips)}"
+          f"  stations {profile_text(profile)}"
+          f"  window {window}  order {list(order)}  +{gain} min")
+    trips, profile, window, order, loss = result.worst_regression
+    print(f"  worst regression           {demand_text(trips)}"
+          f"  stations {profile_text(profile)}"
+          f"  window {window}  order {list(order)}  -{loss} min")
+    print(f"  VERDICT                    {result.verdict}")
     return RC_OK if ok else RC_REFUTED
 
 
@@ -2580,6 +2658,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_demand_receipt.add_argument(
         "--desde-json", default=None,
         help="read a heterogeneous case from a JSON file, or - for stdin")
+    p_demand_receipt.add_argument(
+        "--ejemplo-json", action="store_true",
+        help="print a neutral case template that --desde-json accepts")
     p_demand_receipt.add_argument("--nombre", default=None,
                                   help="free label carried by the receipt and"
                                        " pinned by its digest")
@@ -2638,6 +2719,27 @@ def build_parser() -> argparse.ArgumentParser:
         "--cancelacion-en", type=int, default=None,
         help="minute a booking is cancelled; adds the relocation sweep")
     p_hetero_sweep.add_argument("--json", action="store_true")
+
+    p_agenda_sweep = sub.add_parser(
+        "agenda-sweep",
+        help="every arrival order on heterogeneous stations, both desk"
+             " policies, against the exact offline plan")
+    p_agenda_sweep.add_argument("--durations", default="30,45,60,90")
+    p_agenda_sweep.add_argument("--transition", type=int, default=10)
+    p_agenda_sweep.add_argument(
+        "--perfiles", default="30,45,60,90|30;30,45,60,90|30,60;"
+                              "30,45|30,60,90",
+        help="profiles split by ';', stations by '|', durations by ','")
+    p_agenda_sweep.add_argument("--first", type=int, default=240)
+    p_agenda_sweep.add_argument("--last", type=int, default=360)
+    p_agenda_sweep.add_argument("--step", type=int, default=60)
+    p_agenda_sweep.add_argument("--max-items", type=int, default=4)
+    p_agenda_sweep.add_argument("--oracle-items", type=int, default=3)
+    p_agenda_sweep.add_argument(
+        "--modo-ventanas", default="ajustada",
+        choices=("holgada", "ajustada"),
+        help="loose appointments, or one step tighter")
+    p_agenda_sweep.add_argument("--json", action="store_true")
 
     p_hetero_verify = sub.add_parser(
         "hetero-verify",
@@ -3014,6 +3116,9 @@ def main(argv: list[str] | None = None) -> int:
                                        args.last, args.step, args.max_items,
                                        args.oracle_items, args.json)
         if args.command == "demand-receipt":
+            if args.ejemplo_json:
+                print(canonical(example_case()))
+                return RC_OK
             if args.desde_json is not None:
                 if (args.durations is not None or args.window is not None
                         or args.demanda is not None
@@ -3065,6 +3170,12 @@ def main(argv: list[str] | None = None) -> int:
                 _int_list(args.durations), args.transition,
                 _profile_list(args.perfiles), args.first, args.last, args.step,
                 args.max_items, args.oracle_items, args.cancelacion_en,
+                args.json)
+        if args.command == "agenda-sweep":
+            return _print_online_sweep(
+                _int_list(args.durations), args.transition,
+                _profile_list(args.perfiles), args.first, args.last, args.step,
+                args.max_items, args.oracle_items, args.modo_ventanas,
                 args.json)
         if args.command == "hetero-verify":
             return _print_diagnostic_verify(args.receipt,

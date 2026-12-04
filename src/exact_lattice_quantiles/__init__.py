@@ -60,13 +60,15 @@ from .sequence import (CancellationResidual, SequenceAdjudication,
                        sequence_sweep, verify_diagnostic_receipt_text,
                        window_families, write_diagnostic_package)
 from .hetero import (HeteroAdjudication, HeteroCensus, HeteroFirstFit,
-                     HeteroPacking, HeteroSchedule, RelocationAdjudication,
-                     RelocationRescue, case_from_data, first_fit,
+                     HeteroPacking, HeteroSchedule, OnlineAdjudication,
+                     OnlineSchedule, RelocationAdjudication, RelocationRescue,
+                     case_from_data, example_case, first_fit,
                      hetero_autonomous_verifier_text, hetero_census,
                      hetero_pack_optimum, hetero_pack_oracle, hetero_package,
                      hetero_receipt_from_case, hetero_receipt_text, hetero_sheet,
                      hetero_schedule_optimum, hetero_schedule_oracle,
-                     hetero_sweep, load_case, relocation_rescue,
+                     hetero_sweep, load_case, loss_cascade, online_oracle,
+                     online_schedule, online_sweep, relocation_rescue,
                      relocation_sweep, station_catalogues,
                      verify_hetero_receipt_text, write_hetero_package)
 from .ceiling import (Ceiling, InfeasibleAboveInstanceCeiling,
@@ -113,7 +115,7 @@ from .solve import (OK, PROBES_INSUFFICIENT, UNDERCOVERED,
                     InfeasibleWithinBudget, Schedule, ladder,
                     solve_lattice_schedule)
 
-__version__ = "0.33.0"
+__version__ = "0.34.0"
 
 __all__ = [
     "Ceiling",

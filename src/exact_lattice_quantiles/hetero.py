@@ -64,9 +64,12 @@ __all__ = [
     "HeteroFirstFit",
     "HeteroPacking",
     "HeteroSchedule",
+    "OnlineAdjudication",
+    "OnlineSchedule",
     "RelocationAdjudication",
     "RelocationRescue",
     "case_from_data",
+    "example_case",
     "first_fit",
     "hetero_census",
     "hetero_pack_oracle",
@@ -80,6 +83,10 @@ __all__ = [
     "hetero_sweep",
     "hetero_autonomous_verifier_text",
     "load_case",
+    "loss_cascade",
+    "online_oracle",
+    "online_schedule",
+    "online_sweep",
     "relocation_rescue",
     "relocation_sweep",
     "station_catalogues",
@@ -555,6 +562,486 @@ def hetero_schedule_oracle(catalogue: tuple[int, ...] | list[int],
                         if (total, jobs) > best:
                             best = (total, jobs)
     return best
+
+
+@dataclass(frozen=True)
+class OnlineSchedule:
+    """One arrival order served by one desk policy, station by station."""
+
+    policy: str
+    order: tuple[int, ...]
+    minutes: int
+    jobs: int
+    mask: int
+    stations: tuple[int, ...]
+    starts: tuple[int, ...]
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "politica": self.policy,
+            "orden": list(self.order),
+            "minutos_ciclo": self.minutes,
+            "citas": self.jobs,
+            "mascara": self.mask,
+            "estaciones": list(self.stations),
+            "inicios": list(self.starts),
+        }
+
+
+ONLINE_POLICIES = ("primero_libre", "menor_catalogo")
+
+
+def _check_policy(policy: str) -> str:
+    if policy not in ONLINE_POLICIES:
+        raise ValueError(f"unknown online policy {policy!r}; "
+                         f"expected one of {ONLINE_POLICIES}")
+    return policy
+
+
+def _check_order(order, count: int) -> tuple[int, ...]:
+    checked = tuple(order)
+    if len(checked) != count:
+        raise ValueError(f"{len(checked)} arrival positions but {count} "
+                         f"bookings")
+    if sorted(checked) != list(range(count)):
+        raise ValueError("llegada must be a permutation of the booking indices")
+    return checked
+
+
+def _earliest_start(busy: tuple[tuple[int, int], ...], a: int, b: int,
+                    cycle: int, window: int) -> int | None:
+    """First start in ``[a, b]`` whose whole cycle misses every busy span."""
+    cursor = a
+    for start, end in busy:
+        if end <= cursor:
+            continue
+        if cursor + cycle <= start:
+            break
+        cursor = end
+    if cursor > b or cursor + cycle > window:
+        return None
+    return cursor
+
+
+def _earliest_start_scan(busy: tuple[tuple[int, int], ...], a: int, b: int,
+                         cycle: int, window: int) -> int | None:
+    """The same first start, found by scanning every minute instead of gaps."""
+    for start in range(a, b + 1):
+        end = start + cycle
+        if end > window:
+            return None
+        if all(end <= left or start >= right for left, right in busy):
+            return start
+    return None
+
+
+def _online(
+        bookings: tuple[tuple[int, int, int], ...],
+        catalogues: tuple[tuple[int, ...], ...], transition: int, window: int,
+        policy: str, order: tuple[int, ...],
+        find_start) -> OnlineSchedule:
+    busy: list[list[tuple[int, int]]] = [[] for _ in catalogues]
+    minutes = 0
+    jobs = 0
+    mask = 0
+    starts = [-1] * len(bookings)
+    stations = [-1] * len(bookings)
+    for index in order:
+        duration, a, b = bookings[index]
+        cycle = duration + transition
+        candidates = []
+        for station, offered in enumerate(catalogues):
+            if duration not in offered:
+                continue
+            start = find_start(tuple(busy[station]), a, b, cycle, window)
+            if start is not None:
+                candidates.append((station, start))
+        if not candidates:
+            continue
+        if policy == "menor_catalogo":
+            station, start = min(
+                candidates,
+                key=lambda pair: (len(catalogues[pair[0]]), pair[1], pair[0]))
+        else:
+            # First compatible station in catalogue order, not the earliest one.
+            station, start = min(candidates, key=lambda pair: pair[0])
+        busy[station].append((start, start + cycle))
+        busy[station].sort()
+        starts[index] = start
+        stations[index] = station
+        minutes += cycle
+        jobs += 1
+        mask |= 1 << index
+    return OnlineSchedule(policy, order, minutes, jobs, mask, tuple(stations),
+                          tuple(starts))
+
+
+def online_schedule(catalogue: tuple[int, ...] | list[int], transition: int,
+                    catalogues: tuple[tuple[int, ...], ...]
+                    | list[tuple[int, ...]],
+                    window: int, bookings, policy: str = "primero_libre",
+                    order: tuple[int, ...] | list[int] | None = None
+                    ) -> OnlineSchedule:
+    """Serve bookings in arrival order with a desk rule that never looks ahead.
+
+    ``primero_libre`` takes the first compatible station in catalogue order;
+    ``menor_catalogo`` takes the compatible station with the smallest catalogue,
+    breaking ties by earliest start and then station index.  Both start the
+    booking as early as the appointment allows.  A booking that finds no
+    compatible station with room is dropped, never delayed past its window.
+    """
+    known = _durations(catalogue)
+    stations = station_catalogues(known, catalogues)
+    _check_window(window)
+    _check_transition(transition)
+    _check_policy(policy)
+    trips = _sorted_trips(bookings)
+    if not trips:
+        raise ValueError("at least one booking is required")
+    _schedule_checks(known, transition, stations, window,
+                     tuple(duration for duration, _, _ in trips),
+                     tuple((a, b) for _, a, b in trips),
+                     (0,) * len(stations))
+    checked_order = (tuple(range(len(trips))) if order is None
+                     else _check_order(order, len(trips)))
+    return _online(trips, stations, transition, window, policy, checked_order,
+                   _earliest_start)
+
+
+def online_oracle(catalogue: tuple[int, ...] | list[int], transition: int,
+                  catalogues: tuple[tuple[int, ...], ...]
+                  | list[tuple[int, ...]],
+                  window: int, bookings, policy: str = "primero_libre",
+                  order: tuple[int, ...] | list[int] | None = None
+                  ) -> tuple[int, int]:
+    """The same online schedule by scanning every minute, not by intervals."""
+    known = _durations(catalogue)
+    stations = station_catalogues(known, catalogues)
+    _check_window(window)
+    _check_transition(transition)
+    _check_policy(policy)
+    trips = _sorted_trips(bookings)
+    if not trips:
+        raise ValueError("at least one booking is required")
+    _schedule_checks(known, transition, stations, window,
+                     tuple(duration for duration, _, _ in trips),
+                     tuple((a, b) for _, a, b in trips),
+                     (0,) * len(stations))
+    checked_order = (tuple(range(len(trips))) if order is None
+                     else _check_order(order, len(trips)))
+    served = _online(trips, stations, transition, window, policy,
+                     checked_order, _earliest_start_scan)
+    return (served.minutes, served.jobs)
+
+
+def loss_cascade(ideal_minutes: int, divisible_minutes: int,
+                 packed_minutes: int, scheduled_minutes: int,
+                 online_minutes: int) -> dict[str, object]:
+    """Split ``ideal - online`` into four non-negative, exact causes.
+
+    The chain is telescopic,
+
+        ideal >= divisible >= packed >= scheduled >= online,
+
+    so each difference is a term and their sum is the total loss.  ``divisible``
+    includes the semigroup and the turnover, ``packed`` removes divisibility,
+    ``scheduled`` adds the appointments, and ``online`` adds the arrival order
+    and the desk rule.  A negative term means the chain was violated; that is a
+    defect, not a measurement.
+    """
+    values = (ideal_minutes, divisible_minutes, packed_minutes,
+              scheduled_minutes, online_minutes)
+    for value in values:
+        if not isinstance(value, int) or isinstance(value, bool):
+            raise ValueError("cascade minutes must be integers")
+        if value < 0:
+            raise ValueError(f"cascade minutes must be non-negative, got "
+                             f"{value}")
+    ideal, divisible, packed, scheduled, online = values
+    if not (ideal >= divisible >= packed >= scheduled >= online):
+        raise RuntimeError(
+            f"the loss cascade is not telescopic: {ideal} >= {divisible} >= "
+            f"{packed} >= {scheduled} >= {online}")
+    terms = {
+        "semigrupo_y_tau": ideal - divisible,
+        "indivisibilidad": divisible - packed,
+        "ventanas_y_orden": packed - scheduled,
+        "asignacion_heterogenea": scheduled - online,
+    }
+    total = ideal - online
+    if sum(terms.values()) != total:
+        raise RuntimeError("the cascade terms do not add up to the total loss")
+    return {
+        "ideal_minutos": ideal,
+        "real_minutos": online,
+        "perdida_total": total,
+        "sumandos": terms,
+        "suma": sum(terms.values()),
+        "identidad": sum(terms.values()) == total,
+        "fraccion_perdida": _fraction_text(
+            Fraction(total, ideal) if ideal else Fraction(0, 1)),
+    }
+
+
+@dataclass(frozen=True)
+class OnlineAdjudication:
+    """A census of arrival orders on heterogeneous stations, both policies."""
+
+    catalogue: tuple[int, ...]
+    transition: int
+    profiles: tuple[tuple[tuple[int, ...], ...], ...]
+    first: int
+    last: int
+    step: int
+    max_items: int
+    window_mode: str
+    cases: int
+    first_loss_cases: int
+    smallest_loss_cases: int
+    oracle_cases: int
+    discrepancies: int
+    requested_minutes: int
+    first_lost_minutes: int
+    smallest_lost_minutes: int
+    recovered_cases: int
+    recovered_minutes: int
+    regressed_cases: int
+    regressed_minutes: int
+    best_first_loss: tuple[tuple[int, int, int], ...]
+    minimal_first_loss: tuple[tuple[int, int, int], ...]
+    best_recovery: tuple[tuple[int, int, int], ...]
+    worst_regression: tuple[tuple[int, int, int], ...]
+
+    def _fraction(self, numerator: int) -> Fraction:
+        if not self.requested_minutes:
+            return Fraction(0, 1)
+        return Fraction(numerator, self.requested_minutes)
+
+    @property
+    def net(self) -> int:
+        return self.first_lost_minutes - self.smallest_lost_minutes
+
+    @property
+    def verdict(self) -> str:
+        if self.cases and not self.discrepancies and self.first_loss_cases:
+            return "CONFIRMADA"
+        return "REFUTADA"
+
+    def as_dict(self) -> dict[str, object]:
+        def witness(item) -> dict[str, object]:
+            demand, profile, window, order, value = item
+            return {
+                "citas": [list(trip) for trip in demand],
+                "estaciones": [list(station) for station in profile],
+                "ventana": window,
+                "llegada": list(order),
+                "minutos": value,
+            }
+
+        return {
+            "catalogo": list(self.catalogue),
+            "transicion": self.transition,
+            "perfiles": [[list(station) for station in profile]
+                         for profile in self.profiles],
+            "ventanas": [self.first, self.last, self.step],
+            "citas_maximas": self.max_items,
+            "modo_ventanas": self.window_mode,
+            "casos": self.cases,
+            "casos_con_perdida_primero_libre": self.first_loss_cases,
+            "casos_con_perdida_menor_catalogo": self.smallest_loss_cases,
+            "casos_contra_oraculo": self.oracle_cases,
+            "discrepancias_contra_oraculo_exacto": self.discrepancies,
+            "minutos_pedidos": self.requested_minutes,
+            "minutos_perdidos_primero_libre": self.first_lost_minutes,
+            "fraccion_perdida_primero_libre": _fraction_text(
+                self._fraction(self.first_lost_minutes)),
+            "minutos_perdidos_menor_catalogo": self.smallest_lost_minutes,
+            "fraccion_perdida_menor_catalogo": _fraction_text(
+                self._fraction(self.smallest_lost_minutes)),
+            "casos_que_recuperan": self.recovered_cases,
+            "minutos_recuperados": self.recovered_minutes,
+            "fraccion_recuperada": _fraction_text(
+                self._fraction(self.recovered_minutes)),
+            "casos_que_regresan": self.regressed_cases,
+            "minutos_regresados": self.regressed_minutes,
+            "fraccion_regresada": _fraction_text(
+                self._fraction(self.regressed_minutes)),
+            "neto_menor_menos_primero": self.net,
+            "fraccion_neta": _fraction_text(self._fraction(self.net)),
+            "testigo_minimo_perdida": witness(self.minimal_first_loss),
+            "mejor_perdida": witness(self.best_first_loss),
+            "mejor_recuperacion": witness(self.best_recovery),
+            "peor_regresion": witness(self.worst_regression),
+            "veredicto": self.verdict,
+        }
+
+
+def _window_mode(mode: str, duration: int, transition: int, window: int,
+                 step: int) -> tuple[int, int]:
+    if mode == "holgada":
+        return (0, window - duration - transition)
+    if mode == "ajustada":
+        return (0, window - duration - transition - step)
+    raise ValueError(f"unknown window mode {mode!r}")
+
+
+def online_sweep(catalogue: tuple[int, ...] | list[int], transition: int,
+                 profiles: tuple[tuple[tuple[int, ...], ...], ...]
+                 | list[tuple[tuple[int, ...], ...]],
+                 first: int, last: int, step: int = 30,
+                 max_items: int = 4, oracle_items: int = 3,
+                 window_mode: str = "ajustada") -> OnlineAdjudication:
+    """Every arrival order of every demand, both policies, window by window.
+
+    Arrival orders are the distinct permutations of the bookings themselves, so
+    two identical bookings do not produce duplicate cases.  The oracle is only
+    asked for small demands, because it scans every minute and every
+    permutation; the fast interval rule is checked against it where it is cheap.
+    """
+    known = _durations(catalogue)
+    checked = tuple(station_catalogues(known, profile)
+                    for profile in profiles)
+    if not checked:
+        raise ValueError("at least one station profile is required")
+    _check_positive(step, "step")
+    _check_positive(max_items, "max_items")
+    if first < 0 or last < first:
+        raise ValueError(f"bad window range {first}..{last}")
+    if window_mode not in ("holgada", "ajustada"):
+        raise ValueError(f"unknown window mode {window_mode!r}")
+    demands = [tuple(item) for size in range(1, max_items + 1)
+               for item in combinations_with_replacement(known, size)]
+    cases = 0
+    first_loss_cases = 0
+    smallest_loss_cases = 0
+    oracle_cases = 0
+    discrepancies = 0
+    requested_minutes = 0
+    first_lost_minutes = 0
+    smallest_lost_minutes = 0
+    recovered_cases = 0
+    recovered_minutes = 0
+    regressed_cases = 0
+    regressed_minutes = 0
+    best_key = (-1, 0)
+    best_first_loss = ((), checked[0], 0, (), 0)
+    minimal_key = (10 ** 9, 0)
+    minimal_first_loss = ((), checked[0], 0, (), 0)
+    best_recovery_key = (-1, 0)
+    best_recovery = ((), checked[0], 0, (), 0)
+    worst_regression_key = (-1, 0)
+    worst_regression = ((), checked[0], 0, (), 0)
+    for window in range(first, last + 1, step):
+        for profile in checked:
+            for demand in demands:
+                windows = tuple(_window_mode(window_mode, duration, transition,
+                                             window, step)
+                                for duration in demand)
+                if any(b < 0 for _, b in windows):
+                    continue
+                trips = tuple((duration, a, b)
+                              for duration, (a, b) in zip(demand, windows))
+                scheduled = _schedule(demand, transition, profile, window,
+                                      windows, (0,) * len(profile))
+                packed = _pack_optimum(demand, transition, profile, window)
+                divisible = sum(
+                    max_upto(window, apery(cycles(station, transition)))
+                    for station in profile)
+                orders = []
+                for order in permutations(range(len(trips))):
+                    signature = tuple(trips[index] for index in order)
+                    if signature not in [row[0] for row in orders]:
+                        orders.append((signature, order))
+                for _, order in orders:
+                    served_first = _online(
+                        trips, profile, transition, window, "primero_libre",
+                        order, _earliest_start)
+                    served_smallest = _online(
+                        trips, profile, transition, window, "menor_catalogo",
+                        order, _earliest_start)
+                    cases += 1
+                    requested_minutes += sum(duration + transition
+                                             for duration in demand)
+                    first_loss = scheduled.minutes - served_first.minutes
+                    smallest_loss = (scheduled.minutes
+                                     - served_smallest.minutes)
+                    if first_loss < 0 or smallest_loss < 0:
+                        discrepancies += 1
+                    cascade = loss_cascade(len(profile) * window, divisible,
+                                           packed.minutes, scheduled.minutes,
+                                           served_first.minutes)
+                    if not cascade["identidad"]:
+                        discrepancies += 1
+                    if len(demand) <= oracle_items:
+                        oracle_cases += 1
+                        for policy, served in (
+                                ("primero_libre", served_first),
+                                ("menor_catalogo", served_smallest)):
+                            if online_oracle(known, transition, profile, window,
+                                            trips, policy,
+                                            order) != (served.minutes,
+                                                       served.jobs):
+                                discrepancies += 1
+                    if first_loss:
+                        first_loss_cases += 1
+                        first_lost_minutes += first_loss
+                        key = (first_loss, -len(demand))
+                        if key > best_key:
+                            best_key = key
+                            best_first_loss = (trips, profile, window, order,
+                                               first_loss)
+                        key = (len(demand), -first_loss)
+                        if key < minimal_key:
+                            minimal_key = key
+                            minimal_first_loss = (trips, profile, window, order,
+                                                  first_loss)
+                    if smallest_loss:
+                        smallest_loss_cases += 1
+                        smallest_lost_minutes += smallest_loss
+                    difference = (served_smallest.minutes
+                                  - served_first.minutes)
+                    if difference > 0:
+                        recovered_cases += 1
+                        recovered_minutes += difference
+                        key = (difference, -len(demand))
+                        if key > best_recovery_key:
+                            best_recovery_key = key
+                            best_recovery = (trips, profile, window, order,
+                                             difference)
+                    elif difference < 0:
+                        regressed_cases += 1
+                        loss = -difference
+                        regressed_minutes += loss
+                        key = (loss, -len(demand))
+                        if key > worst_regression_key:
+                            worst_regression_key = key
+                            worst_regression = (trips, profile, window, order,
+                                                loss)
+    return OnlineAdjudication(
+        tuple(known), transition, checked, first, last, step, max_items,
+        window_mode, cases, first_loss_cases, smallest_loss_cases, oracle_cases,
+        discrepancies, requested_minutes, first_lost_minutes,
+        smallest_lost_minutes, recovered_cases, recovered_minutes,
+        regressed_cases, regressed_minutes, best_first_loss,
+        minimal_first_loss, best_recovery, worst_regression)
+
+
+def example_case() -> dict[str, object]:
+    """A neutral case file: no price, no prospect, no path, no clock."""
+    return {
+        "rotulo": "estudio_modelo",
+        "catalogo": [30, 45, 90],
+        "transicion": 10,
+        "ventana": 140,
+        "estaciones": [
+            {"nombre": "estacion_1", "catalogo": [30, 45, 90]},
+            {"nombre": "estacion_2", "catalogo": [30]},
+        ],
+        "citas": [[45, 0, 85], [45, 0, 85], [90, 0, 40]],
+        "llegada": [0, 2, 1],
+        "politica": "primero_libre",
+        "cancelacion": {"cita": 0, "en": 0},
+    }
 
 
 def _gaps(fixed: tuple[tuple[int, int], ...], release: int,
@@ -1183,6 +1670,20 @@ def case_from_data(data: dict[str, object]) -> dict[str, object]:
             cancelled = cancel["cita"]
             if not isinstance(cancelled, int) or isinstance(cancelled, bool):
                 raise ValueError("cancelacion.cita must be an index")
+    arrival = data.get("llegada")
+    if arrival is not None:
+        if not isinstance(arrival, (tuple, list)):
+            raise ValueError("llegada must be a list of booking indices")
+        if any(not isinstance(index, int) or isinstance(index, bool)
+               for index in arrival):
+            raise ValueError("llegada must be a list of booking indices")
+        if sorted(arrival) != list(range(len(demand))):
+            raise ValueError("llegada must be a permutation of the bookings")
+        arrival = tuple(arrival)
+    policy = data.get("politica", "primero_libre")
+    if not isinstance(policy, str):
+        raise ValueError("politica must be a string")
+    _check_policy(policy)
     labels = tuple(label for label, _ in stations)
     services = tuple(services for _, services in stations)
     return {
@@ -1196,6 +1697,8 @@ def case_from_data(data: dict[str, object]) -> dict[str, object]:
         "ventanas": tuple(windows),
         "cancelada": cancelled,
         "cancelacion_en": at,
+        "llegada": arrival,
+        "politica": policy,
     }
 
 
@@ -1314,7 +1817,9 @@ def hetero_receipt_from_case(catalogue: tuple[int, ...] | list[int],
                              | list[tuple[int, ...]],
                              window: int, bookings, name: str = "diagnostico",
                              cancelled: int | None = None, at: int = 0,
-                             plan=None, labels=None) -> dict[str, object]:
+                             plan=None, labels=None, order=None,
+                             policy: str = "primero_libre",
+                             agenda: bool = False) -> dict[str, object]:
     """The self-contained heterogeneous receipt: stations, plan, losses, rescue.
 
     The model is the catalogue, the turnover, one service list per station, the
@@ -1367,6 +1872,41 @@ def hetero_receipt_from_case(catalogue: tuple[int, ...] | list[int],
     myopic = first_fit(known, transition, stations, window, demand)
     product = sum(max_upto(window, apery(cycles(station, transition)))
                   for station in stations)
+    arrival = None
+    cascade = None
+    arrival_block = None
+    if agenda:
+        _check_policy(policy)
+        checked_order = (tuple(range(len(trips))) if order is None
+                         else _check_order(order, len(trips)))
+        scheduled = _schedule(demand, transition, stations, window, pairs,
+                              (0,) * len(stations))
+        first = _online(trips, stations, transition, window, "primero_libre",
+                        checked_order, _earliest_start)
+        smallest = _online(trips, stations, transition, window,
+                           "menor_catalogo", checked_order, _earliest_start)
+        real = first if policy == "primero_libre" else smallest
+        cascade = loss_cascade(len(stations) * window, product, packed.minutes,
+                               scheduled.minutes, real.minutes)
+        difference = smallest.minutes - first.minutes
+        arrival_block = {
+            "politica": policy,
+            "orden": list(checked_order),
+            "primero_libre": first.as_dict(),
+            "menor_catalogo": smallest.as_dict(),
+            "perdida_primero_libre": scheduled.minutes - first.minutes,
+            "perdida_menor_catalogo": scheduled.minutes - smallest.minutes,
+            "diferencia_menor_menos_primero": difference,
+            "fraccion_diferencia": _fraction_text(
+                Fraction(difference, scheduled.minutes)
+                if scheduled.minutes else Fraction(0, 1)),
+            "recupera": difference > 0,
+            "empata": difference == 0,
+            "regresa": difference < 0,
+            "veredicto": ("LLEGADA_RESTRINGE"
+                          if scheduled.minutes - real.minutes
+                          else "LLEGADA_COMPATIBLE"),
+        }
     assignment_loss = packed.minutes - myopic.minutes
     window_loss = packed.minutes - plan_minutes
     if assignment_loss:
@@ -1421,7 +1961,7 @@ def hetero_receipt_from_case(catalogue: tuple[int, ...] | list[int],
                 else Fraction(0, 1)),
             "veredicto": ("REUBICACION_RECUPERA" if rescue else "SIN_RESCATE"),
         }
-    return {
+    payload: dict[str, object] = {
         "modelo": {
             "rotulo": name,
             "catalogo": list(known),
@@ -1480,6 +2020,13 @@ def hetero_receipt_from_case(catalogue: tuple[int, ...] | list[int],
         "veredicto": verdict,
         "hash_scope": "canonical JSON of this object without the sha256 field",
     }
+    if agenda:
+        model = payload["modelo"]
+        model["llegada"] = list(checked_order)
+        model["politica"] = policy
+        payload["llegada"] = arrival_block
+        payload["cascada_perdida"] = cascade
+    return payload
 
 
 def hetero_receipt_text(catalogue: tuple[int, ...] | list[int],
@@ -1488,11 +2035,13 @@ def hetero_receipt_text(catalogue: tuple[int, ...] | list[int],
                         | list[tuple[int, ...]],
                         window: int, bookings, name: str = "diagnostico",
                         cancelled: int | None = None, at: int = 0,
-                        plan=None, labels=None) -> str:
+                        plan=None, labels=None, order=None,
+                        policy: str = "primero_libre",
+                        agenda: bool = False) -> str:
     """One line: the receipt plus the digest of the receipt without the digest."""
     payload = hetero_receipt_from_case(catalogue, transition, catalogues,
                                        window, bookings, name, cancelled, at,
-                                       plan, labels)
+                                       plan, labels, order, policy, agenda)
     payload["sha256"] = digest(payload)
     return canonical(payload)
 
@@ -1531,6 +2080,15 @@ def verify_hetero_receipt_text(text: str) -> int:
             cancelled = int(cancel["cita"])
             at = int(cancel["en"])
         name = model["rotulo"]
+        agenda = "cascada_perdida" in payload or "llegada" in model
+        order = None
+        if "llegada" in model:
+            order = tuple(int(index) for index in model["llegada"])
+        policy = model.get("politica", "primero_libre")
+        if not isinstance(policy, str):
+            raise ValueError("politica must be a string")
+        if not agenda and "politica" in model:
+            raise ValueError("politica without llegada or cascada_perdida")
     except (KeyError, TypeError, ValueError, IndexError) as exc:
         raise AmbiguousReceipt(f"modelo is not a catalogue, a window, a list of "
                                f"stations and a plan: {exc}") from exc
@@ -1539,7 +2097,7 @@ def verify_hetero_receipt_text(text: str) -> int:
     try:
         expected = hetero_receipt_from_case(catalogue, transition, stations,
                                             window, trips, name, cancelled, at,
-                                            plan, labels)
+                                            plan, labels, order, policy, agenda)
     except ValueError as exc:
         raise AmbiguousReceipt(f"modelo is not a valid case: {exc}") from exc
     if payload != expected:
@@ -1638,6 +2196,86 @@ def first_fit(trips, stations, capacity, tau):
                 jobs += 1
                 break
     return (minutes, jobs)
+
+
+def earliest_start(busy, a, b, cycle, capacity):
+    cursor = a
+    for start, end in busy:
+        if end <= cursor:
+            continue
+        if cursor + cycle <= start:
+            break
+        cursor = end
+    if cursor > b or cursor + cycle > capacity:
+        return None
+    return cursor
+
+
+def online(trips, stations, capacity, tau, policy, order):
+    busy = [[] for _ in stations]
+    minutes = 0
+    jobs = 0
+    mask = 0
+    starts = [-1] * len(trips)
+    assigned = [-1] * len(trips)
+    for index in order:
+        duration, a, b = trips[index]
+        cycle = duration + tau
+        candidates = []
+        for station, offered in enumerate(stations):
+            if duration not in offered:
+                continue
+            start = earliest_start(tuple(busy[station]), a, b, cycle, capacity)
+            if start is not None:
+                candidates.append((station, start))
+        if not candidates:
+            continue
+        if policy == "menor_catalogo":
+            station, start = min(
+                candidates,
+                key=lambda pair: (len(stations[pair[0]]), pair[1], pair[0]))
+        else:
+            station, start = min(candidates, key=lambda pair: pair[0])
+        busy[station].append((start, start + cycle))
+        busy[station].sort()
+        starts[index] = start
+        assigned[index] = station
+        minutes += cycle
+        jobs += 1
+        mask |= 1 << index
+    return {
+        "politica": policy,
+        "orden": list(order),
+        "minutos_ciclo": minutes,
+        "citas": jobs,
+        "mascara": mask,
+        "estaciones": list(assigned),
+        "inicios": list(starts),
+    }
+
+
+def cascade(ideal, divisible, packed, scheduled, real):
+    values = (ideal, divisible, packed, scheduled, real)
+    if not (ideal >= divisible >= packed >= scheduled >= real):
+        raise ValueError("la cascada no es telescopica")
+    terms = {
+        "semigrupo_y_tau": ideal - divisible,
+        "indivisibilidad": divisible - packed,
+        "ventanas_y_orden": packed - scheduled,
+        "asignacion_heterogenea": scheduled - real,
+    }
+    total = ideal - real
+    if sum(terms.values()) != total:
+        raise ValueError("la cascada no suma la perdida total")
+    return {
+        "ideal_minutos": ideal,
+        "real_minutos": real,
+        "perdida_total": total,
+        "sumandos": terms,
+        "suma": sum(terms.values()),
+        "identidad": True,
+        "fraccion_perdida": fraction_text(total, ideal),
+    }
 
 
 def schedule(trips, stations, capacity, tau):
@@ -1851,7 +2489,43 @@ def build(model):
             "veredicto": ("REUBICACION_RECUPERA" if rescue
                           else "SIN_RESCATE"),
         }
-    return {
+    has_agenda = "llegada" in model
+    order = None
+    policy = "primero_libre"
+    arrival = None
+    cascade_block = None
+    if has_agenda:
+        order = tuple(int(index) for index in model["llegada"])
+        if sorted(order) != list(range(len(trips))):
+            raise ValueError("llegada no es una permutacion de las citas")
+        policy = model.get("politica", "primero_libre")
+        if policy not in ("primero_libre", "menor_catalogo"):
+            raise ValueError("politica desconocida")
+        scheduled, _ = schedule(trips, stations, capacity, tau)
+        first = online(trips, stations, capacity, tau, "primero_libre", order)
+        smallest = online(trips, stations, capacity, tau, "menor_catalogo",
+                          order)
+        real = first if policy == "primero_libre" else smallest
+        cascade_block = cascade(len(stations) * capacity, product, packed,
+                                scheduled, real["minutos_ciclo"])
+        difference = smallest["minutos_ciclo"] - first["minutos_ciclo"]
+        arrival = {
+            "politica": policy,
+            "orden": list(order),
+            "primero_libre": first,
+            "menor_catalogo": smallest,
+            "perdida_primero_libre": scheduled - first["minutos_ciclo"],
+            "perdida_menor_catalogo": scheduled - smallest["minutos_ciclo"],
+            "diferencia_menor_menos_primero": difference,
+            "fraccion_diferencia": fraction_text(difference, scheduled),
+            "recupera": difference > 0,
+            "empata": difference == 0,
+            "regresa": difference < 0,
+            "veredicto": ("LLEGADA_RESTRINGE"
+                          if scheduled - real["minutos_ciclo"]
+                          else "LLEGADA_COMPATIBLE"),
+        }
+    built = {
         "modelo": {
             "rotulo": model["rotulo"],
             "catalogo": list(catalogue),
@@ -1901,6 +2575,12 @@ def build(model):
         "veredicto": verdict,
         "hash_scope": "canonical JSON of this object without the sha256 field",
     }
+    if has_agenda:
+        built["modelo"]["llegada"] = list(order)
+        built["modelo"]["politica"] = policy
+        built["llegada"] = arrival
+        built["cascada_perdida"] = cascade_block
+    return built
 
 
 def main(argv):
@@ -1947,6 +2627,8 @@ def hetero_sheet(payload: dict[str, object]) -> str:
     windows = payload["ventanas"]
     assignment = payload["asignacion"]
     cancel = payload["cancelacion"]
+    arrival = payload.get("llegada")
+    cascade = payload.get("cascada_perdida")
     tau = model["transicion"]
     product = bounds["producto_divisible"]["minutos"]
     packed = bounds["empaquetado_exacto"]["minutos"]
@@ -1963,11 +2645,8 @@ def hetero_sheet(payload: dict[str, object]) -> str:
         for duration, _, _, station, start in model["plan"])
     lines = [
         f"# Diagnóstico heterogéneo — {model['rotulo']}",
-        "",
         "Una página, sin fecha y sin reloj: todo se recalcula del modelo.",
-        "",
         "## Modelo",
-        "",
         f"- Catálogo: {', '.join(str(d) for d in model['catalogo'])} min de "
         f"servicio; transición {tau} min.",
         f"- Estaciones: {station_lines}.",
@@ -1975,15 +2654,19 @@ def hetero_sheet(payload: dict[str, object]) -> str:
         f"- Citas: {requested['citas']} ({requested['minutos_servicio']} min de "
         f"servicio, {requested['minutos_ciclo']} min de ciclo).",
         f"- Agenda pedida: {bookings}.",
+    ]
+    if arrival is not None:
+        lines.append(
+            f"- Llegada: orden {arrival['orden']}, política "
+            f"{arrival['politica']}.")
+    lines.extend([
         "",
         "## Las tres lecturas",
-        "",
         f"- Producto divisible (H_ELQ_3): {product} min.",
         f"- Empaquetado exacto (H_ELQ_4): {packed} min en {packed_jobs} citas.",
         f"- Miope primero-encaja: {myopic} min en {myopic_jobs} citas.",
         "",
         "## Agenda impresa",
-        "",
         f"- Colocadas: {windows['citas']} citas, {windows['minutos']} min de "
         f"ciclo. {plan_lines if plan_lines else 'ninguna'}.",
         f"- Pérdida por ventanas frente al empaquetado: "
@@ -1991,19 +2674,42 @@ def hetero_sheet(payload: dict[str, object]) -> str:
         f"{windows['fraccion_perdida']}.",
         f"- Pérdida por asignación frente al empaquetado: "
         f"{assignment['perdida']} min = {assignment['fraccion_perdida']}.",
+    ])
+    if cascade is not None:
+        terms = cascade["sumandos"]
+        lines.extend([
+            "",
+            "## Cascada de pérdida",
+            "",
+            f"- Ideal (estaciones × ventana): {cascade['ideal_minutos']} min; "
+            f"real en línea: {cascade['real_minutos']} min; pérdida total "
+            f"{cascade['perdida_total']} min = {cascade['fraccion_perdida']}.",
+            f"- semigrupo_y_tau {terms['semigrupo_y_tau']} + indivisibilidad "
+            f"{terms['indivisibilidad']} + ventanas_y_orden "
+            f"{terms['ventanas_y_orden']} + asignación_heterogénea "
+            f"{terms['asignacion_heterogenea']} = {cascade['suma']} min.",
+        ])
+    if arrival is not None:
+        lines.append(
+            f"- Llegada {arrival['politica']}: primero_libre "
+            f"{arrival['primero_libre']['minutos_ciclo']} min (pérdida "
+            f"{arrival['perdida_primero_libre']}), menor_catalogo "
+            f"{arrival['menor_catalogo']['minutos_ciclo']} min (pérdida "
+            f"{arrival['perdida_menor_catalogo']}); diferencia "
+            f"{arrival['diferencia_menor_menos_primero']} = "
+            f"{arrival['fraccion_diferencia']}.")
+    lines.extend([
         "",
         "## Cancelación",
         "",
-    ]
+    ])
     if cancel is None:
         lines.append("- Sin cancelación en este recibo.")
     else:
         lines.extend([
             f"- Cancelada la cita {cancel['cita']} en el minuto {cancel['en']}.",
-            f"- Congelado (plan impreso menos la cita cancelada): "
-            f"{cancel['congelado']} min.",
-            f"- Reubicado (óptimo de lo que queda, todas las estaciones "
-            f"libres): {cancel['reubicado']} min.",
+            f"- Congelado: {cancel['congelado']} min; reubicado: "
+            f"{cancel['reubicado']} min.",
             f"- Rescate: {cancel['rescate']} min = "
             f"{cancel['fraccion_rescate']}. {cancel['veredicto']}.",
         ])
@@ -2035,6 +2741,10 @@ def hetero_sheet(payload: dict[str, object]) -> str:
         lines.append(
             f"El producto divisible promete {product} min y el empaquetado "
             f"entrega {packed}: la brecha de {gap} min es indivisibilidad.")
+    if cascade is not None and cascade["perdida_total"]:
+        lines.append(
+            f"La llegada en línea pierde {cascade['perdida_total']} min frente "
+            f"al ideal; la cascada los reparte sin residuo.")
     if cancel is not None and cancel["rescate"]:
         lines.append(
             f"Reoptimizar tras la cancelación recupera {cancel['rescate']} min "
@@ -2048,10 +2758,16 @@ def hetero_package(catalogue: tuple[int, ...] | list[int], transition: int,
                    | list[tuple[int, ...]],
                    window: int, bookings, name: str = "diagnostico",
                    cancelled: int | None = None, at: int = 0, plan=None,
-                   labels=None) -> dict[str, str]:
-    """The three deterministic artifacts of the heterogeneous diagnostic."""
+                   labels=None, order=None,
+                   policy: str = "primero_libre") -> dict[str, str]:
+    """The three deterministic artifacts of the heterogeneous diagnostic.
+
+    The package carries the arrival simulation and the four-term loss cascade;
+    the one-line receipt keeps the H_ELQ_6 shape byte for byte.
+    """
     text = hetero_receipt_text(catalogue, transition, catalogues, window,
-                               bookings, name, cancelled, at, plan, labels)
+                               bookings, name, cancelled, at, plan, labels,
+                               order, policy, True)
     return {
         "recibo_heterogeneo.json": text + "\n",
         "verificar_heterogeneo_autonomo.py": _HETERO_VERIFIER_TEXT,
