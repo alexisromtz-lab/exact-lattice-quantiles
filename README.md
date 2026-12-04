@@ -3036,6 +3036,14 @@ maxima and that the root value is the DP floor over the certified graph; it does
 not claim the graph contains every state a different future order might visit,
 and it does not model the protected rule's future as a value.
 
+One boundary is inherited from the solver.  When a booking carries a tighter
+real window than its station's catalogue allows — for example
+`--ventanas 0:80,...` against a `180`-minute window — the placement obeys the
+real `[a, b]` while the internal dynamic program still evaluates the full
+`[0, bounds]`.  The certificate is therefore exact for the full-window game
+over the realised suffix; it is not a value for the tightened window, and it
+does not claim the placement rule would be optimal there.
+
 ## The exact gap of every arrival
 
 H_ELQ_15a turns one executed trajectory into a per-step certificate.  For the
