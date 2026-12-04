@@ -589,7 +589,8 @@ class OnlineSchedule:
         }
 
 
-ONLINE_POLICIES = ("primero_libre", "menor_catalogo", "potencial_semigrupo")
+ONLINE_POLICIES = ("primero_libre", "menor_catalogo", "potencial_semigrupo",
+                   "escasez_semigrupo")
 
 
 def _check_policy(policy: str) -> str:
@@ -665,8 +666,9 @@ def _online(
         policy: str, order: tuple[int, ...],
         find_start) -> OnlineSchedule:
     busy: list[list[tuple[int, int]]] = [[] for _ in catalogues]
+    patterned = policy in ("potencial_semigrupo", "escasez_semigrupo")
     patterns = ([apery(cycles(offered, transition)) for offered in catalogues]
-                if policy == "potencial_semigrupo" else [])
+                if patterned else [])
     minutes = 0
     jobs = 0
     mask = 0
@@ -698,6 +700,21 @@ def _online(
                 return (cost, len(catalogues[candidate]), candidate_start,
                         candidate)
             station, start = min(candidates, key=destruction)
+        elif policy == "escasez_semigrupo":
+            def scarcity(pair: tuple[int, int]
+                         ) -> tuple[int, int, int, int, int]:
+                candidate, candidate_start = pair
+                last = max((end for _, end in busy[candidate]), default=0)
+                after = max(last, candidate_start + cycle)
+                before_capacity = max_upto(window - last,
+                                           patterns[candidate])
+                after_capacity = max_upto(window - after,
+                                          patterns[candidate])
+                extinct = 1 if before_capacity and not after_capacity else 0
+                return (extinct, len(catalogues[candidate]),
+                        before_capacity - after_capacity, candidate_start,
+                        candidate)
+            station, start = min(candidates, key=scarcity)
         else:
             # First compatible station in catalogue order, not the earliest one.
             station, start = min(candidates, key=lambda pair: pair[0])
@@ -726,9 +743,12 @@ def online_schedule(catalogue: tuple[int, ...] | list[int], transition: int,
     ``potencial_semigrupo`` takes the compatible station whose placement destroys
     the least future semigroup capacity
     ``cap_C(window - t) - cap_C(window - t')``, breaking ties by smaller
-    catalogue, earliest start and station index.  All three start the booking as
-    early as the appointment allows.  A booking that finds no compatible station
-    with room is dropped, never delayed past its window.
+    catalogue, earliest start and station index;
+    ``escasez_semigrupo`` puts first the station the placement would not leave
+    with zero sellable capacity, then the smaller catalogue, then the smaller
+    semigroup destruction, earliest start and station index.  All four start the
+    booking as early as the appointment allows.  A booking that finds no
+    compatible station with room is dropped, never delayed past its window.
     """
     known = _durations(catalogue)
     stations = station_catalogues(known, catalogues)
@@ -2135,11 +2155,17 @@ def hetero_receipt_from_case(catalogue: tuple[int, ...] | list[int],
         smallest = _online(trips, stations, transition, window,
                            "menor_catalogo", checked_order, _earliest_start)
         potential = None
+        scarcity = None
         if policy == "potencial_semigrupo":
             potential = _online(trips, stations, transition, window,
                                 "potencial_semigrupo", checked_order,
                                 _earliest_start)
             real = potential
+        elif policy == "escasez_semigrupo":
+            scarcity = _online(trips, stations, transition, window,
+                               "escasez_semigrupo", checked_order,
+                               _earliest_start)
+            real = scarcity
         else:
             real = first if policy == "primero_libre" else smallest
         cascade = loss_cascade(len(stations) * window, product, packed.minutes,
@@ -2172,6 +2198,15 @@ def hetero_receipt_from_case(catalogue: tuple[int, ...] | list[int],
                 if scheduled.minutes else Fraction(0, 1))
             arrival_block["mejora_potencial_frente_a_primero"] = (
                 potential.minutes - first.minutes)
+        if scarcity is not None:
+            arrival_block["escasez_semigrupo"] = scarcity.as_dict()
+            arrival_block["perdida_escasez_semigrupo"] = (
+                scheduled.minutes - scarcity.minutes)
+            arrival_block["eficiencia_escasez"] = _fraction_text(
+                Fraction(scarcity.minutes, scheduled.minutes)
+                if scheduled.minutes else Fraction(0, 1))
+            arrival_block["mejora_escasez_frente_a_primero"] = (
+                scarcity.minutes - first.minutes)
     assignment_loss = packed.minutes - myopic.minutes
     window_loss = packed.minutes - plan_minutes
     if assignment_loss:
@@ -2888,6 +2923,20 @@ _POTENTIAL_ONLINE_BRANCH = '''        elif policy == "potencial_semigrupo":
 '''
 
 
+_ESCASEZ_ONLINE_BRANCH = '''        elif policy == "escasez_semigrupo":
+            def scarcity(pair):
+                candidate, candidate_start = pair
+                last = max([0] + [end for _, end in busy[candidate]])
+                after = max(last, candidate_start + cycle)
+                before = max_upto(capacity - last, patterns[candidate])
+                reduced = max_upto(capacity - after, patterns[candidate])
+                extinct = 1 if before and not reduced else 0
+                return (extinct, len(stations[candidate]),
+                        before - reduced, candidate_start, candidate)
+            station, start = min(candidates, key=scarcity)
+'''
+
+
 def _replace_once(text: str, old: str, new: str) -> str:
     if text.count(old) != 1:
         raise RuntimeError("the verifier template no longer matches its graft")
@@ -2953,17 +3002,77 @@ def _potential_verifier_text() -> str:
     return text
 
 
+def _escasez_verifier_text() -> str:
+    """The base verifier with ``escasez_semigrupo`` grafted in.
+
+    Same five insertion points as the potential copy -- patterns, branch,
+    accepted policy, simulation and extra fields -- but priced by the
+    extinction of the station's semigroup instead of by its capacity loss.
+    """
+    text = _HETERO_VERIFIER_TEXT
+    text = _replace_once(
+        text,
+        "    busy = [[] for _ in stations]\n    minutes = 0\n",
+        "    busy = [[] for _ in stations]\n"
+        "    patterns = [apery(tuple(sorted(set(d + tau for d in offered))))\n"
+        "                for offered in stations]\n"
+        "    minutes = 0\n")
+    text = _replace_once(
+        text,
+        "        else:\n"
+        "            station, start = min(candidates, key=lambda pair: pair[0])\n",
+        _ESCASEZ_ONLINE_BRANCH
+        + "        else:\n"
+        "            station, start = min(candidates, key=lambda pair: pair[0])\n")
+    text = _replace_once(
+        text,
+        '        if policy not in ("primero_libre", "menor_catalogo"):\n',
+        '        if policy not in ("primero_libre", "menor_catalogo",\n'
+        '                          "escasez_semigrupo"):\n')
+    text = _replace_once(
+        text,
+        '        real = first if policy == "primero_libre" else smallest\n',
+        '        scarcity = None\n'
+        '        if policy == "escasez_semigrupo":\n'
+        '            scarcity = online(trips, stations, capacity, tau,\n'
+        '                              "escasez_semigrupo", order)\n'
+        '            real = scarcity\n'
+        '        else:\n'
+        '            real = first if policy == "primero_libre" else smallest\n')
+    text = _replace_once(
+        text,
+        '            "veredicto": ("LLEGADA_RESTRINGE"\n'
+        '                          if scheduled - real["minutos_ciclo"]\n'
+        '                          else "LLEGADA_COMPATIBLE"),\n'
+        '        }\n',
+        '            "veredicto": ("LLEGADA_RESTRINGE"\n'
+        '                          if scheduled - real["minutos_ciclo"]\n'
+        '                          else "LLEGADA_COMPATIBLE"),\n'
+        '        }\n'
+        '        if scarcity is not None:\n'
+        '            arrival["escasez_semigrupo"] = scarcity\n'
+        '            arrival["perdida_escasez_semigrupo"] = (\n'
+        '                scheduled - scarcity["minutos_ciclo"])\n'
+        '            arrival["eficiencia_escasez"] = fraction_text(\n'
+        '                scarcity["minutos_ciclo"], scheduled)\n'
+        '            arrival["mejora_escasez_frente_a_primero"] = (\n'
+        '                scarcity["minutos_ciclo"] - first["minutos_ciclo"])\n')
+    return text
+
+
 def hetero_autonomous_verifier_text(policy: str = "primero_libre") -> str:
     """The standalone heterogeneous verifier, as the exact text written out.
 
     The base text is returned byte for byte for every earlier policy.  Only
-    ``potencial_semigrupo`` asks for the extended copy, built by grafting the
-    third branch onto the same template, so packages shipped before H_ELQ_8
-    keep their exact bytes.
+    ``potencial_semigrupo`` and ``escasez_semigrupo`` ask for an extended copy,
+    built by grafting the extra branch onto the same template, so packages
+    shipped before H_ELQ_8 keep their exact bytes.
     """
     _check_policy(policy)
     if policy == "potencial_semigrupo":
         return _potential_verifier_text()
+    if policy == "escasez_semigrupo":
+        return _escasez_verifier_text()
     return _HETERO_VERIFIER_TEXT
 
 
@@ -3057,6 +3166,13 @@ def hetero_sheet(payload: dict[str, object]) -> str:
                 f"(pérdida {arrival['perdida_potencial_semigrupo']}); "
                 f"eficiencia {arrival['eficiencia_potencial']} frente al "
                 f"óptimo offline; {potential['citas']} citas colocadas.")
+        if "escasez_semigrupo" in arrival:
+            scarcity = arrival["escasez_semigrupo"]
+            lines.append(
+                f"- Escasez de semigrupo: {scarcity['minutos_ciclo']} min "
+                f"(pérdida {arrival['perdida_escasez_semigrupo']}); "
+                f"eficiencia {arrival['eficiencia_escasez']} frente al "
+                f"óptimo offline; {scarcity['citas']} citas colocadas.")
     lines.extend([
         "",
         "## Cancelación",
@@ -3123,8 +3239,9 @@ def hetero_package(catalogue: tuple[int, ...] | list[int], transition: int,
 
     The package carries the arrival simulation and the four-term loss cascade;
     the one-line receipt keeps the H_ELQ_6 shape byte for byte.  When the policy
-    is ``potencial_semigrupo`` the receipt also carries that schedule and its
-    efficiency, and the verifier is the extended copy of the same template.
+    is ``potencial_semigrupo`` or ``escasez_semigrupo`` the receipt also carries
+    that schedule and its efficiency, and the verifier is the extended copy of
+    the same template.
     """
     text = hetero_receipt_text(catalogue, transition, catalogues, window,
                                bookings, name, cancelled, at, plan, labels,

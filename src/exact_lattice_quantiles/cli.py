@@ -53,6 +53,7 @@ from .hetero import (case_from_data, example_case, hetero_package,
                      hetero_receipt_text, hetero_sweep, loss_cascade,
                      online_schedule, online_sweep, relocation_sweep,
                      verify_hetero_receipt_text, write_hetero_package)
+from .minimax import H_ELQ_8_FLOOR, MINIMAX_POLICY, minimax_census
 from .lattice import (TABLE_BUDGET, MaskTableTooLarge, carriers, cell_widths,
                       grids, mask_table, median_oracle_census, period_of,
                       universe)
@@ -2229,6 +2230,59 @@ def _print_online_sweep(catalogue: tuple[int, ...], transition: int,
     return RC_OK if ok else RC_REFUTED
 
 
+def _print_minimax_sweep(catalogue: tuple[int, ...], transition: int,
+                         profiles: tuple[tuple[tuple[int, ...], ...], ...],
+                         first: int, last: int, step: int, max_items: int,
+                         window_mode: str, as_json: bool) -> int:
+    """The exact arrival game and the four desk rules on the same census."""
+    result = minimax_census(catalogue, transition, profiles, first, last,
+                            step, max_items, window_mode)
+    ok = result.verdict == "REFUTADA"
+    if as_json:
+        print(canonical(result.as_dict()))
+        return RC_OK if ok else RC_REFUTED
+    print(f"catalogue {','.join(str(d) for d in result.catalogue)}"
+          f"  transition {transition}"
+          f"  profiles {len(profiles)}"
+          f"  windows {first}..{last} step {step}"
+          f"  up to {max_items} bookings  {window_mode}")
+    print(f"  cases                      {result.cases}")
+    print(f"  cases with a loss          {result.loss_cases}")
+    print(f"  lost minutes               {result.lost_minutes}"
+          f"  of {result.requested_minutes} requested")
+    print(f"  discrepancies              {result.discrepancies}")
+    print(f"  competitive ratio          primero_libre {result.ratio_first}"
+          f"  menor_catalogo {result.ratio_smallest}"
+          f"  potencial_semigrupo {result.ratio_potential}"
+          f"  escasez_semigrupo {result.ratio_scarcity}"
+          f"  {MINIMAX_POLICY} {result.ratio}")
+    print(f"  H_ELQ_8 floor              {H_ELQ_8_FLOOR}"
+          f"  ({'exceeded' if result.beats_bound else 'not exceeded'})")
+
+    def demand_text(demand: tuple[tuple[int, int, int], ...]) -> str:
+        return "; ".join(f"{d} in [{a}, {b}]" for d, a, b in demand)
+
+    def profile_text(profile: tuple[tuple[int, ...], ...]) -> str:
+        return "|".join(",".join(str(d) for d in station)
+                        for station in profile)
+
+    trips, profile, window, order, served, offline = result.witness
+    print(f"  worst case                 {demand_text(trips)}"
+          f"  stations {profile_text(profile)}"
+          f"  window {window}  order {list(order)}  {served}/{offline}")
+    print(f"  minimax - menor            {result.better_minutes} / "
+          f"{result.worse_minutes} min in {result.better_cases} / "
+          f"{result.worse_cases} cases  net {result.net} min")
+    print(f"  minimax - potencial        "
+          f"{result.potential_better_minutes} / "
+          f"{result.potential_worse_minutes} min in "
+          f"{result.potential_better_cases} / "
+          f"{result.potential_worse_cases} cases"
+          f"  net {result.net_potential} min")
+    print(f"  VERDICT                    {result.verdict}")
+    return RC_OK if ok else RC_REFUTED
+
+
 def _print_sequence_sweep(catalogue: tuple[int, ...], transition: int,
                           stations: tuple[int, ...], first: int, last: int,
                           step: int, max_items: int, oracle_items: int,
@@ -2768,6 +2822,26 @@ def build_parser() -> argparse.ArgumentParser:
         help="loose appointments, or one step tighter")
     p_agenda_sweep.add_argument("--json", action="store_true")
 
+    p_agenda_minimax = sub.add_parser(
+        "agenda-minimax",
+        help="the exact floor of the arrival game by backward induction;"
+             " refutes the H_ELQ_8 floor of 8/19")
+    p_agenda_minimax.add_argument("--durations", default="30,45,60,90")
+    p_agenda_minimax.add_argument("--transition", type=int, default=10)
+    p_agenda_minimax.add_argument(
+        "--perfiles", default="30,45,60,90|30;30,45,60,90|30,60;"
+                              "30,45|30,60,90;30,60|60",
+        help="profiles split by ';', stations by '|', durations by ','")
+    p_agenda_minimax.add_argument("--first", type=int, default=240)
+    p_agenda_minimax.add_argument("--last", type=int, default=360)
+    p_agenda_minimax.add_argument("--step", type=int, default=60)
+    p_agenda_minimax.add_argument("--max-items", type=int, default=4)
+    p_agenda_minimax.add_argument(
+        "--modo-ventanas", default="ajustada",
+        choices=("holgada", "ajustada"),
+        help="loose appointments, or one step tighter")
+    p_agenda_minimax.add_argument("--json", action="store_true")
+
     p_hetero_verify = sub.add_parser(
         "hetero-verify",
         help="recompute a heterogeneous receipt from its own model; rc 0 iff"
@@ -3204,6 +3278,11 @@ def main(argv: list[str] | None = None) -> int:
                 _profile_list(args.perfiles), args.first, args.last, args.step,
                 args.max_items, args.oracle_items, args.modo_ventanas,
                 args.json)
+        if args.command == "agenda-minimax":
+            return _print_minimax_sweep(
+                _int_list(args.durations), args.transition,
+                _profile_list(args.perfiles), args.first, args.last, args.step,
+                args.max_items, args.modo_ventanas, args.json)
         if args.command == "hetero-verify":
             return _print_diagnostic_verify(args.receipt,
                                             verify_hetero_receipt_text,

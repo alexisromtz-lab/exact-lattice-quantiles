@@ -2659,6 +2659,100 @@ base standalone verifier is kept **byte for byte** for the earlier policies; the
 extended one is the same template with the third branch grafted in, and it
 rebuilds the receipt under Python 3.9 as well. One changed byte gives RC 1.
 
+## The floor of the arrival game, exactly
+
+`8/19` is a floor of three fixed sorting keys, not of the problem. None of those
+rules ever looks at how its own choice changes the rest of the day, so the next
+question is the game itself: how badly can an adversary hurt *any* causal desk?
+
+The adversary announces `n` appointments, then chooses their durations one at a
+time, after seeing where the desk placed the previous ones. The desk is causal
+and deterministic — it knows the stations, the window, `n`, the bookings already
+seen and where they went — and it starts every booking as early as its window
+allows. At the end, served minutes are compared with the exact offline optimum
+of the realised multiset, exactly as in `online_sweep`.
+
+The value is computed by backward induction on
+`(remaining, busy, served, counts)`: the adversary picks the duration that
+minimises the final ratio, the desk picks the station and earliest start that
+maximise it. Every node is an `int` or a `Fraction`; the value itself needs no
+search over orders and no rounding. The witness is then found by replaying
+every candidate order, never by trusting the induction. The full cube is 64
+games — four profiles, windows 180/240/300/360, announced sizes 1 to 4:
+
+| | value |
+| --- | ---: |
+| first-free's floor (H_ELQ_8) | 2/7 |
+| smallest catalogue / potential (H_ELQ_8) | 8/19 |
+| **exact game, restricted to earliest starts** | **4/9** |
+
+The worst game is `A = {30,45}`, `B = {30,60,90}`, window 180, four announced
+bookings. The adversary sends 30 `[0,80]`, 30 `[0,80]`, 90 `[0,20]`,
+90 `[0,20]` in that order: the desk serves 80 of the 180 offline minutes. Since
+`4/9 > 8/19` (76 > 72), the H_ELQ_8 floor is **REFUTADA**: `rho* >= 4/9`.
+
+The inequality is a lower bound, and the module says so. Restricting every start
+to the earliest legal one can only weaken the desk, so the computed `4/9` is a
+lower bound on the unrestricted game; it is enough to refute `rho <= 8/19`, and
+the exact unrestricted value is not claimed.
+
+```
+$ PYTHONPATH=src python -m exact_lattice_quantiles.cli agenda-minimax \
+    --perfiles '30,45,60,90|30;30,45,60,90|30,60;30,45|30,60,90;30,60|60' \
+    --first 180 --last 360 --step 60 --max-items 4
+  cases                      5440
+  cases with a loss          541
+  lost minutes               17920  of 1327120 requested
+  discrepancies              0
+  competitive ratio          primero_libre 2/7  menor_catalogo 8/19  potencial_semigrupo 8/19  escasez_semigrupo 8/19  minimo_peor_caso 4/9
+  H_ELQ_8 floor              8/19  (exceeded)
+  worst case                 30 in [0, 80]; 30 in [0, 80]; 90 in [0, 20]; 90 in [0, 20]  stations 30,45|30,60,90  window 180  order [0, 1, 2, 3]  80/180
+  minimax - menor            800 / 530 min in 14 / 8 cases  net 270 min
+  minimax - potencial        5860 / 615 min in 80 / 9 cases  net 5245 min
+  VERDICT                    REFUTADA
+```
+
+The same desk rule, run on the 5,440 census, loses 17,920 minutes in 541 cases,
+gains 800 and loses 530 minutes against `menor_catalogo` (net +270) and gains
+5,860 while losing 615 against the potential (net +5,245). `--json` carries the
+64 game values, the witness and all five ratios.
+
+## Scarcity of the semigroup
+
+The fourth rule prices a different future. The potential asks how many minutes
+of tail capacity a placement destroys; scarcity asks whether it destroys the
+station's ability to sell *that catalogue at all*. With the same Apery bound
+`cap_{C_j}(H)`:
+
+    before_j = cap_{C_j}(W - t),   after_j = cap_{C_j}(W - t')
+    extinct  = 1 if before_j > 0 and after_j == 0 else 0
+    key      = (extinct, |C_j|, before_j - after_j, start, j)
+
+A placement that kills a station's tail is penalised first; then the smaller
+catalogue wins, then the smaller capacity loss, then the earlier start.
+
+Over the same 5,440 arrival cases, `escasez_semigrupo` is **exactly**
+`menor_catalogo`: 548 losing cases, 18,190 lost minutes, ratio `8/19`, and zero
+differences in every case and order. It is a reliable rule, and it is not an
+improvement. H_ELQ_9b is therefore an honest negative: the extinction signal
+never changes the choice the catalogue rule already made on this census.
+
+| policy | losing cases | lost min | ratio |
+| --- | ---: | ---: | ---: |
+| `primero_libre` | 1,063 | 57,650 | 2/7 |
+| `menor_catalogo` | 548 | 18,190 | 8/19 |
+| `potencial_semigrupo` | 612 | 23,165 | 8/19 |
+| `escasez_semigrupo` | 548 | 18,190 | 8/19 |
+| `minimo_peor_caso` | 541 | 17,920 | 4/9 |
+
+The receipt for `policy="escasez_semigrupo"` adds
+`llegada.escasez_semigrupo`, `llegada.perdida_escasez_semigrupo` and
+`llegada.eficiencia_escasez`, and the sheet prints its minutes, loss and
+efficiency. Packages for the earlier policies keep their exact bytes, and the
+base standalone verifier is untouched; the scarcity copy is the same template
+with its own branch grafted in, and it verifies under Python 3.9. One changed
+byte gives RC 1.
+
 ## Exactness
 
 Everything the library computes and returns is `int` or
@@ -2673,7 +2767,7 @@ located with `Fraction` and confirmed with `int`, floors included.
 ## Verification
 
 ```
-python -m unittest discover -s tests -t .     # 687 tests
+python -m unittest discover -s tests -t .     # 697 tests
 exact-lattice-quantiles --self-test           # 170 checks, RC 0
 exact-lattice-quantiles median-oracle --max-period 6000    # 0 splits, RC 0
 exact-lattice-quantiles carrier-law --max-divisor 3000     # 245 gaps of 2999, RC 0
