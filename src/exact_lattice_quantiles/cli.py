@@ -1688,6 +1688,19 @@ def _self_test() -> int:
           (bellman["valor_raiz"], len(bellman["estados"]),
            [row["accion"] for row in bellman["trayectoria"]]),
           ("14/17", 118, ["coloca", "migra", "coloca"]))
+    orbited = hetero_package(
+        (30, 45, 60, 90), 10, ((30, 45), (30, 60, 90)), 180,
+        ((30, 0, 50), (45, 0, 35), (60, 0, 60)), "demo",
+        order=(0, 1, 2), policy="migracion_minimo_peor_caso",
+        certificate=True, orbit=True)
+    orbit = json.loads(orbited["CERTIFICADO_ORBITA.json"])["resumen"]
+    check("the prescient gap telescopes over every order of three",
+          (orbit["ordenes"], orbit["identidades"], orbit["pasos_negativos"]),
+          (6, 6, 0))
+    quotient = json.loads(orbited["CERTIFICADO_COCIENTE.json"])
+    check("the quotient keeps every value with 118 states and 70 classes",
+          (quotient["estados_totales"], quotient["clases_totales"],
+           quotient["discrepancias"]), (118, 70, 0))
     return RC_OK if ok else RC_ABOVE_CEILING
 
 
@@ -2045,7 +2058,8 @@ def _print_demand_receipt(catalogue: tuple[int, ...], transition: int,
 
 def _print_hetero_receipt(data: dict[str, object], name: str | None,
                          package: bool, output_dir: str | None,
-                         certificate: bool = False) -> int:
+                         certificate: bool = False,
+                         orbit: bool = False) -> int:
     """The heterogeneous receipt from a JSON case, or its three-file package."""
     case = case_from_data(data)
     label = name if name is not None else case["rotulo"]
@@ -2065,6 +2079,9 @@ def _print_hetero_receipt(data: dict[str, object], name: str | None,
     if not package:
         if certificate:
             raise ValueError("--certificado-bellman needs --paquete-diagnostico")
+        if orbit:
+            raise ValueError("--certificado-bellman-orbita needs "
+                             "--paquete-diagnostico")
         print(hetero_receipt_text(case["catalogo"], case["transicion"],
                                   case["catalogos"], case["ventana"], bookings,
                                   label, cancelled, case["cancelacion_en"]))
@@ -2072,11 +2089,12 @@ def _print_hetero_receipt(data: dict[str, object], name: str | None,
     if output_dir is None:
         raise ValueError("--desde-json with --paquete-diagnostico needs "
                          "--salida-dir")
+    certificate = certificate or orbit
     files = hetero_package(case["catalogo"], case["transicion"],
                            case["catalogos"], case["ventana"], bookings, label,
                            cancelled, case["cancelacion_en"],
                            order=arrival, policy=case["politica"],
-                           certificate=certificate)
+                           certificate=certificate, orbit=orbit)
     for path in write_hetero_package(output_dir, files):
         print(path)
     return RC_OK
@@ -2953,6 +2971,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--certificado-bellman", action="store_true",
         help="with --paquete-diagnostico and a migration policy, add the"
              " H_ELQ_14b Bellman table that certifies every potential")
+    p_demand_receipt.add_argument(
+        "--certificado-bellman-orbita", action="store_true",
+        help="with --paquete-diagnostico and a migration policy, add the"
+             " H_ELQ_15a prescient orbit and the H_ELQ_15b quotient, each"
+             " with its own standalone verifier; implies"
+             " --certificado-bellman")
 
     p_demand_verify = sub.add_parser(
         "demand-verify",
@@ -3456,7 +3480,11 @@ def main(argv: list[str] | None = None) -> int:
                 return _print_hetero_receipt(data, args.nombre,
                                              args.paquete_diagnostico,
                                              args.salida_dir,
-                                             args.certificado_bellman)
+                                             args.certificado_bellman,
+                                             args.certificado_bellman_orbita)
+            if args.certificado_bellman_orbita:
+                raise ValueError("--certificado-bellman-orbita needs "
+                                 "--desde-json and --paquete-diagnostico")
             if (args.durations is None or args.window is None
                     or args.demanda is None):
                 raise ValueError("--durations, --window and --demanda are "

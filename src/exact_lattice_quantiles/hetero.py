@@ -3815,6 +3815,13 @@ def hetero_sheet(payload: dict[str, object]) -> str:
     return "\n".join(lines)
 
 
+def _seal(payload: dict[str, object]) -> str:
+    """The canonical JSON of a certificate with its own sha256, plus newline."""
+    sealed = dict(payload)
+    sealed["sha256"] = digest(sealed)
+    return canonical(sealed) + "\n"
+
+
 def hetero_package(catalogue: tuple[int, ...] | list[int], transition: int,
                    catalogues: tuple[tuple[int, ...], ...]
                    | list[tuple[int, ...]],
@@ -3822,27 +3829,56 @@ def hetero_package(catalogue: tuple[int, ...] | list[int], transition: int,
                    cancelled: int | None = None, at: int = 0, plan=None,
                    labels=None, order=None,
                    policy: str = "primero_libre",
-                   certificate: bool = False) -> dict[str, str]:
-    """The three deterministic artifacts of the heterogeneous diagnostic.
+                   certificate: bool = False,
+                   orbit: bool = False) -> dict[str, str]:
+    """The deterministic artifacts of the heterogeneous diagnostic.
 
     The package carries the arrival simulation and the four-term loss cascade;
     the one-line receipt keeps the H_ELQ_6 shape byte for byte.  When the policy
     is ``potencial_semigrupo`` or ``escasez_semigrupo`` the receipt also carries
     that schedule and its efficiency, and the verifier is the extended copy of
     the same template.  With ``certificate`` a migration rule also carries the
-    H_ELQ_14b Bellman table and the verifier checks it locally.
+    H_ELQ_14b Bellman table and the verifier checks it locally.  With ``orbit``
+    the package adds the H_ELQ_15a prescient orbit and the H_ELQ_15b quotient,
+    each with its own standalone verifier; ``orbit`` implies ``certificate`` so
+    the causal policy is still certified by the Bellman table.
     """
+    if orbit and not certificate:
+        raise ValueError("the orbit certificate needs the Bellman certificate")
     if certificate and policy not in MIGRATION_POLICIES:
         raise ValueError("the Bellman certificate needs a migration policy")
     text = hetero_receipt_text(catalogue, transition, catalogues, window,
                                bookings, name, cancelled, at, plan, labels,
                                order, policy, True, certificate)
-    return {
+    files = {
         "recibo_heterogeneo.json": text + "\n",
         "verificar_heterogeneo_autonomo.py":
             hetero_autonomous_verifier_text(policy, certificate),
         "HOJA_HETEROGENEA.md": hetero_sheet(json.loads(text)),
     }
+    if orbit:
+        from .minimax import prescient_orbit, quotient_table
+
+        known = _durations(catalogue)
+        stations = station_catalogues(known, catalogues)
+        trips = _sorted_trips(bookings)
+        checked_order = (tuple(range(len(trips))) if order is None
+                         else _check_order(order, len(trips)))
+        effective = tuple(sorted(
+            {duration for station in stations for duration in station}
+            | {duration for duration, _, _ in trips}))
+        protect = policy == "migracion_minimo_peor_caso"
+        orbit_table = prescient_orbit(
+            effective, transition, stations, window, 30, trips, None,
+            "holgada", protect)
+        quotient = quotient_table(
+            effective, transition, stations, window, 30, trips, checked_order,
+            "holgada", protect)
+        files["CERTIFICADO_ORBITA.json"] = _seal(orbit_table.as_dict())
+        files["verificar_orbita_autonomo.py"] = _ORBIT_VERIFIER_TEXT
+        files["CERTIFICADO_COCIENTE.json"] = _seal(quotient.as_dict())
+        files["verificar_cociente_autonomo.py"] = _QUOTIENT_VERIFIER_TEXT
+    return files
 
 
 def write_hetero_package(directory: str, files: dict[str, str]
@@ -4296,6 +4332,923 @@ _MIGRATION_TRAMOS = '''def recorded_tramos(trips, stations, capacity, tau, order
 
 '''
 
+
+_ORBIT_VERIFIER_TEXT = r'''#!/usr/bin/env python3
+"""Verificador autonomo del certificado de orbita H_ELQ_15a.
+
+Uso: python3 verificar_orbita_autonomo.py CERTIFICADO_ORBITA.json
+Sale 0 si el certificado se reconstruye desde su modelo y su sha256; 1 si no.
+El testigo se rehace paso a paso; las demas ordenes se comprueban por su
+identidad telescopica.  La politica causal la certifica la tabla de Bellman
+del recibo; este fichero certifica la brecha presciente de la orbita.
+"""
+import json
+import sys
+from fractions import Fraction
+from hashlib import sha256
+from itertools import combinations, permutations, product
+from math import factorial
+
+
+def canon(value):
+    return json.dumps(value, sort_keys=True, separators=(",", ":"),
+                      ensure_ascii=True)
+
+
+def integer(raw, name):
+    if not isinstance(raw, int) or isinstance(raw, bool):
+        raise ValueError(name + " no es entero")
+    return raw
+
+
+def fraction_value(raw, name):
+    if not isinstance(raw, str) or raw.count("/") != 1:
+        raise ValueError(name + " no es n/d")
+    num, den = raw.split("/")
+    if (not num.lstrip("-").isdigit() or not den.isdigit()
+            or int(den) <= 0):
+        raise ValueError(name + " no es n/d con d > 0")
+    value = Fraction(int(num), int(den))
+    if "%d/%d" % (value.numerator, value.denominator) != raw:
+        raise ValueError(name + " no esta en terminos minimos")
+    return value
+
+
+def fraction_text(value):
+    return "%d/%d" % (value.numerator, value.denominator)
+
+
+def state_value(raw):
+    if not isinstance(raw, list) or len(raw) != 4:
+        raise ValueError("un estado no es [restantes, ocupado, servidos, cuentas]")
+    remaining, busy, served, counts = raw
+    remaining = integer(remaining, "restantes")
+    served = integer(served, "servidos")
+    spans = []
+    for station in busy:
+        local = []
+        for span in station:
+            if not isinstance(span, list) or len(span) != 2:
+                raise ValueError("un tramo ocupado no es [inicio, fin]")
+            start = integer(span[0], "inicio")
+            end = integer(span[1], "fin")
+            if start < 0 or end <= start:
+                raise ValueError("un tramo ocupado es invalido")
+            local.append((start, end))
+        if tuple(sorted(local)) != tuple(local) or len(set(local)) != len(local):
+            raise ValueError("los tramos de una estacion no estan ordenados")
+        spans.append(tuple(local))
+    counts = tuple(integer(count, "cuenta") for count in counts)
+    if any(count < 0 for count in counts):
+        raise ValueError("las cuentas deben ser no negativas")
+    return (remaining, tuple(spans), served, counts)
+
+
+def header(cert):
+    if not isinstance(cert, dict):
+        raise ValueError("el certificado no es un objeto")
+    if cert.get("politica") != "minimo_peor_caso":
+        raise ValueError("el certificado no es del juego minimax")
+    raw = cert.get("catalogo")
+    if not isinstance(raw, list) or not raw:
+        raise ValueError("el certificado no lleva catalogo")
+    catalogue = tuple(integer(value, "catalogo") for value in raw)
+    if sorted(set(catalogue)) != list(catalogue) or min(catalogue) <= 0:
+        raise ValueError("el catalogo no es entero, positivo y ordenado")
+    raw = cert.get("perfil")
+    if not isinstance(raw, list) or not raw:
+        raise ValueError("el certificado no lleva perfil")
+    stations = []
+    for station in raw:
+        if not isinstance(station, list) or not station:
+            raise ValueError("una estacion no lleva servicios")
+        offered = tuple(sorted(set(integer(value, "estacion")
+                                   for value in station)))
+        if list(offered) != station:
+            raise ValueError("los servicios de una estacion no son ordenados")
+        stations.append(offered)
+    stations = tuple(stations)
+    capacity = integer(cert.get("ventana"), "ventana")
+    step = integer(cert.get("paso"), "paso")
+    tau = integer(cert.get("transicion"), "transicion")
+    if capacity <= 0 or step <= 0 or tau < 0:
+        raise ValueError("la ventana, el paso y la transicion no son validos")
+    if cert.get("modo_ventanas") != "holgada":
+        raise ValueError("el certificado no usa la ventana holgada")
+    for station in stations:
+        for duration in station:
+            if duration not in catalogue:
+                raise ValueError("una estacion ofrece fuera del catalogo")
+    return catalogue, stations, capacity, step, tau
+
+
+def trips_of(cert):
+    raw = cert.get("citas")
+    if not isinstance(raw, list) or not raw:
+        raise ValueError("el certificado no lleva citas")
+    trips = []
+    for row in raw:
+        if not isinstance(row, list) or len(row) != 3:
+            raise ValueError("una cita no es [duracion, a, b]")
+        trips.append(tuple(integer(value, "cita") for value in row))
+    return tuple(trips)
+
+
+def schedule(trips, stations, capacity, tau):
+    best = (0, 0)
+    count = len(trips)
+    cycles = [duration + tau for duration, _, _ in trips]
+    for size in range(1, count + 1):
+        for chosen in combinations(range(count), size):
+            for order in permutations(chosen):
+                for assignment in product(range(len(stations)), repeat=size):
+                    ends = [0] * len(stations)
+                    total = 0
+                    jobs = 0
+                    for index, station in zip(order, assignment):
+                        duration, a, b = trips[index]
+                        if duration not in stations[station]:
+                            break
+                        start = max(a, ends[station])
+                        if start > b or start + cycles[index] > capacity:
+                            break
+                        ends[station] = start + cycles[index]
+                        total += cycles[index]
+                        jobs += 1
+                    else:
+                        if (total, jobs) > best:
+                            best = (total, jobs)
+    return best
+
+
+def earliest_start(busy, a, b, cycle, capacity):
+    cursor = a
+    for start, end in busy:
+        if end <= cursor:
+            continue
+        if cursor + cycle <= start:
+            break
+        cursor = end
+    if cursor > b or cursor + cycle > capacity:
+        return None
+    return cursor
+
+
+def engine(catalogue, stations, capacity, tau):
+    bounds = dict((duration, capacity - duration - tau)
+                  for duration in catalogue)
+    offline_cache = {}
+
+    def offline(counts):
+        if counts in offline_cache:
+            return offline_cache[counts]
+        demand = []
+        for duration, count in zip(catalogue, counts):
+            demand.extend([duration] * count)
+        if demand:
+            packed = schedule(
+                tuple((duration, 0, capacity - duration - tau)
+                      for duration in demand), stations, capacity, tau)[0]
+        else:
+            packed = 0
+        offline_cache[counts] = packed
+        return packed
+
+    def children(state, duration, a, b):
+        remaining, busy, minutes, counts = state
+        cycle = duration + tau
+        found = []
+        for station, offered in enumerate(stations):
+            if duration not in offered:
+                continue
+            start = earliest_start(busy[station], a, b, cycle, capacity)
+            if start is None:
+                continue
+            spans = tuple(sorted(busy[station] + ((start, start + cycle),)))
+            next_busy = busy[:station] + (spans,) + busy[station + 1:]
+            next_counts = list(counts)
+            next_counts[catalogue.index(duration)] += 1
+            found.append((remaining - 1, next_busy, minutes + cycle,
+                          tuple(next_counts)))
+        return tuple(found)
+
+    def dropped(state, duration):
+        remaining, busy, minutes, counts = state
+        next_counts = list(counts)
+        next_counts[catalogue.index(duration)] += 1
+        return (remaining - 1, busy, minutes, tuple(next_counts))
+
+    return bounds, offline, children, dropped
+
+
+def orbit_check(cert):
+    catalogue, stations, capacity, step, tau = header(cert)
+    trips = trips_of(cert)
+    bounds, offline, children, dropped = engine(catalogue, stations,
+                                                capacity, tau)
+    size = len(trips)
+    for duration, a, b in trips:
+        if duration not in catalogue or a < 0 or a > b:
+            raise ValueError("una cita esta fuera del modelo")
+        if b + duration + tau > capacity:
+            raise ValueError("una cita no cabe en la ventana")
+    effective = tuple(sorted(
+        {duration for station in stations for duration in station}
+        | {duration for duration, _, _ in trips}))
+    if catalogue != effective:
+        raise ValueError("el catalogo no es el efectivo del modelo")
+    protected = cert.get("protegida")
+    if not isinstance(protected, bool):
+        raise ValueError("protegida no es booleano")
+    empty = tuple(() for _ in stations)
+    zero = (0,) * len(catalogue)
+    root = (size, empty, 0, zero)
+    memo = {}
+
+    def value(remaining, busy, minutes, counts):
+        key = (remaining, busy, minutes, counts)
+        if key in memo:
+            return memo[key]
+        if remaining == 0:
+            packed = offline(counts)
+            result = (Fraction(minutes, packed) if packed else Fraction(1, 1))
+        else:
+            worst = None
+            for duration in catalogue:
+                if bounds[duration] < 0:
+                    continue
+                kids = children((remaining, busy, minutes, counts), duration,
+                                0, bounds[duration])
+                if kids:
+                    current = max(value(kid[0], kid[1], kid[2], kid[3])
+                                  for kid in kids)
+                else:
+                    kid = dropped((remaining, busy, minutes, counts),
+                                  duration)
+                    current = value(kid[0], kid[1], kid[2], kid[3])
+                if worst is None or current < worst:
+                    worst = current
+            result = Fraction(1, 1) if worst is None else worst
+        memo[key] = result
+        return result
+
+    adversarial = value(size, empty, 0, zero)
+    claimed_adversarial = fraction_value(cert.get("valor_adversario"),
+                                         "valor_adversario")
+    if adversarial != claimed_adversarial:
+        raise ValueError("el valor adversario no es el del juego")
+    rows = cert.get("casos")
+    if not isinstance(rows, list) or not rows:
+        raise ValueError("el certificado no lleva ordenes")
+    if cert.get("ordenes_totales") != len(rows):
+        raise ValueError("el numero de ordenes no coincide")
+    complete = cert.get("completa")
+    if not isinstance(complete, bool):
+        raise ValueError("completa no es booleano")
+    seen = set()
+    realised_values = []
+    prescient_values = []
+    rows_by_order = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            raise ValueError("una orden no es un objeto")
+        order = row.get("orden")
+        if (not isinstance(order, list) or len(order) != size
+                or sorted(integer(index, "orden") for index in order)
+                != list(range(size))):
+            raise ValueError("una orden no es una permutacion de las citas")
+        order = tuple(integer(index, "orden") for index in order)
+        if order in seen:
+            raise ValueError("el certificado repite una orden")
+        seen.add(order)
+        served = integer(row.get("servidos"), "servidos")
+        packed = integer(row.get("offline"), "offline")
+        realised = fraction_value(row.get("ejecutado"), "ejecutado")
+        expected = (Fraction(served, packed) if packed else Fraction(1, 1))
+        if realised != expected:
+            raise ValueError("una orden no vale servidos/offline")
+        prescient = fraction_value(row.get("presciente"), "presciente")
+        raw_gaps = row.get("brechas")
+        if not isinstance(raw_gaps, list) or len(raw_gaps) != size:
+            raise ValueError("una orden no lleva una brecha por paso")
+        gaps = tuple(fraction_value(raw, "brecha") for raw in raw_gaps)
+        if any(gap < 0 for gap in gaps):
+            raise ValueError("una brecha es negativa")
+        total = sum(gaps, Fraction(0))
+        if prescient - realised != total:
+            raise ValueError("una orden no telescopa")
+        if fraction_value(row.get("brecha_total"), "brecha_total") != total:
+            raise ValueError("la brecha total no es la suma")
+        if row.get("identidad") is not True:
+            raise ValueError("una orden no declara su identidad")
+        realised_values.append(realised)
+        prescient_values.append(prescient)
+        rows_by_order[order] = row
+    if complete and len(seen) != factorial(size):
+        raise ValueError("la orbita no esta completa")
+    if not complete and len(seen) != len(rows):
+        raise ValueError("las ordenes no son distintas")
+
+    summary = cert.get("resumen")
+    if not isinstance(summary, dict):
+        raise ValueError("el certificado no lleva resumen")
+    if summary.get("ordenes") != len(rows):
+        raise ValueError("el resumen no cuenta las ordenes")
+    if fraction_value(summary.get("min_ejecutado"), "min_ejecutado") != min(
+            realised_values):
+        raise ValueError("el minimo ejecutado no es el de las ordenes")
+    if fraction_value(summary.get("max_ejecutado"), "max_ejecutado") != max(
+            realised_values):
+        raise ValueError("el maximo ejecutado no es el de las ordenes")
+    if fraction_value(summary.get("media_ejecutado"), "media_ejecutado") != (
+            sum(realised_values, Fraction(0)) / len(realised_values)):
+        raise ValueError("la media ejecutada no es la de las ordenes")
+    if fraction_value(summary.get("min_presciente"), "min_presciente") != min(
+            prescient_values):
+        raise ValueError("el minimo presciente no es el de las ordenes")
+    if fraction_value(summary.get("max_presciente"), "max_presciente") != max(
+            prescient_values):
+        raise ValueError("el maximo presciente no es el de las ordenes")
+    if fraction_value(summary.get("media_presciente"),
+                      "media_presciente") != (
+            sum(prescient_values, Fraction(0)) / len(prescient_values)):
+        raise ValueError("la media presciente no es la de las ordenes")
+    if summary.get("pasos_negativos") != 0:
+        raise ValueError("el resumen declara pasos negativos")
+    if summary.get("identidades") != len(rows):
+        raise ValueError("el resumen no cuenta las identidades")
+    worst = min(rows, key=lambda row: (fraction_value(row["ejecutado"],
+                                                      "ejecutado"),
+                                       tuple(row["orden"])))
+    best = max(rows, key=lambda row: (fraction_value(row["ejecutado"],
+                                                     "ejecutado"),
+                                      tuple(row["orden"])))
+    if summary.get("peor_orden") != worst["orden"]:
+        raise ValueError("la peor orden no es la del resumen")
+    if summary.get("mejor_orden") != best["orden"]:
+        raise ValueError("la mejor orden no es la del resumen")
+
+    witness = cert.get("testigo")
+    if not isinstance(witness, dict):
+        raise ValueError("el certificado no lleva testigo")
+    order = witness.get("orden")
+    if (not isinstance(order, list) or len(order) != size
+            or sorted(integer(index, "orden") for index in order)
+            != list(range(size))):
+        raise ValueError("la orden del testigo no es una permutacion")
+    order = tuple(integer(index, "orden") for index in order)
+    if order not in rows_by_order:
+        raise ValueError("el testigo no esta en la orbita")
+    if witness.get("catalogo") != list(catalogue):
+        raise ValueError("el testigo no comparte el catalogo")
+    if witness.get("perfil") != [list(station) for station in stations]:
+        raise ValueError("el testigo no comparte el perfil")
+    if (witness.get("ventana") != capacity
+            or witness.get("paso") != step
+            or witness.get("transicion") != tau
+            or witness.get("modo_ventanas") != "holgada"):
+        raise ValueError("el testigo no comparte el modelo")
+    if state_value(witness.get("raiz")) != root:
+        raise ValueError("la raiz del testigo no es el juego vacio")
+    trajectory = witness.get("trayectoria")
+    if not isinstance(trajectory, list) or len(trajectory) != size:
+        raise ValueError("el testigo no cubre las citas")
+    previous = root
+    migration = {}
+    steps = []
+    for position, row in enumerate(trajectory):
+        if not isinstance(row, dict):
+            raise ValueError("un paso del testigo no es un objeto")
+        index = integer(row.get("cita"), "cita")
+        if index != order[position]:
+            raise ValueError("el testigo no sigue el orden")
+        before = state_value(row.get("antes"))
+        after = state_value(row.get("despues"))
+        if before != previous:
+            raise ValueError("el testigo no es una cadena")
+        duration, a, b = trips[index]
+        action = row.get("accion")
+        if not isinstance(action, str):
+            raise ValueError("un paso no lleva accion")
+        kids = children(before, duration, a, b)
+        drop = dropped(before, duration)
+        if action == "coloca":
+            if after not in kids:
+                raise ValueError("una colocacion no es hija de su estado")
+            station = integer(row.get("estacion"), "estacion")
+            start = integer(row.get("inicio"), "inicio")
+            if station < 0 or station >= len(stations):
+                raise ValueError("la estacion de la colocacion no existe")
+            cycle = duration + tau
+            span = (start, start + cycle)
+            if (start < a or start > b or start + cycle > capacity
+                    or span not in after[1][station]
+                    or span in before[1][station]):
+                raise ValueError("la colocacion no coincide con su tramo")
+        elif action == "descarta":
+            if kids:
+                raise ValueError("se descarta una cita que aun cabe")
+            if after != dropped(before, duration):
+                raise ValueError("un descarte no llega al estado descartado")
+            if (row.get("estacion") != -1 or row.get("inicio") != -1):
+                raise ValueError("un descarte no lleva estacion ni inicio")
+        elif action == "migra":
+            move = row.get("movimiento")
+            if not isinstance(move, dict):
+                raise ValueError("una migracion no lleva movimiento")
+            other = integer(move.get("otro"), "otro")
+            origin = integer(move.get("origen"), "origen")
+            destination = integer(move.get("destino"), "destino")
+            if not 0 <= other < size or other == index:
+                raise ValueError("la migracion apunta fuera")
+            if trips[other][0] not in stations[destination]:
+                raise ValueError("el destino no ofrece el servicio movido")
+            if origin == destination:
+                raise ValueError("un servicio no migra a su estacion")
+            compatible = [station for station, offered in enumerate(stations)
+                          if duration in offered]
+            if compatible != [origin]:
+                raise ValueError("el movimiento no libera una estacion exclusiva")
+            prev = state_value([before[0], move.get("previo"), before[2],
+                                before[3]])
+            before_busy = before[1]
+            for station in range(len(before_busy)):
+                if station in (origin, destination):
+                    continue
+                if prev[1][station] != before_busy[station]:
+                    raise ValueError("el movimiento toca otra estacion")
+            removed = [span for span in before_busy[origin]
+                       if span not in prev[1][origin]]
+            added = [span for span in prev[1][origin]
+                     if span not in before_busy[origin]]
+            if len(removed) != 1 or added:
+                raise ValueError("el movimiento no quita exactamente un tramo")
+            span = removed[0]
+            if span[1] - span[0] != trips[other][0] + tau:
+                raise ValueError("el tramo movido no es el ciclo del servicio")
+            gained = [item for item in prev[1][destination]
+                      if item not in before_busy[destination]]
+            lost = [item for item in before_busy[destination]
+                    if item not in prev[1][destination]]
+            if gained != [span] or lost:
+                raise ValueError("el movimiento no anade el mismo tramo")
+            if after not in children(prev, duration, a, b):
+                raise ValueError("la colocacion migrada no es candidata")
+            station = integer(row.get("estacion"), "estacion")
+            start = integer(row.get("inicio"), "inicio")
+            if station != origin:
+                raise ValueError("la cita migrada no ocupa la estacion liberada")
+            new_span = (start, start + duration + tau)
+            if (start < a or start > b or start + duration + tau > capacity
+                    or new_span not in after[1][origin]
+                    or new_span in prev[1][origin]):
+                raise ValueError("la cita migrada no tiene su tramo")
+            migration[position] = (before, after)
+        else:
+            raise ValueError("accion desconocida en el testigo")
+        steps.append(row)
+        previous = after
+    if previous[0] != 0:
+        raise ValueError("el testigo no consume las citas")
+    if previous[2] != witness.get("servidos"):
+        raise ValueError("el testigo no sirve los minutos declarados")
+
+    memo_witness = {}
+
+    def best(position, state):
+        key = (position, state)
+        if key in memo_witness:
+            return memo_witness[key]
+        if position == size:
+            packed = offline(state[3])
+            result = (Fraction(state[2], packed) if packed
+                      else Fraction(1, 1))
+        else:
+            index = order[position]
+            duration, a, b = trips[index]
+            kids = children(state, duration, a, b)
+            drop = dropped(state, duration)
+            choices = [best(position + 1, kid) for kid in kids]
+            choices.append(best(position + 1, drop))
+            if position in migration and state == migration[position][0]:
+                choices.append(best(position + 1, migration[position][1]))
+            result = max(choices)
+        memo_witness[key] = result
+        return result
+
+    for position, row in enumerate(trajectory):
+        before = state_value(row.get("antes"))
+        after = state_value(row.get("despues"))
+        potential = fraction_value(row.get("potencial"), "potencial")
+        following = fraction_value(row.get("siguiente"), "siguiente")
+        gap = fraction_value(row.get("brecha"), "brecha")
+        if potential != best(position, before):
+            raise ValueError("el potencial del testigo no es el presciente")
+        if following != best(position + 1, after):
+            raise ValueError("el siguiente potencial no es el presciente")
+        if gap != potential - following or gap < 0:
+            raise ValueError("la brecha del testigo no telescopa")
+        index = order[position]
+        duration, a, b = trips[index]
+        kids = children(before, duration, a, b)
+        drop = dropped(before, duration)
+        expected = [("coloca", kid, best(position + 1, kid))
+                    for kid in kids]
+        expected.append(("descarta", drop, best(position + 1, drop)))
+        if row.get("accion") == "migra":
+            moved = migration[position][1]
+            expected.append(("migra", moved, best(position + 1, moved)))
+        recorded = row.get("candidatos")
+        if not isinstance(recorded, list) or len(recorded) != len(expected):
+            raise ValueError("los candidatos del testigo no son los legales")
+        left = set()
+        for candidate in recorded:
+            if not isinstance(candidate, dict):
+                raise ValueError("un candidato no es un objeto")
+            name = candidate.get("accion")
+            child = state_value(candidate.get("despues"))
+            value = fraction_value(candidate.get("valor"), "candidato")
+            left.add((name, child, value))
+        right = set((name, child, value)
+                    for name, child, value in expected)
+        if left != right:
+            raise ValueError("un candidato no es legal o no vale lo suyo")
+
+    if fraction_value(witness.get("valor_presciente"),
+                      "valor_presciente") != best(0, root):
+        raise ValueError("la raiz presciente no es el optimo del testigo")
+    realised_row = rows_by_order[order]
+    if fraction_value(witness.get("valor_ejecutado"),
+                      "valor_ejecutado") != fraction_value(
+                          realised_row.get("ejecutado"), "ejecutado"):
+        raise ValueError("el testigo no coincide con su fila")
+    if fraction_value(witness.get("valor_adversario"),
+                      "valor_adversario") != adversarial:
+        raise ValueError("el testigo no comparte el valor adversario")
+    if witness.get("servidos") != realised_row.get("servidos"):
+        raise ValueError("el testigo no comparte los minutos servidos")
+    if witness.get("offline") != realised_row.get("offline"):
+        raise ValueError("el testigo no comparte el offline")
+    gaps = tuple(fraction_value(row.get("brecha"), "brecha")
+                 for row in trajectory)
+    if fraction_value(witness.get("brecha_total"), "brecha_total") != sum(
+            gaps, Fraction(0)):
+        raise ValueError("la brecha total del testigo no es la suma")
+    identities = witness.get("identidades")
+    if not isinstance(identities, dict):
+        raise ValueError("el testigo no lleva sus identidades")
+    for key in ("telescopica", "brechas_no_negativas", "descomposicion"):
+        if identities.get(key) is not True:
+            raise ValueError("la identidad " + key + " no se cumple")
+    prescient = fraction_value(witness.get("valor_presciente"),
+                               "valor_presciente")
+    realised = fraction_value(witness.get("valor_ejecutado"),
+                              "valor_ejecutado")
+    if fraction_value(identities.get("suma_brechas"),
+                      "suma_brechas") != sum(gaps, Fraction(0)):
+        raise ValueError("la suma de brechas no coincide")
+    if fraction_value(identities.get("presciencia"), "presciencia") != (
+            prescient - adversarial):
+        raise ValueError("la presciencia no es R0 - V*")
+    if fraction_value(identities.get("causalidad"), "causalidad") != (
+            adversarial - realised):
+        raise ValueError("la causalidad no es V* - ejecutado")
+    return 0
+
+
+def main(argv):
+    if len(argv) != 2:
+        print("uso: verificar_orbita_autonomo.py CERTIFICADO_ORBITA.json")
+        return 2
+    try:
+        with open(argv[1], encoding="utf-8") as handle:
+            payload = json.load(handle)
+        if not isinstance(payload, dict):
+            raise ValueError("el certificado no es un objeto")
+        claimed = payload.pop("sha256", None)
+        if not isinstance(claimed, str) or len(claimed) != 64:
+            raise ValueError("falta el sha256 o esta mal formado")
+        orbit_check(payload)
+        if sha256(canon(payload).encode("utf-8")).hexdigest() != claimed:
+            raise ValueError("el sha256 no coincide con el certificado")
+    except (ValueError, KeyError, TypeError, IndexError, OSError) as exc:
+        print("FALLA  %s" % exc)
+        return 1
+    print("OK  orbita presciente exacta y certificado reconstruido")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
+'''
+
+_QUOTIENT_VERIFIER_TEXT = r'''#!/usr/bin/env python3
+"""Verificador autonomo del cociente H_ELQ_15b.
+
+Uso: python3 verificar_cociente_autonomo.py CERTIFICADO_COCIENTE.json
+Sale 0 si cada clase canonica cumple su ecuacion de Bellman local y el sha256
+reproduce; 1 si no.  El lector es O(|S/~| * |A|): visita solo las clases, no
+vuelve a enumerar los estados originales.
+"""
+import json
+import sys
+from fractions import Fraction
+from hashlib import sha256
+from itertools import combinations, permutations, product
+
+
+def canon(value):
+    return json.dumps(value, sort_keys=True, separators=(",", ":"),
+                      ensure_ascii=True)
+
+
+def integer(raw, name):
+    if not isinstance(raw, int) or isinstance(raw, bool):
+        raise ValueError(name + " no es entero")
+    return raw
+
+
+def fraction_value(raw, name):
+    if not isinstance(raw, str) or raw.count("/") != 1:
+        raise ValueError(name + " no es n/d")
+    num, den = raw.split("/")
+    if (not num.lstrip("-").isdigit() or not den.isdigit()
+            or int(den) <= 0):
+        raise ValueError(name + " no es n/d con d > 0")
+    value = Fraction(int(num), int(den))
+    if "%d/%d" % (value.numerator, value.denominator) != raw:
+        raise ValueError(name + " no esta en terminos minimos")
+    return value
+
+
+def state_value(raw):
+    if not isinstance(raw, list) or len(raw) != 4:
+        raise ValueError("un estado no es [restantes, ocupado, servidos, cuentas]")
+    remaining, busy, served, counts = raw
+    remaining = integer(remaining, "restantes")
+    served = integer(served, "servidos")
+    spans = []
+    for station in busy:
+        local = []
+        for span in station:
+            if not isinstance(span, list) or len(span) != 2:
+                raise ValueError("un tramo ocupado no es [inicio, fin]")
+            start = integer(span[0], "inicio")
+            end = integer(span[1], "fin")
+            if start < 0 or end <= start:
+                raise ValueError("un tramo ocupado es invalido")
+            local.append((start, end))
+        if tuple(sorted(local)) != tuple(local) or len(set(local)) != len(local):
+            raise ValueError("los tramos de una estacion no estan ordenados")
+        spans.append(tuple(local))
+    counts = tuple(integer(count, "cuenta") for count in counts)
+    if any(count < 0 for count in counts):
+        raise ValueError("las cuentas deben ser no negativas")
+    return (remaining, tuple(spans), served, counts)
+
+
+def header(cert):
+    if not isinstance(cert, dict):
+        raise ValueError("el certificado no es un objeto")
+    if cert.get("politica") != "minimo_peor_caso":
+        raise ValueError("el certificado no es del juego minimax")
+    raw = cert.get("catalogo")
+    if not isinstance(raw, list) or not raw:
+        raise ValueError("el certificado no lleva catalogo")
+    catalogue = tuple(integer(value, "catalogo") for value in raw)
+    if sorted(set(catalogue)) != list(catalogue) or min(catalogue) <= 0:
+        raise ValueError("el catalogo no es entero, positivo y ordenado")
+    raw = cert.get("perfil")
+    if not isinstance(raw, list) or not raw:
+        raise ValueError("el certificado no lleva perfil")
+    stations = []
+    for station in raw:
+        if not isinstance(station, list) or not station:
+            raise ValueError("una estacion no lleva servicios")
+        offered = tuple(sorted(set(integer(value, "estacion")
+                                   for value in station)))
+        if list(offered) != station:
+            raise ValueError("los servicios de una estacion no son ordenados")
+        stations.append(offered)
+    stations = tuple(stations)
+    capacity = integer(cert.get("ventana"), "ventana")
+    step = integer(cert.get("paso"), "paso")
+    tau = integer(cert.get("transicion"), "transicion")
+    if capacity <= 0 or step <= 0 or tau < 0:
+        raise ValueError("la ventana, el paso y la transicion no son validos")
+    if cert.get("modo_ventanas") != "holgada":
+        raise ValueError("el certificado no usa la ventana holgada")
+    for station in stations:
+        for duration in station:
+            if duration not in catalogue:
+                raise ValueError("una estacion ofrece fuera del catalogo")
+    return catalogue, stations, capacity, step, tau
+
+
+def schedule(trips, stations, capacity, tau):
+    best = (0, 0)
+    count = len(trips)
+    cycles = [duration + tau for duration, _, _ in trips]
+    for size in range(1, count + 1):
+        for chosen in combinations(range(count), size):
+            for order in permutations(chosen):
+                for assignment in product(range(len(stations)), repeat=size):
+                    ends = [0] * len(stations)
+                    total = 0
+                    jobs = 0
+                    for index, station in zip(order, assignment):
+                        duration, a, b = trips[index]
+                        if duration not in stations[station]:
+                            break
+                        start = max(a, ends[station])
+                        if start > b or start + cycles[index] > capacity:
+                            break
+                        ends[station] = start + cycles[index]
+                        total += cycles[index]
+                        jobs += 1
+                    else:
+                        if (total, jobs) > best:
+                            best = (total, jobs)
+    return best
+
+
+def earliest_start(busy, a, b, cycle, capacity):
+    cursor = a
+    for start, end in busy:
+        if end <= cursor:
+            continue
+        if cursor + cycle <= start:
+            break
+        cursor = end
+    if cursor > b or cursor + cycle > capacity:
+        return None
+    return cursor
+
+
+def canonical_state(state, stations):
+    remaining, busy, served, counts = state
+    if remaining == 0:
+        return (0, tuple(() for _ in stations), served, counts)
+    groups = {}
+    for index, offered in enumerate(stations):
+        groups.setdefault(tuple(offered), []).append(index)
+    canonical = list(busy)
+    for indices in groups.values():
+        if len(indices) > 1:
+            blocks = sorted(tuple(busy[index]) for index in indices)
+            for index, block in zip(indices, blocks):
+                canonical[index] = block
+    return (remaining, tuple(canonical), served, counts)
+
+
+def quotient_check(cert):
+    catalogue, stations, capacity, step, tau = header(cert)
+    effective = tuple(sorted(
+        {duration for station in stations for duration in station}))
+    if not set(effective) <= set(catalogue):
+        raise ValueError("el catalogo no cubre las estaciones")
+    bounds = dict((duration, capacity - duration - tau)
+                  for duration in catalogue)
+    offline_cache = {}
+
+    def offline(counts):
+        if counts in offline_cache:
+            return offline_cache[counts]
+        demand = []
+        for duration, count in zip(catalogue, counts):
+            demand.extend([duration] * count)
+        if demand:
+            packed = schedule(
+                tuple((duration, 0, capacity - duration - tau)
+                      for duration in demand), stations, capacity, tau)[0]
+        else:
+            packed = 0
+        offline_cache[counts] = packed
+        return packed
+
+    def children(state, duration, a, b):
+        remaining, busy, minutes, counts = state
+        cycle = duration + tau
+        found = []
+        for station, offered in enumerate(stations):
+            if duration not in offered:
+                continue
+            start = earliest_start(busy[station], a, b, cycle, capacity)
+            if start is None:
+                continue
+            spans = tuple(sorted(busy[station] + ((start, start + cycle),)))
+            next_busy = busy[:station] + (spans,) + busy[station + 1:]
+            next_counts = list(counts)
+            next_counts[catalogue.index(duration)] += 1
+            found.append((remaining - 1, next_busy, minutes + cycle,
+                          tuple(next_counts)))
+        return tuple(found)
+
+    def dropped(state, duration):
+        remaining, busy, minutes, counts = state
+        next_counts = list(counts)
+        next_counts[catalogue.index(duration)] += 1
+        return (remaining - 1, busy, minutes, tuple(next_counts))
+
+    rows = cert.get("clases")
+    if not isinstance(rows, list) or not rows:
+        raise ValueError("el certificado no lleva clases")
+    values = {}
+    members = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            raise ValueError("una clase no es un objeto")
+        state = state_value(row.get("estado"))
+        if state in values:
+            raise ValueError("una clase aparece dos veces")
+        if len(state[3]) != len(catalogue):
+            raise ValueError("una clase no usa el catalogo")
+        if canonical_state(state, stations) != state:
+            raise ValueError("una clase no es canonica")
+        value = fraction_value(row.get("valor"), "valor")
+        count = integer(row.get("miembros"), "miembros")
+        if count < 1:
+            raise ValueError("una clase tiene tamano no positivo")
+        values[state] = value
+        members[state] = count
+    total = integer(cert.get("estados_totales"), "estados_totales")
+    classes = integer(cert.get("clases_totales"), "clases_totales")
+    if total < 1 or classes != len(values) or sum(members.values()) != total:
+        raise ValueError("los recuentos de compresion no cuadran")
+    if integer(cert.get("discrepancias"), "discrepancias") != 0:
+        raise ValueError("el certificado declara discrepancias")
+    if fraction_value(cert.get("compresion"), "compresion") != (
+            Fraction(len(values), total)):
+        raise ValueError("la compresion no es clases/estados")
+    root = state_value(cert.get("raiz"))
+    if canonical_state(root, stations) != state_value(cert.get("clase_raiz")):
+        raise ValueError("la clase raiz no es la canonica")
+    if root not in values:
+        raise ValueError("la raiz no es una clase")
+    if fraction_value(cert.get("valor_raiz"), "valor_raiz") != values[root]:
+        raise ValueError("el valor raiz no es el de su clase")
+    for state in values:
+        remaining, busy, minutes, counts = state
+        if remaining < 0:
+            raise ValueError("una clase tiene restantes negativos")
+        if remaining == 0:
+            packed = offline(counts)
+            expected = (Fraction(minutes, packed) if packed
+                        else Fraction(1, 1))
+        else:
+            worst = None
+            for duration in catalogue:
+                if bounds[duration] < 0:
+                    continue
+                kids = children(state, duration, 0, bounds[duration])
+                if kids:
+                    current = None
+                    for kid in kids:
+                        canonical = canonical_state(kid, stations)
+                        if canonical not in values:
+                            raise ValueError("el cociente no cierra un hijo")
+                        value = values[canonical]
+                        if current is None or value > current:
+                            current = value
+                else:
+                    canonical = canonical_state(dropped(state, duration),
+                                                stations)
+                    if canonical not in values:
+                        raise ValueError("el cociente no cierra un descarte")
+                    current = values[canonical]
+                if worst is None or current < worst:
+                    worst = current
+            expected = Fraction(1, 1) if worst is None else worst
+        if values[state] != expected:
+            raise ValueError("una clase no cumple la ecuacion de Bellman")
+    return 0
+
+
+def main(argv):
+    if len(argv) != 2:
+        print("uso: verificar_cociente_autonomo.py CERTIFICADO_COCIENTE.json")
+        return 2
+    try:
+        with open(argv[1], encoding="utf-8") as handle:
+            payload = json.load(handle)
+        if not isinstance(payload, dict):
+            raise ValueError("el certificado no es un objeto")
+        claimed = payload.pop("sha256", None)
+        if not isinstance(claimed, str) or len(claimed) != 64:
+            raise ValueError("falta el sha256 o esta mal formado")
+        quotient_check(payload)
+        if sha256(canon(payload).encode("utf-8")).hexdigest() != claimed:
+            raise ValueError("el sha256 no coincide con el certificado")
+    except (ValueError, KeyError, TypeError, IndexError, OSError) as exc:
+        print("FALLA  %s" % exc)
+        return 1
+    print("OK  cociente exacto y certificado reconstruido")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
+'''
 
 _ORACLE_FUNCTIONS = '''def earliest_start(busy, a, b, cycle, capacity):
     cursor = a

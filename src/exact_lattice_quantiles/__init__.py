@@ -82,12 +82,16 @@ from .minimax import (H_ELQ_11_GAP, H_ELQ_11_VALUE, H_ELQ_12_C_STAR,
                       BellmanTable, MigrationCostCase, MigrationCostCurve,
                       MigrationFloor, MigrationGame, MigrationPlay,
                       MigrationTally, MinimaxCensus, MinimaxGame,
-                      WaitFloor, WaitWitness, migration_cost_curve,
+                      PrescientGap, PrescientOrbit, PrescientOrbitRow,
+                      PrescientStep, QuotientTable, WaitFloor, WaitWitness,
+                      canonical_state, migration_cost_curve,
                       migration_cost_value, migration_floor, migration_value,
                       migration_witness, minimax_census, minimax_value,
                       minimo_peor_caso, minimo_peor_caso_migracion,
-                      minimo_peor_caso_migracion_tabla,
-                      verify_bellman_certificate, wait_floor, wait_witness)
+                      minimo_peor_caso_migracion_tabla, prescient_gap,
+                      prescient_orbit, quotient_from_bellman, quotient_table,
+                      verify_bellman_certificate, verify_quotient_certificate,
+                      wait_floor, wait_witness)
 from .ceiling import (Ceiling, InfeasibleAboveInstanceCeiling,
                       OddPeriodUnsupported, ceiling_by_product,
                       ceiling_by_scan, ceiling_census, instance_ceiling)
@@ -132,7 +136,7 @@ from .solve import (OK, PROBES_INSUFFICIENT, UNDERCOVERED,
                     InfeasibleWithinBudget, Schedule, ladder,
                     solve_lattice_schedule)
 
-__version__ = "0.41.0"
+__version__ = "0.42.0"
 
 __all__ = [
     "Ceiling",
@@ -371,6 +375,17 @@ __all__ = [
     "minimo_peor_caso_migracion_tabla",
     "verify_bellman_certificate",
     "BellmanTable",
+    "PrescientStep",
+    "PrescientGap",
+    "PrescientOrbitRow",
+    "PrescientOrbit",
+    "prescient_gap",
+    "prescient_orbit",
+    "canonical_state",
+    "QuotientTable",
+    "quotient_from_bellman",
+    "quotient_table",
+    "verify_quotient_certificate",
     "wait_floor",
     "wait_witness",
 ]

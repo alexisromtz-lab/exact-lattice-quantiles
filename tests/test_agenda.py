@@ -64,6 +64,7 @@ from exact_lattice_quantiles.minimax import (H_ELQ_11_GAP, H_ELQ_11_VALUE,
                                              H_ELQ_12_C_STAR,
                                              H_ELQ_12_FIRST_BREAK,
                                              H_ELQ_8_FLOOR, MINIMAX_POLICY,
+                                             canonical_state,
                                              migration_cost_curve,
                                              migration_cost_value,
                                              migration_floor, migration_value,
@@ -71,7 +72,10 @@ from exact_lattice_quantiles.minimax import (H_ELQ_11_GAP, H_ELQ_11_VALUE,
                                              minimax_value, minimo_peor_caso,
                                              minimo_peor_caso_migracion,
                                              minimo_peor_caso_migracion_tabla,
+                                             prescient_gap, prescient_orbit,
+                                             quotient_table,
                                              verify_bellman_certificate,
+                                             verify_quotient_certificate,
                                              wait_floor, wait_witness)
 
 TRANSITION = 10
@@ -1956,6 +1960,223 @@ class BellmanCheckerTest(unittest.TestCase):
         tampered["catalogo"] = list(CATALOGUE) + [120]
         with self.assertRaises(ValueError):
             self.check(tampered)
+
+
+class PrescientOrbitTest(unittest.TestCase):
+    """H_ELQ_15a: every step has an exact prescient gap and it telescopes."""
+
+    profile = ((30, 45), (30, 60, 90))
+    trips = ((30, 0, 50), (45, 0, 35), (60, 0, 60))
+    order = (0, 1, 2)
+
+    def gap(self, trips, order):
+        return prescient_gap(CATALOGUE, TRANSITION, self.profile, 180, 30,
+                             trips, order, "holgada", True)
+
+    def test_the_witness_telescopes_with_zero_gap(self) -> None:
+        gap = self.gap(self.trips, self.order)
+        self.assertEqual(gap.prescient, 1)
+        self.assertEqual(gap.realised, 1)
+        self.assertEqual(gap.adversarial, Fraction(14, 17))
+        self.assertEqual(gap.total_gap, 0)
+        self.assertEqual([step.gap for step in gap.steps],
+                         [Fraction(0), Fraction(0), Fraction(0)])
+        self.assertEqual(gap.prescient - gap.realised,
+                         sum(step.gap for step in gap.steps))
+
+    def test_a_strict_gap_appears_on_four_bookings(self) -> None:
+        trips = tuple(sorted(self.trips + ((30, 0, 50),)))
+        order = (0, 2, 3, 1)
+        gap = self.gap(trips, order)
+        self.assertEqual(gap.prescient, Fraction(33, 41))
+        self.assertEqual(gap.realised, Fraction(30, 41))
+        self.assertEqual(gap.adversarial, Fraction(27, 38))
+        self.assertEqual(gap.total_gap, Fraction(3, 41))
+        self.assertEqual([step.gap for step in gap.steps],
+                         [Fraction(3, 41), Fraction(0), Fraction(0),
+                          Fraction(0)])
+        self.assertEqual(gap.prescient - gap.realised,
+                         sum(step.gap for step in gap.steps))
+        self.assertTrue(all(step.gap >= 0 for step in gap.steps))
+
+    def test_the_orbit_covers_every_order_of_three(self) -> None:
+        orbit = prescient_orbit(CATALOGUE, TRANSITION, self.profile, 180, 30,
+                                self.trips, None, "holgada", True)
+        self.assertTrue(orbit.complete)
+        self.assertEqual(len(orbit.rows), 6)
+        self.assertEqual(len({row.order for row in orbit.rows}), 6)
+        realised = [row.realised for row in orbit.rows]
+        self.assertEqual(min(realised), Fraction(2, 3))
+        self.assertEqual(max(realised), Fraction(1, 1))
+        self.assertEqual(sum(realised, Fraction(0)) / 6, Fraction(80, 99))
+        self.assertTrue(all(gap >= 0 for row in orbit.rows
+                            for gap in row.gaps))
+        for row in orbit.rows:
+            self.assertEqual(row.prescient - row.realised,
+                             sum(row.gaps, Fraction(0)))
+
+    def test_the_orbit_of_four_and_five(self) -> None:
+        four = tuple(sorted(self.trips + ((30, 0, 50),)))
+        orbit = prescient_orbit(CATALOGUE, TRANSITION, self.profile, 180, 30,
+                                four, None, "holgada", True)
+        self.assertEqual(len(orbit.rows), 24)
+        realised = [row.realised for row in orbit.rows]
+        self.assertEqual((min(realised), max(realised)),
+                         (Fraction(25, 41), Fraction(33, 41)))
+        self.assertEqual(sum(realised, Fraction(0)) / 24, Fraction(175, 246))
+        five = tuple(sorted(self.trips + ((30, 0, 50), (60, 0, 60))))
+        orbit = prescient_orbit(CATALOGUE, TRANSITION, self.profile, 180, 30,
+                                five, None, "holgada", True)
+        self.assertEqual(len(orbit.rows), 120)
+        realised = [row.realised for row in orbit.rows]
+        self.assertEqual((min(realised), max(realised)),
+                         (Fraction(5, 11), Fraction(3, 5)))
+        self.assertEqual(sum(realised, Fraction(0)) / 120,
+                         Fraction(871, 1650))
+        self.assertEqual(sum(1 for row in orbit.rows for gap in row.gaps
+                             if gap < 0), 0)
+
+    def test_the_package_adds_the_orbit_only_on_request(self) -> None:
+        plain = hetero_package(CATALOGUE, TRANSITION, self.profile, 180,
+                               self.trips, "demo", order=self.order,
+                               policy="migracion_minimo_peor_caso",
+                               certificate=True)
+        self.assertNotIn("CERTIFICADO_ORBITA.json", plain)
+        self.assertNotIn("CERTIFICADO_COCIENTE.json", plain)
+        extended = hetero_package(
+            CATALOGUE, TRANSITION, self.profile, 180, self.trips, "demo",
+            order=self.order, policy="migracion_minimo_peor_caso",
+            certificate=True, orbit=True)
+        for name in ("CERTIFICADO_ORBITA.json", "CERTIFICADO_COCIENTE.json",
+                     "verificar_orbita_autonomo.py",
+                     "verificar_cociente_autonomo.py"):
+            self.assertIn(name, extended)
+        for name in plain:
+            self.assertEqual(plain[name], extended[name])
+        orbit = json.loads(extended["CERTIFICADO_ORBITA.json"])
+        self.assertEqual(orbit["resumen"]["ordenes"], 6)
+        self.assertEqual(orbit["resumen"]["identidades"], 6)
+        self.assertEqual(orbit["resumen"]["pasos_negativos"], 0)
+        self.assertEqual(orbit["valor_adversario"], "14/17")
+        self.assertEqual(sorted(orbit["testigo"]["orden"]), [0, 1, 2])
+        total = sum((Fraction(row["brecha"])
+                     for row in orbit["testigo"]["trayectoria"]),
+                    Fraction(0))
+        self.assertEqual(orbit["testigo"]["brecha_total"],
+                         "%d/%d" % (total.numerator, total.denominator))
+
+    def test_the_orbit_needs_the_bellman_certificate(self) -> None:
+        with self.assertRaises(ValueError):
+            hetero_package(CATALOGUE, TRANSITION, self.profile, 180,
+                           self.trips, "demo", order=self.order,
+                           policy="migracion_minimo_peor_caso",
+                           certificate=False, orbit=True)
+
+    def test_the_standalone_verifiers_under_python_39(self) -> None:
+        files = hetero_package(
+            CATALOGUE, TRANSITION, self.profile, 180, self.trips, "demo",
+            order=self.order, policy="migracion_minimo_peor_caso",
+            certificate=True, orbit=True)
+        candidates = [path for path in ("/usr/bin/python3", "python3")
+                      if Path(path).exists() or path == "python3"]
+        checked = False
+        with tempfile.TemporaryDirectory() as directory:
+            write_hetero_package(directory, files)
+            orbit = Path(directory) / "CERTIFICADO_ORBITA.json"
+            quotient = Path(directory) / "CERTIFICADO_COCIENTE.json"
+            for python in candidates:
+                version = subprocess.run([python, "-V"],
+                                         capture_output=True, text=True)
+                text = (version.stdout + version.stderr).strip()
+                if "3.9" not in text:
+                    continue
+                checked = True
+                for script, certificate in (
+                        ("verificar_orbita_autonomo.py", orbit),
+                        ("verificar_cociente_autonomo.py", quotient)):
+                    verifier = Path(directory) / script
+                    pristine = certificate.read_bytes()
+                    accepted = subprocess.run(
+                        [python, "-B", str(verifier), str(certificate)],
+                        capture_output=True)
+                    self.assertEqual(accepted.returncode, 0, accepted.stderr)
+                    raw = bytearray(pristine)
+                    raw[len(raw) // 2] ^= 1
+                    certificate.write_bytes(bytes(raw))
+                    refused = subprocess.run(
+                        [python, "-B", str(verifier), str(certificate)],
+                        capture_output=True)
+                    self.assertEqual(refused.returncode, 1)
+                    certificate.write_bytes(pristine)
+        if not checked:
+            self.skipTest("no Python 3.9 on this machine")
+
+
+class QuotientTest(unittest.TestCase):
+    """H_ELQ_15b: the canonical quotient keeps every value, exactly."""
+
+    profile = ((30, 45), (30, 60, 90))
+    trips = ((30, 0, 50), (45, 0, 35), (60, 0, 60))
+    order = (0, 1, 2)
+
+    def test_the_permutation_of_identical_stations_is_an_automorphism(self) -> None:
+        profile = ((30, 45), (30, 45))
+        state = (2, (((0, 40),), ((0, 70),)), 30, (0, 1))
+        swapped = (2, (((0, 70),), ((0, 40),)), 30, (0, 1))
+        self.assertEqual(canonical_state(state, profile),
+                         canonical_state(swapped, profile))
+        self.assertEqual(canonical_state(state, profile), state)
+
+    def test_a_finished_state_forgets_the_clock(self) -> None:
+        state = (0, (((0, 40),), ((10, 80),)), 300, (1, 0, 1, 0))
+        empty = (0, (((),), ((),)), 300, (1, 0, 1, 0))
+        self.assertEqual(canonical_state(state, self.profile),
+                         canonical_state(empty, self.profile))
+
+    def test_the_quotient_keeps_every_value(self) -> None:
+        cases = (
+            (self.trips, self.order, 118, 70, "35/59"),
+            (tuple(sorted(self.trips + ((30, 0, 50),))), (0, 2, 3, 1),
+             358, 204, "102/179"),
+            (tuple(sorted(self.trips + ((30, 0, 50), (60, 0, 60)))),
+             (0, 2, 3, 1, 4), 912, 525, "175/304"),
+        )
+        for trips, order, total, classes, compression in cases:
+            table = quotient_table(CATALOGUE, TRANSITION, self.profile, 180,
+                                   30, trips, order, "holgada", True)
+            certificate = table.as_dict()
+            self.assertEqual(certificate["estados_totales"], total)
+            self.assertEqual(certificate["clases_totales"], classes)
+            self.assertEqual(certificate["compresion"], compression)
+            self.assertEqual(certificate["discrepancias"], 0)
+            self.assertLess(classes, total)
+            self.assertEqual(sum(row["miembros"]
+                                 for row in certificate["clases"]), total)
+            self.assertEqual(verify_quotient_certificate(
+                certificate, CATALOGUE, TRANSITION, self.profile, 180, 30,
+                "holgada"), 0)
+
+    def test_one_tampered_class_is_refused(self) -> None:
+        table = quotient_table(CATALOGUE, TRANSITION, self.profile, 180, 30,
+                               self.trips, self.order, "holgada", True)
+        certificate = table.as_dict()
+        for position in (0, 1, len(certificate["clases"]) - 1):
+            tampered = json.loads(json.dumps(certificate))
+            row = tampered["clases"][position]
+            row["valor"] = "1/1" if row["valor"] != "1/1" else "0/1"
+            with self.assertRaises(ValueError):
+                verify_quotient_certificate(
+                    tampered, CATALOGUE, TRANSITION, self.profile, 180, 30,
+                    "holgada")
+
+    def test_distinct_stations_are_never_permuted(self) -> None:
+        state = (2, (((0, 40),), ()), 30, (0, 1))
+        moved = (2, ((), ((0, 40),)), 30, (0, 1))
+        self.assertNotEqual(canonical_state(state, self.profile),
+                            canonical_state(moved, self.profile))
+        same = (2, (((0, 40),), ()), 30, (0, 1))
+        self.assertEqual(canonical_state(state, self.profile),
+                         canonical_state(same, self.profile))
 
 
 class MigrationOraclePackageTest(unittest.TestCase):

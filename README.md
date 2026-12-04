@@ -3036,6 +3036,68 @@ maxima and that the root value is the DP floor over the certified graph; it does
 not claim the graph contains every state a different future order might visit,
 and it does not model the protected rule's future as a value.
 
+## The exact gap of every arrival
+
+H_ELQ_15a turns one executed trajectory into a per-step certificate.  For the
+realised arrival sequence let `R_t` be the exact optimum of the suffix from the
+state before step `t`, knowing that suffix, and let `a_t` be the action the desk
+took.  The chosen action is one of the candidates of the same game, so
+
+    Q*(s_t, a_t) = R_{t+1},      delta_t = R_t - R_{t+1} >= 0,
+    R_0 - V^pi = sum_t delta_t,
+
+where `V^pi` is the value the causal rule obtained (`servidos / offline`).  The
+certificate carries `R_t`, `R_{t+1}`, `delta_t`, every legal candidate with its
+value, and the recorded trajectory, so the identity is checked step by step.
+The adversarial floor `V*` is a different object: the exact decomposition is
+
+    R_0 - V^pi = (R_0 - V*) + (V* - V^pi),
+
+and the certificate never relabels `R_0` as `V*`.  On the witness
+`((30, 45), (30, 60, 90))` with `(30,0,50), (45,0,35), (60,0,60)` the three
+steps have `R_0 = V^pi = 1`, `V* = 14/17` and `sum delta = 0`.  A fourth arrival
+`(30,0,50)` gives `R_0 = 33/41`, `V^pi = 30/41`, `V* = 27/38` and
+`delta = (3/41, 0, 0, 0)`, a strict gap on the first step.
+
+The same certificate has an orbit form over all `k!` orders of the realised
+multiset.  With three bookings it covers `6` orders with executed value between
+`2/3` and `1` (mean `80/99`); with four it covers `24` orders between `25/41`
+and `33/41` (mean `175/246`); with five it covers `120` orders between `5/11`
+and `3/5` (mean `871/1650`).  Every row has non-negative gaps and a telescoping
+identity; the worst and best orders are recorded.  The prescient candidate set
+includes the executed compound migration as a recorded action, without which a
+migrated step can show a negative gap.  The frontier is explicit: `R_t` knows
+the suffix, so it is not a causal policy, and the orbit certifies the gaps of
+the realised schedules, not the value of every future order.
+
+## A smaller state space that keeps the value
+
+H_ELQ_15b quotients the Bellman table by a canonical representative.  Two states
+with the same remaining demand, the same served minutes and the same multiset of
+occupancy are identified when the stations carrying identical service catalogues
+can be permuted, and a finished state forgets its clock entirely.  The canonical
+map `pi_can(s)` is integer and value-preserving: `V*(pi_can(s)) = V*(s)` on every
+state of the `118`, `358` and `912` witnesses, with `0` discrepancies.  The
+quotient shrinks the table to `70` classes (`35/59`), `204` (`102/179`) and
+`525` (`175/304`) respectively.
+
+The standalone quotient verifier reads only the classes, so its cost is
+`O(|S/~| |A|)` rather than `O(|S| |A|)`; for each class it checks the local
+Bellman equation, maps every canonical child back through `pi_can`, and requires
+that class to be present.  A terminal class is checked against the offline
+optimum of its realised multiset, and the class sizes must sum to the claimed
+total.  The verifier returns `0` on the sealed certificate and `1` after a
+single changed byte.  The frontier: the certified symmetry is permutation of
+stations with identical catalogues plus the terminal clock collapse.  The
+asymmetric witness does not compress by station permutation alone (ratio `1`),
+and a global translation of the spans is not value-preserving in this game, so
+neither is claimed.
+
+Both certificates are opt-in with `--certificado-bellman-orbita` (which implies
+`--certificado-bellman`).  The package then adds `CERTIFICADO_ORBITA.json`,
+`CERTIFICADO_COCIENTE.json` and their two standalone verifiers; without the flag
+the receipt and every default artifact keep their exact bytes.
+
 ## Exactness
 
 Everything the library computes and returns is `int` or
@@ -3050,8 +3112,8 @@ located with `Fraction` and confirmed with `int`, floors included.
 ## Verification
 
 ```
-python -m unittest discover -s tests -t .     # 762 tests, 2,490 subtests
-exact-lattice-quantiles --self-test           # 171 checks, RC 0
+python -m unittest discover -s tests -t .     # 774 tests, 2,490 subtests
+exact-lattice-quantiles --self-test           # 173 checks, RC 0
 exact-lattice-quantiles median-oracle --max-period 6000    # 0 splits, RC 0
 exact-lattice-quantiles agenda-minimax --migrate --first 180 --last 360
 # no migration 4/9, rho_mig* 11/20, delta_irrev 19/180, congestion 351405, RC 0

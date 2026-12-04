@@ -36,6 +36,7 @@ from dataclasses import dataclass
 from fractions import Fraction
 from functools import lru_cache
 from itertools import combinations_with_replacement, permutations
+from math import factorial
 
 from .hetero import (LossDecomposition, OnlineSchedule, _check_order,
                      _check_positive, _check_transition, _check_window,
@@ -2729,4 +2730,675 @@ def verify_bellman_certificate(certificate: dict, catalogue,
         raise ValueError("the trajectory loses a booking count")
     if served is not None and previous[2] != served:
         raise ValueError("the trajectory served minutes are not the schedule's")
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# H_ELQ_15a: the prescient gap telescopes along the executed trajectory.
+# ---------------------------------------------------------------------------
+
+
+def _json_fraction(value: Fraction) -> str:
+    return f"{value.numerator}/{value.denominator}"
+
+
+@dataclass(frozen=True)
+class PrescientStep:
+    """One step of the prescient gap: ``R_t``, ``R_{t+1}`` and ``R_t - R_{t+1}``.
+
+    ``R_t`` is the exact value of the rest of the *realised* arrival sequence
+    from the state before step ``t``.  It knows the suffix, so it is not the
+    adversarial value ``V*`` of the game; it is the value a desk would obtain if
+    it could see the future but still respected the arrival windows.  The chosen
+    action is one of the candidates, so the gap is non-negative by construction.
+    ``candidates`` records every placement, the drop, and the executed migration
+    as ``(action, state after, value)``.
+    """
+
+    index: int
+    action: str
+    before: tuple
+    after: tuple
+    station: int
+    start: int
+    potential: Fraction
+    next_potential: Fraction
+    gap: Fraction
+    candidates: tuple[tuple[str, tuple, Fraction], ...]
+    move: tuple | None
+
+    def as_dict(self) -> dict[str, object]:
+        moved = None
+        if self.move is not None:
+            other, origin, destination, busy = self.move
+            moved = {
+                "otro": int(other),
+                "origen": int(origin),
+                "destino": int(destination),
+                "previo": [[[int(start), int(end)] for start, end in spans]
+                           for spans in busy],
+            }
+        return {
+            "cita": int(self.index),
+            "accion": self.action,
+            "estacion": int(self.station),
+            "inicio": int(self.start),
+            "antes": _state_json(self.before),
+            "despues": _state_json(self.after),
+            "potencial": _json_fraction(self.potential),
+            "siguiente": _json_fraction(self.next_potential),
+            "brecha": _json_fraction(self.gap),
+            "movimiento": moved,
+            "candidatos": [
+                {
+                    "accion": action,
+                    "despues": _state_json(child),
+                    "valor": _json_fraction(value),
+                }
+                for action, child, value in self.candidates
+            ],
+        }
+
+
+@dataclass(frozen=True)
+class PrescientGap:
+    """The prescient potential of one realised order and its telescoping gap.
+
+    ``prescient`` is ``R_0``, the value of the whole realised sequence with the
+    future known.  ``realised`` is the value the executed causal rule obtained,
+    ``served / offline``.  The certificate proves
+
+        R_0 - realised = sum_t (R_t - R_{t+1}) = sum_t gap_t,   gap_t >= 0,
+
+    and, separately, the two-term decomposition against the adversarial floor
+
+        R_0 - realised = (R_0 - V*) + (V* - realised).
+
+    The two comparisons are not the same claim.  ``V*`` is the worst-case game
+    value over announced durations; ``R_0`` is the prescient value of this
+    particular sequence.  The certificate never relabels one as the other.
+    """
+
+    catalogue: tuple[int, ...]
+    profile: tuple[tuple[int, ...], ...]
+    window: int
+    step: int
+    transition: int
+    window_mode: str
+    order: tuple[int, ...]
+    root: tuple
+    prescient: Fraction
+    realised: Fraction
+    adversarial: Fraction
+    served: int
+    offline: int
+    steps: tuple[PrescientStep, ...]
+    total_gap: Fraction
+
+    def as_dict(self) -> dict[str, object]:
+        telescopic = self.prescient - self.realised == self.total_gap
+        non_negative = all(step.gap >= 0 for step in self.steps)
+        decomposition = (
+            self.prescient - self.realised
+            == (self.prescient - self.adversarial)
+            + (self.adversarial - self.realised)
+        )
+        return {
+            "politica": MINIMAX_POLICY,
+            "catalogo": list(self.catalogue),
+            "perfil": [list(station) for station in self.profile],
+            "ventana": self.window,
+            "paso": self.step,
+            "transicion": self.transition,
+            "modo_ventanas": self.window_mode,
+            "orden": [int(index) for index in self.order],
+            "raiz": _state_json(self.root),
+            "valor_presciente": _json_fraction(self.prescient),
+            "valor_ejecutado": _json_fraction(self.realised),
+            "valor_adversario": _json_fraction(self.adversarial),
+            "servidos": int(self.served),
+            "offline": int(self.offline),
+            "trayectoria": [step.as_dict() for step in self.steps],
+            "brecha_total": _json_fraction(self.total_gap),
+            "identidades": {
+                "telescopica": telescopic,
+                "brechas_no_negativas": non_negative,
+                "descomposicion": decomposition,
+                "suma_brechas": _json_fraction(
+                    sum((step.gap for step in self.steps), Fraction(0))),
+                "presciencia": _json_fraction(
+                    self.prescient - self.adversarial),
+                "causalidad": _json_fraction(
+                    self.adversarial - self.realised),
+            },
+        }
+
+
+def _prescient_from_trace(game: _Game,
+                          trips: tuple[tuple[int, int, int], ...],
+                          order: tuple[int, ...], trace: tuple,
+                          schedule: OnlineSchedule) -> PrescientGap:
+    """Solve the realised sequence backwards from its last arrival."""
+    total = len(order)
+    memo: dict[tuple[int, tuple], Fraction] = {}
+
+    def optimum(position: int, state: tuple) -> Fraction:
+        key = (position, state)
+        if key in memo:
+            return memo[key]
+        if position == total:
+            remaining, busy, served, counts = state
+            denominator = game.offline(counts)
+            value = (Fraction(served, denominator) if denominator
+                     else Fraction(1, 1))
+        else:
+            index = order[position]
+            duration, a, b = trips[index]
+            children = list(game._placement_states(state, duration, a, b))
+            children.append(game._drop_state(state, duration))
+            if (trace[position][1] == "migra"
+                    and state == trace[position][2]):
+                children.append(trace[position][3])
+            value = max(optimum(position + 1, child) for child in children)
+        memo[key] = value
+        return value
+
+    if not trace:
+        raise ValueError("the prescient gap needs at least one arrival")
+    root = trace[0][2]
+    prescient = optimum(0, root)
+    final = trace[-1][3]
+    remaining, busy, served, counts = final
+    offline = game.offline(counts)
+    realised = Fraction(served, offline) if offline else Fraction(1, 1)
+    if served != schedule.minutes:
+        raise ValueError("the trajectory served minutes are not the schedule's")
+    if realised != optimum(total, final):
+        raise ValueError("the last state is not the terminal optimum")
+    steps = []
+    for position, row in enumerate(trace):
+        index, action, before, after, move = row
+        potential = optimum(position, before)
+        following = optimum(position + 1, after)
+        gap = potential - following
+        duration, a, b = trips[index]
+        placement_children = list(
+            game._placement_states(before, duration, a, b))
+        dropped = game._drop_state(before, duration)
+        candidates: dict[tuple[str, tuple], Fraction] = {}
+        for child in placement_children:
+            candidates[("coloca", child)] = optimum(position + 1, child)
+        candidates[("descarta", dropped)] = optimum(position + 1, dropped)
+        if action == "migra":
+            candidates[("migra", after)] = optimum(position + 1, after)
+        if after not in (child for _, child in candidates):
+            raise ValueError("the executed step is not one of its candidates")
+        ordered = tuple(
+            (name, child, value)
+            for (name, child), value in sorted(
+                candidates.items(),
+                key=lambda item: (item[0][0], item[0][1], item[1])))
+        if action in ("coloca", "migra"):
+            station = schedule.stations[index]
+            start = schedule.starts[index]
+        else:
+            station = -1
+            start = -1
+        steps.append(PrescientStep(index, action, before, after, station,
+                                   start, potential, following, gap, ordered,
+                                   move))
+    total_gap = sum((step.gap for step in steps), Fraction(0))
+    if any(step.gap < 0 for step in steps):
+        raise ValueError("a prescient gap is negative")
+    if prescient - realised != total_gap:
+        raise ValueError("the prescient gap does not telescope")
+    return PrescientGap(
+        game.catalogue, game.profile, game.window, game.step,
+        game.transition, game.window_mode, order, root, prescient, realised,
+        game.value(total), served, offline, tuple(steps), total_gap)
+
+
+def prescient_gap(catalogue: tuple[int, ...] | list[int], transition: int,
+                  profile: tuple[tuple[int, ...], ...]
+                  | list[tuple[int, ...]],
+                  window: int, step: int, bookings,
+                  order: tuple[int, ...] | list[int] | None = None,
+                  window_mode: str = "ajustada",
+                  protect: bool = False) -> PrescientGap:
+    """The H_ELQ_15a gap certificate for one realised arrival order.
+
+    The schedule is exactly :func:`minimo_peor_caso_migracion`; the gap is
+    solved from the same game and the recorded trajectory.  ``protect`` selects
+    the H_ELQ_13a guarded move, so the certificate describes the same policy the
+    schedule used.
+    """
+    known, checked = _checked(catalogue, transition, (profile,))
+    _check_window(window)
+    _check_positive(step, "step")
+    if window_mode not in ("holgada", "ajustada"):
+        raise ValueError(f"unknown window mode {window_mode!r}")
+    trips = tuple((int(duration), int(a), int(b))
+                  for duration, a, b in bookings)
+    if not trips:
+        raise ValueError("at least one booking is required")
+    checked_order = (tuple(range(len(trips))) if order is None
+                     else _check_order(order, len(trips)))
+    trace: list = []
+    game = _Game(known, transition, checked[0], window, step, window_mode)
+    schedule = game.migration_play(trips, checked_order, protect, trace)
+    return _prescient_from_trace(game, trips, checked_order, tuple(trace),
+                                 schedule)
+
+
+@dataclass(frozen=True)
+class PrescientOrbitRow:
+    """One arrival order in the ``k!`` orbit, with its telescoping gaps."""
+
+    order: tuple[int, ...]
+    served: int
+    offline: int
+    realised: Fraction
+    prescient: Fraction
+    gaps: tuple[Fraction, ...]
+
+    def as_dict(self) -> dict[str, object]:
+        identity = (self.prescient - self.realised
+                    == sum(self.gaps, Fraction(0))
+                    and all(gap >= 0 for gap in self.gaps))
+        return {
+            "orden": [int(index) for index in self.order],
+            "servidos": int(self.served),
+            "offline": int(self.offline),
+            "ejecutado": _json_fraction(self.realised),
+            "presciente": _json_fraction(self.prescient),
+            "brechas": [_json_fraction(gap) for gap in self.gaps],
+            "brecha_total": _json_fraction(sum(self.gaps, Fraction(0))),
+            "identidad": identity,
+        }
+
+
+@dataclass(frozen=True)
+class PrescientOrbit:
+    """The H_ELQ_15a orbit: every order of the realised multiset, exactly."""
+
+    catalogue: tuple[int, ...]
+    profile: tuple[tuple[int, ...], ...]
+    window: int
+    step: int
+    transition: int
+    window_mode: str
+    bookings: tuple[tuple[int, int, int], ...]
+    protected: bool
+    adversarial: Fraction
+    complete: bool
+    rows: tuple[PrescientOrbitRow, ...]
+    witness: PrescientGap
+
+    def as_dict(self) -> dict[str, object]:
+        realised = [row.realised for row in self.rows]
+        prescient = [row.prescient for row in self.rows]
+        worst = min(self.rows, key=lambda row: (row.realised, row.order))
+        best = max(self.rows, key=lambda row: (row.realised, row.order))
+        return {
+            "politica": MINIMAX_POLICY,
+            "catalogo": list(self.catalogue),
+            "perfil": [list(station) for station in self.profile],
+            "ventana": self.window,
+            "paso": self.step,
+            "transicion": self.transition,
+            "modo_ventanas": self.window_mode,
+            "protegida": self.protected,
+            "citas": [[int(duration), int(a), int(b)]
+                      for duration, a, b in self.bookings],
+            "completa": self.complete,
+            "ordenes_totales": len(self.rows),
+            "valor_adversario": _json_fraction(self.adversarial),
+            "casos": [row.as_dict() for row in self.rows],
+            "testigo": self.witness.as_dict(),
+            "resumen": {
+                "ordenes": len(self.rows),
+                "min_ejecutado": _json_fraction(min(realised)),
+                "max_ejecutado": _json_fraction(max(realised)),
+                "media_ejecutado": _json_fraction(
+                    sum(realised, Fraction(0)) / len(self.rows)),
+                "min_presciente": _json_fraction(min(prescient)),
+                "max_presciente": _json_fraction(max(prescient)),
+                "media_presciente": _json_fraction(
+                    sum(prescient, Fraction(0)) / len(self.rows)),
+                "pasos_negativos": sum(
+                    1 for row in self.rows for gap in row.gaps if gap < 0),
+                "identidades": sum(
+                    1 for row in self.rows
+                    if row.prescient - row.realised
+                    == sum(row.gaps, Fraction(0))
+                    and all(gap >= 0 for gap in row.gaps)),
+                "peor_orden": [int(index) for index in worst.order],
+                "mejor_orden": [int(index) for index in best.order],
+            },
+            "hash_scope": "canonical JSON of this object without the sha256 field",
+        }
+
+
+def prescient_orbit(catalogue: tuple[int, ...] | list[int], transition: int,
+                    profile: tuple[tuple[int, ...], ...]
+                    | list[tuple[int, ...]],
+                    window: int, step: int, bookings,
+                    orders=None, window_mode: str = "ajustada",
+                    protect: bool = False,
+                    witness_order: tuple[int, ...] | list[int] | None = None
+                    ) -> PrescientOrbit:
+    """Every order of the realised multiset, with the same exact gap.
+
+    ``orders=None`` means the full ``k!`` orbit.  An explicit list is allowed
+    for a smaller orbit, but ``complete`` records whether it really covers
+    every permutation.  ``witness_order`` selects the order whose per-step rows
+    travel in the certificate; it must belong to the orbit.
+    """
+    known, checked = _checked(catalogue, transition, (profile,))
+    _check_window(window)
+    _check_positive(step, "step")
+    if window_mode not in ("holgada", "ajustada"):
+        raise ValueError(f"unknown window mode {window_mode!r}")
+    trips = tuple((int(duration), int(a), int(b))
+                  for duration, a, b in bookings)
+    if not trips:
+        raise ValueError("at least one booking is required")
+    size = len(trips)
+    if orders is None:
+        chosen = tuple(permutations(range(size)))
+        complete = True
+    else:
+        chosen = tuple(_check_order(order, size) for order in orders)
+        if len(set(chosen)) != len(chosen):
+            raise ValueError("the orbit repeats an order")
+        complete = (len(chosen) == factorial(size)
+                    and set(chosen) == set(permutations(range(size))))
+    witness_checked = None
+    if witness_order is not None:
+        witness_checked = _check_order(witness_order, size)
+        if witness_checked not in chosen:
+            raise ValueError("the witness order is outside the orbit")
+    game = _Game(known, transition, checked[0], window, step, window_mode)
+    rows = []
+    for order in chosen:
+        trace: list = []
+        schedule = game.migration_play(trips, order, protect, trace)
+        gap = _prescient_from_trace(game, trips, order, tuple(trace),
+                                    schedule)
+        rows.append(PrescientOrbitRow(
+            order, schedule.minutes, gap.offline, gap.realised, gap.prescient,
+            tuple(step.gap for step in gap.steps)))
+    target = witness_checked
+    if target is None:
+        target = next((row.order for row in rows
+                       if sum(row.gaps, Fraction(0)) > 0), chosen[0])
+    trace = []
+    schedule = game.migration_play(trips, target, protect, trace)
+    witness = _prescient_from_trace(game, trips, target, tuple(trace),
+                                    schedule)
+    return PrescientOrbit(known, checked[0], window, step, transition,
+                          window_mode, trips, protect, game.value(size),
+                          complete, tuple(rows), witness)
+
+
+# ---------------------------------------------------------------------------
+# H_ELQ_15b: the quotient that forgets a station's name.
+# ---------------------------------------------------------------------------
+
+
+def canonical_state(state: tuple,
+                    profile: tuple[tuple[int, ...], ...]) -> tuple:
+    """A canonical representative of ``state`` under the exact automorphisms.
+
+    Two moves are used.  A terminal state (``remaining == 0``) has a value that
+    ignores the occupancy, so every terminal state with the same served minutes
+    and the same realised multiset is one class.  A live state may permute the
+    occupancy blocks of stations with *identical* catalogues, because that
+    permutation is an automorphism of the game.  Spans are never moved between
+    stations whose catalogues differ, and a block is never split: only whole
+    station layouts are ordered.
+    """
+    remaining, busy, served, counts = state
+    if remaining == 0:
+        return (0, tuple(() for _ in profile), served, counts)
+    groups: dict[tuple[int, ...], list[int]] = {}
+    for index, offered in enumerate(profile):
+        groups.setdefault(tuple(offered), []).append(index)
+    canonical = list(busy)
+    for indices in groups.values():
+        if len(indices) > 1:
+            blocks = sorted(tuple(busy[index]) for index in indices)
+            for index, block in zip(indices, blocks):
+                canonical[index] = block
+    return (remaining, tuple(canonical), served, counts)
+
+
+@dataclass(frozen=True)
+class QuotientTable:
+    """The value table on canonical classes, with its compression measurement."""
+
+    catalogue: tuple[int, ...]
+    profile: tuple[tuple[int, ...], ...]
+    window: int
+    step: int
+    transition: int
+    window_mode: str
+    root: tuple
+    value: Fraction
+    total_states: int
+    rows: tuple[tuple[tuple, Fraction, int], ...]
+    discrepancies: int
+
+    def as_dict(self) -> dict[str, object]:
+        classes = len(self.rows)
+        compression = (Fraction(classes, self.total_states)
+                       if self.total_states else Fraction(0, 1))
+        return {
+            "politica": MINIMAX_POLICY,
+            "catalogo": list(self.catalogue),
+            "perfil": [list(station) for station in self.profile],
+            "ventana": self.window,
+            "paso": self.step,
+            "transicion": self.transition,
+            "modo_ventanas": self.window_mode,
+            "raiz": _state_json(self.root),
+            "clase_raiz": _state_json(canonical_state(self.root,
+                                                       self.profile)),
+            "valor_raiz": _json_fraction(self.value),
+            "estados_totales": int(self.total_states),
+            "clases_totales": int(classes),
+            "discrepancias": int(self.discrepancies),
+            "compresion": _json_fraction(compression),
+            "clases": [
+                {
+                    "estado": _state_json(state),
+                    "valor": _json_fraction(value),
+                    "miembros": int(members),
+                }
+                for state, value, members in self.rows
+            ],
+            "hash_scope": "canonical JSON of this object without the sha256 field",
+        }
+
+
+def quotient_from_bellman(table: BellmanTable,
+                          transition: int) -> QuotientTable:
+    """Collapse a certified Bellman table by :func:`canonical_state`.
+
+    The collapse is refused unless every member of a class carries the same
+    value, and the quotient is refused unless every canonical child of every
+    class is itself a class.  Those two checks are what make the quotient table
+    a table rather than a summary.
+    """
+    profile = table.profile
+    classes: dict[tuple, list] = {}
+    for state, value in table.states:
+        canonical = canonical_state(state, profile)
+        if canonical in classes:
+            previous, members = classes[canonical]
+            if previous != value:
+                raise ValueError("canonicalisation changes a value")
+            classes[canonical] = [previous, members + 1]
+        else:
+            classes[canonical] = [value, 1]
+    game = _Game(table.catalogue, transition, profile, table.window,
+                 table.step, table.window_mode)
+    for state in classes:
+        if state[0] == 0:
+            continue
+        for duration in table.catalogue:
+            if game.bounds[duration] < 0:
+                continue
+            children = game._placement_states(
+                state, duration, 0, game.bounds[duration])
+            if children:
+                for child in children:
+                    if canonical_state(child, profile) not in classes:
+                        raise ValueError(
+                            "the quotient is not closed under a child")
+            else:
+                dropped = game._drop_state(state, duration)
+                if canonical_state(dropped, profile) not in classes:
+                    raise ValueError("the quotient is not closed under a drop")
+    rows = tuple((state, value, members)
+                 for state, (value, members) in sorted(classes.items()))
+    return QuotientTable(table.catalogue, profile, table.window, table.step,
+                         transition, table.window_mode, table.root, table.value,
+                         len(table.states), rows, 0)
+
+
+def quotient_table(catalogue: tuple[int, ...] | list[int], transition: int,
+                   profile: tuple[tuple[int, ...], ...]
+                   | list[tuple[int, ...]],
+                   window: int, step: int, bookings,
+                   order: tuple[int, ...] | list[int] | None = None,
+                   window_mode: str = "ajustada",
+                   protect: bool = False) -> QuotientTable:
+    """The H_ELQ_15b quotient of the H_ELQ_14b table for one realised order."""
+    schedule, table = minimo_peor_caso_migracion_tabla(
+        catalogue, transition, profile, window, step, bookings, order,
+        window_mode, protect)
+    return quotient_from_bellman(table, transition)
+
+
+def verify_quotient_certificate(certificate: dict, catalogue,
+                                transition: int, profile, window: int,
+                                step: int, window_mode: str) -> int:
+    """Check a quotient certificate in ``O(|S/~| |A|)``, without the full table.
+
+    The reader only visits canonical classes.  For each class it checks the
+    local Bellman equation, maps every canonical child back through
+    :func:`canonical_state`, and requires that child's class to be present.  A
+    terminal class is checked against the offline optimum of its realised
+    multiset.  The certificate also states the compression measurement; the
+    reader checks that the class sizes sum to the claimed total, but it does not
+    re-enumerate the original states.  That enumeration is the builder's job,
+    and :func:`quotient_from_bellman` refuses to emit a class with two values.
+    """
+    known, checked = _checked(catalogue, transition, (profile,))
+    _check_window(window)
+    _check_positive(step, "step")
+    if window_mode not in ("holgada", "ajustada"):
+        raise ValueError(f"unknown window mode {window_mode!r}")
+    if not isinstance(certificate, dict):
+        raise ValueError("the quotient certificate is a JSON object")
+    if certificate.get("politica") != MINIMAX_POLICY:
+        raise ValueError("the certificate is not a minimax quotient")
+    announced = certificate.get("catalogo", ())
+    if not isinstance(announced, (list, tuple)) or not announced:
+        raise ValueError("the certificate carries no catalogue")
+    if (any(not isinstance(item, int) or isinstance(item, bool)
+            for item in announced)
+            or tuple(sorted(set(announced))) != tuple(announced)):
+        raise ValueError("the certificate catalogue is not sorted integers")
+    effective = tuple(sorted({duration for station in checked[0]
+                              for duration in station}))
+    if (not set(effective) <= set(announced)
+            or not set(announced) <= set(known)):
+        raise ValueError("the certificate catalogue is not the model's")
+    known, checked = _checked(announced, transition, (profile,))
+    if (tuple(tuple(station) for station in certificate.get("perfil", ()))
+            != checked[0]):
+        raise ValueError("the certificate profile is not the model's")
+    for field, expected in (("ventana", window), ("paso", step),
+                            ("modo_ventanas", window_mode)):
+        if certificate.get(field) != expected:
+            raise ValueError(f"the certificate {field} is not the model's")
+    rows = certificate.get("clases")
+    if not isinstance(rows, list) or not rows:
+        raise ValueError("the certificate carries no classes")
+    values: dict[tuple, Fraction] = {}
+    members: dict[tuple, int] = {}
+    for row in rows:
+        if (not isinstance(row, dict) or "estado" not in row
+                or "valor" not in row or "miembros" not in row):
+            raise ValueError("a class is {estado, valor, miembros}")
+        state = _state_from_json(row["estado"])
+        if state in values:
+            raise ValueError("the same class appears twice")
+        count = row["miembros"]
+        if (not isinstance(count, int) or isinstance(count, bool)
+                or count < 1):
+            raise ValueError("a class has a positive integer size")
+        if state[0] < 0 or len(state[3]) != len(known):
+            raise ValueError("a class is outside the announced model")
+        values[state] = _fraction_from_text(row["valor"])
+        members[state] = count
+    total = certificate.get("estados_totales")
+    classes = certificate.get("clases_totales")
+    if (not isinstance(total, int) or isinstance(total, bool) or total < 1
+            or not isinstance(classes, int) or isinstance(classes, bool)
+            or classes != len(values) or sum(members.values()) != total):
+        raise ValueError("the compression counts are not consistent")
+    discrepancies = certificate.get("discrepancias")
+    if (not isinstance(discrepancies, int)
+            or isinstance(discrepancies, bool) or discrepancies != 0):
+        raise ValueError("the certificate reports a discrepancy")
+    compression = certificate.get("compresion")
+    if compression is not None:
+        if _fraction_from_text(compression) != Fraction(len(values), total):
+            raise ValueError("the compression fraction is not the class ratio")
+    root = _state_from_json(certificate.get("raiz"))
+    if _state_from_json(certificate.get("clase_raiz")) != canonical_state(
+            root, checked[0]):
+        raise ValueError("the canonical root is not the canonical root")
+    if root not in values:
+        raise ValueError("the canonical root is not a class")
+    if _fraction_from_text(certificate.get("valor_raiz")) != values[root]:
+        raise ValueError("the root value is not the root class's")
+    game = _Game(known, transition, checked[0], window, step, window_mode)
+    for state in values:
+        remaining, busy, served, counts = state
+        if remaining == 0:
+            denominator = game.offline(counts)
+            expected = (Fraction(served, denominator) if denominator
+                        else Fraction(1, 1))
+            if values[state] != expected:
+                raise ValueError("a terminal class is not the offline optimum")
+            continue
+        worst = None
+        for duration in known:
+            if game.bounds[duration] < 0:
+                continue
+            children = game._placement_states(
+                state, duration, 0, game.bounds[duration])
+            if children:
+                for child in children:
+                    canonical = canonical_state(child, checked[0])
+                    if canonical not in values:
+                        raise ValueError(
+                            "the quotient is not closed under a child")
+                value = max(values[canonical_state(child, checked[0])]
+                            for child in children)
+            else:
+                canonical = canonical_state(
+                    game._drop_state(state, duration), checked[0])
+                if canonical not in values:
+                    raise ValueError("the quotient is not closed under a drop")
+                value = values[canonical]
+            if worst is None or value < worst:
+                worst = value
+        expected = Fraction(1, 1) if worst is None else worst
+        if values[state] != expected:
+            raise ValueError("a class does not satisfy the Bellman equation")
     return 0
