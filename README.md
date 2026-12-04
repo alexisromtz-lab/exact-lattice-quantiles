@@ -2946,6 +2946,55 @@ their exact bytes, the extended verifier accepts under Python 3.9, and one
 changed byte returns RC 1. The frontier is explicit: the refinement buys `380`
 minutes, costs `60` in two regressions, and leaves `17,540` untouched.
 
+## A migration that cannot spend the future
+
+H_ELQ_13 closes the two borders H_ELQ_12 left open. H_ELQ_13a adds
+`migracion_minimo_peor_caso`: the same minimal move as `reasignacion_minima`,
+with one causal guard. After the arriving booking is placed in the vacated slot,
+the resulting state must still place every duration that was placeable before
+the move; only when no future arrival remains may the guard be skipped. The
+test is local — current busy layout and the station catalogues — so it never
+looks at the future order, and it costs no extra network or clock.
+
+The guard removes the moves that won an arrival now and lost a longer one later.
+On the same 5,440-case census the rule executes `7` migrations, recovers `385`
+minutes gross, suffers `0` regressions and therefore nets exactly `385`:
+
+    17,920 = 385 + 17,535
+
+The `17,535` left over is the future uncertainty no causal move removes. The
+three myopic moves the guard refuses are exactly the H_ELQ_12 outliers:
+`(30, 30, 45, 45)` gained `+55` gross but left a future booking unplaceable,
+while `(30, 45, 45, 60)` and `(30, 45, 45, 90)` were the two regressions, losing
+`15` and `45` minutes. Dropping them raises the net from `380` to `385` without
+touching `reasignacion_minima`, whose own block keeps its exact numbers. The
+worst-case ratio stays `4/9`; the guard cannot beat the floor, it only stops the
+rule from paying for it. `agenda-minimax --migracion-protegida` prints the new
+block; without the flag the census and the JSON keep their previous bytes.
+
+H_ELQ_13b certifies what a migration does to a service. A service is now a list
+of contiguous tramos `(inicio, fin, estacion)`, and every heterogeneous package
+that uses a migration rule carries both the tramos it started with and the final
+tramos. The standalone verifier recomputes from those lists, never from the
+recorded counters: each tramo must fall in the service window, the station must
+offer the service duration, consecutive tramos must touch, their lengths must
+sum to the duration, a migrated service keeps its start, two services on the
+same station must leave the transition free, and `migraciones_ejecutadas` must
+equal the number of services whose final tramos differ from their initial ones.
+A dropped service stays empty and a placed service may not vanish. The same
+package is shipped for `reasignacion_minima` and for
+`migracion_minimo_peor_caso`; the verifier accepts both under Python 3.9 and
+rejects a single changed byte with RC 1.
+
+The frontier is explicit. The verifier certifies feasibility and the structure
+of the recorded tramos; it does not re-solve the minimax dynamic program, just
+as the homogeneous capacity verifier checks the registered schedule instead of
+replaying the price curve. A structurally valid but artificially chosen
+schedule would have to agree with the receipt's own digest and with every tramo
+invariant, but it is not proved optimal. The protected rule can also refuse a
+move that a clairvoyant desk would have kept; that cost is invisible in this
+census (`0` regressions) and is not claimed away.
+
 ## Exactness
 
 Everything the library computes and returns is `int` or

@@ -812,6 +812,8 @@ class OnlineSchedule:
     stations: tuple[int, ...]
     starts: tuple[int, ...]
     migrations: int = 0
+    segments: tuple[tuple[tuple[int, int, int], ...], ...] = ()
+    initial: tuple[tuple[tuple[int, int, int], ...], ...] = ()
 
     def as_dict(self) -> dict[str, object]:
         payload = {
@@ -823,14 +825,16 @@ class OnlineSchedule:
             "estaciones": list(self.stations),
             "inicios": list(self.starts),
         }
-        if self.policy == "reasignacion_minima":
+        if self.policy in MIGRATION_POLICIES:
             payload["migraciones_ejecutadas"] = self.migrations
         return payload
 
 
 ONLINE_POLICIES = ("primero_libre", "menor_catalogo", "potencial_semigrupo",
                    "escasez_semigrupo", "reserva_especialista",
-                   "reasignacion_minima")
+                   "reasignacion_minima", "migracion_minimo_peor_caso")
+
+MIGRATION_POLICIES = ("reasignacion_minima", "migracion_minimo_peor_caso")
 
 
 def _check_policy(policy: str) -> str:
@@ -966,7 +970,7 @@ def schedule_violations(bookings: tuple[tuple[int, int, int], ...],
 def _online_migration(
         bookings: tuple[tuple[int, int, int], ...],
         catalogues: tuple[tuple[int, ...], ...], transition: int, window: int,
-        order: tuple[int, ...],
+        policy: str, order: tuple[int, ...],
         find_start) -> OnlineSchedule:
     """The causal rule that moves one service to free an exclusive station.
 
@@ -976,6 +980,8 @@ def _online_migration(
     is free at the same mesh instant (same start, same cycle).  The moved
     service is continuous and the arrival keeps its own window.  One move per
     arrival, and only when the arrival fits afterwards.  The count is exact.
+    ``migracion_minimo_peor_caso`` adds the H_ELQ_13a guard: the move may not
+    destroy a duration the blocked arrival could still place.
     """
     from .minimax import minimo_peor_caso_migracion
 
@@ -984,7 +990,7 @@ def _online_migration(
                          | {duration for duration, _, _ in bookings}))
     return minimo_peor_caso_migracion(
         known, transition, catalogues, window, 30, bookings, order,
-        "holgada")
+        "holgada", policy == "migracion_minimo_peor_caso")
 
 
 def _online(
@@ -992,9 +998,9 @@ def _online(
         catalogues: tuple[tuple[int, ...], ...], transition: int, window: int,
         policy: str, order: tuple[int, ...],
         find_start) -> OnlineSchedule:
-    if policy == "reasignacion_minima":
+    if policy in MIGRATION_POLICIES:
         return _online_migration(bookings, catalogues, transition, window,
-                                 order, find_start)
+                                 policy, order, find_start)
     busy: list[list[tuple[int, int]]] = [[] for _ in catalogues]
     patterned = policy in ("potencial_semigrupo", "escasez_semigrupo")
     patterns = ([apery(cycles(offered, transition)) for offered in catalogues]
@@ -2426,6 +2432,43 @@ def _rest_after_cancellation(trips: tuple[tuple[int, int, int], ...],
     return entry, tuple(rest), tuple(dropped)
 
 
+def _tramo_lists(rows, count: int) -> list[list[list[int]]]:
+    """Contiguous segments as JSON triples, one list per booking."""
+    payload: list[list[list[int]]] = []
+    for index in range(count):
+        row = rows[index] if index < len(rows) else ()
+        payload.append([[int(start), int(end), int(station)]
+                        for start, end, station in row])
+    return payload
+
+
+def _migration_count(initial, segments, count: int) -> int:
+    """Services whose final tramos differ from the tramos they started with."""
+    moved = 0
+    for index in range(count):
+        before = initial[index] if index < len(initial) else ()
+        after = segments[index] if index < len(segments) else ()
+        if before != after:
+            moved += 1
+    return moved
+
+
+def _migration_block(schedule: OnlineSchedule,
+                     count: int) -> dict[str, object]:
+    """The before/after tramos and the exact count they imply.
+
+    ``migraciones_ejecutadas`` is never copied from the schedule: it is the
+    number of services whose final tramos differ from the tramos they started
+    with, so a reader can recompute it from the two lists alone.
+    """
+    return {
+        "migraciones_ejecutadas": _migration_count(
+            schedule.initial, schedule.segments, count),
+        "tramos_iniciales": _tramo_lists(schedule.initial, count),
+        "tramos": _tramo_lists(schedule.segments, count),
+    }
+
+
 def hetero_receipt_from_case(catalogue: tuple[int, ...] | list[int],
                              transition: int,
                              catalogues: tuple[tuple[int, ...], ...]
@@ -2492,11 +2535,6 @@ def hetero_receipt_from_case(catalogue: tuple[int, ...] | list[int],
     arrival_block = None
     if agenda:
         _check_policy(policy)
-        if policy == "reasignacion_minima":
-            raise ValueError(
-                "the heterogeneous package does not register the "
-                "reassignment schedule yet; use the capacity package or the "
-                "agenda census for H_ELQ_12b")
         checked_order = (tuple(range(len(trips))) if order is None
                          else _check_order(order, len(trips)))
         scheduled = _schedule(demand, transition, stations, window, pairs,
@@ -2523,6 +2561,9 @@ def hetero_receipt_from_case(catalogue: tuple[int, ...] | list[int],
                               "reserva_especialista", checked_order,
                               _earliest_start)
             real = reserve
+        elif policy in MIGRATION_POLICIES:
+            real = _online(trips, stations, transition, window, policy,
+                           checked_order, _earliest_start)
         else:
             real = first if policy == "primero_libre" else smallest
         cascade = loss_cascade(len(stations) * window, product, packed.minutes,
@@ -2546,6 +2587,10 @@ def hetero_receipt_from_case(catalogue: tuple[int, ...] | list[int],
                           if scheduled.minutes - real.minutes
                           else "LLEGADA_COMPATIBLE"),
         }
+        if policy in MIGRATION_POLICIES:
+            block = real.as_dict()
+            block.update(_migration_block(real, len(trips)))
+            arrival_block[policy] = block
         if potential is not None:
             arrival_block["potencial_semigrupo"] = potential.as_dict()
             arrival_block["perdida_potencial_semigrupo"] = (
@@ -2690,6 +2735,8 @@ def hetero_receipt_from_case(catalogue: tuple[int, ...] | list[int],
         model = payload["modelo"]
         model["llegada"] = list(checked_order)
         model["politica"] = policy
+        if policy in MIGRATION_POLICIES:
+            model["migracion"] = _migration_block(real, len(trips))
         payload["llegada"] = arrival_block
         payload["cascada_perdida"] = cascade
     return payload
@@ -3485,6 +3532,61 @@ def _reserva_verifier_text() -> str:
     return text
 
 
+def _migration_verifier_text() -> str:
+    """The base verifier with the H_ELQ_13b tramo check grafted in.
+
+    Five exact insertions: ``recorded_tramos`` (continuity, duration sum,
+    catalogue per tramo, non-overlap and the recomputed move count), the
+    accepted policy names, the simulation from the recorded tramos and the
+    rebuilt model that carries them.  Every graft is checked to land once.
+    """
+    text = _HETERO_VERIFIER_TEXT
+    text = _replace_once(
+        text,
+        "\n\ndef build(model):\n",
+        "\n\n" + _MIGRATION_TRAMOS + "def build(model):\n")
+    text = _replace_once(
+        text,
+        '        if policy not in ("primero_libre", "menor_catalogo"):\n',
+        '        if policy not in ("primero_libre", "menor_catalogo",\n'
+        '                          "reasignacion_minima",\n'
+        '                          "migracion_minimo_peor_caso"):\n')
+    text = _replace_once(
+        text,
+        '        real = first if policy == "primero_libre" else smallest\n',
+        '        if policy in ("reasignacion_minima",\n'
+        '                      "migracion_minimo_peor_caso"):\n'
+        '            real = recorded_tramos(trips, stations, capacity, tau,\n'
+        '                                   order, policy, model["migracion"])\n'
+        '        else:\n'
+        '            real = first if policy == "primero_libre" else smallest\n')
+    text = _replace_once(
+        text,
+        '            "veredicto": ("LLEGADA_RESTRINGE"\n'
+        '                          if scheduled - real["minutos_ciclo"]\n'
+        '                          else "LLEGADA_COMPATIBLE"),\n'
+        '        }\n'
+        '    built = {\n',
+        '            "veredicto": ("LLEGADA_RESTRINGE"\n'
+        '                          if scheduled - real["minutos_ciclo"]\n'
+        '                          else "LLEGADA_COMPATIBLE"),\n'
+        '        }\n'
+        '        if policy in ("reasignacion_minima",\n'
+        '                      "migracion_minimo_peor_caso"):\n'
+        '            arrival[policy] = real\n'
+        '    built = {\n')
+    text = _replace_once(
+        text,
+        '        built["modelo"]["llegada"] = list(order)\n'
+        '        built["modelo"]["politica"] = policy\n',
+        '        built["modelo"]["llegada"] = list(order)\n'
+        '        built["modelo"]["politica"] = policy\n'
+        '        if policy in ("reasignacion_minima",\n'
+        '                      "migracion_minimo_peor_caso"):\n'
+        '            built["modelo"]["migracion"] = model["migracion"]\n')
+    return text
+
+
 def hetero_autonomous_verifier_text(policy: str = "primero_libre") -> str:
     """The standalone heterogeneous verifier, as the exact text written out.
 
@@ -3500,10 +3602,8 @@ def hetero_autonomous_verifier_text(policy: str = "primero_libre") -> str:
         return _escasez_verifier_text()
     if policy == "reserva_especialista":
         return _reserva_verifier_text()
-    if policy == "reasignacion_minima":
-        raise ValueError("the heterogeneous verifier does not check the "
-                         "reassignment schedule; use the capacity verifier "
-                         "for H_ELQ_12b")
+    if policy in MIGRATION_POLICIES:
+        return _migration_verifier_text()
     return _HETERO_VERIFIER_TEXT
 
 
@@ -3708,6 +3808,112 @@ def write_hetero_package(directory: str, files: dict[str, str]
 
 
 _ORACLE_NOTE = "H_ELQ_11b: optimo exacto con ventanas"
+
+_MIGRATION_TRAMOS = '''def recorded_tramos(trips, stations, capacity, tau, order, policy, record):
+    if not isinstance(record, dict):
+        raise ValueError("la migracion no es un objeto")
+    raw_initial = record.get("tramos_iniciales")
+    raw_final = record.get("tramos")
+    if (not isinstance(raw_initial, list) or not isinstance(raw_final, list)
+            or len(raw_initial) != len(trips)
+            or len(raw_final) != len(trips)):
+        raise ValueError("los tramos no cubren las citas")
+
+    def rows(raw):
+        payload = []
+        for row in raw:
+            if not isinstance(row, list):
+                raise ValueError("un servicio no lleva lista de tramos")
+            parsed = []
+            for tramo in row:
+                if not isinstance(tramo, list) or len(tramo) != 3:
+                    raise ValueError("un tramo no tiene tres campos")
+                for value in tramo:
+                    if isinstance(value, bool) or not isinstance(value, int):
+                        raise ValueError("un tramo trae un valor no entero")
+                parsed.append((tramo[0], tramo[1], tramo[2]))
+            payload.append(tuple(parsed))
+        return tuple(payload)
+
+    before = rows(raw_initial)
+    after = rows(raw_final)
+
+    def check_row(index, row, label):
+        duration, a, b = trips[index]
+        total = 0
+        previous = None
+        for start, end, station in row:
+            if station < 0 or station >= len(stations):
+                raise ValueError("estacion fuera de rango en " + label)
+            if duration not in stations[station]:
+                raise ValueError("la estacion no ofrece la duracion en "
+                                 + label)
+            if start < a or end > b + duration or start >= end:
+                raise ValueError("un tramo cae fuera de su ventana en "
+                                 + label)
+            if previous is not None and start != previous:
+                raise ValueError("los tramos no son contiguos en " + label)
+            previous = end
+            total += end - start
+        if total != (duration if row else 0):
+            raise ValueError("los tramos no suman la duracion en " + label)
+
+    for index in range(len(trips)):
+        check_row(index, before[index], "el estado inicial")
+        check_row(index, after[index], "el estado final")
+        if before[index] and not after[index]:
+            raise ValueError("un servicio colocado no puede desaparecer")
+        if (before[index] and after[index]
+                and before[index][0][0] != after[index][0][0]):
+            raise ValueError("una migracion no conserva el inicio")
+    spans = {}
+    starts = [-1] * len(trips)
+    assigned = [-1] * len(trips)
+    minutes = 0
+    jobs = 0
+    mask = 0
+    for index, row in enumerate(after):
+        if not row:
+            continue
+        starts[index] = row[0][0]
+        assigned[index] = row[-1][2]
+        minutes += trips[index][0] + tau
+        jobs += 1
+        mask |= 1 << index
+        for start, end, station in row:
+            spans.setdefault(station, []).append((start, end, index))
+    for station, values in spans.items():
+        values.sort()
+        for (_, end, left), (next_start, _, right) in zip(values, values[1:]):
+            gap = tau if left != right else 0
+            if next_start < end + gap:
+                raise ValueError("dos tramos se solapan")
+    moved = 0
+    for index in range(len(trips)):
+        if before[index] != after[index]:
+            moved += 1
+    claimed = record.get("migraciones_ejecutadas")
+    if (isinstance(claimed, bool) or not isinstance(claimed, int)
+            or claimed < 0):
+        raise ValueError("migraciones_ejecutadas invalido")
+    if moved != claimed:
+        raise ValueError("migraciones_ejecutadas no coincide con los tramos")
+    return {
+        "politica": policy,
+        "orden": list(order),
+        "minutos_ciclo": minutes,
+        "citas": jobs,
+        "mascara": mask,
+        "estaciones": list(assigned),
+        "inicios": list(starts),
+        "migraciones_ejecutadas": moved,
+        "tramos_iniciales": [[list(tramo) for tramo in row]
+                             for row in before],
+        "tramos": [[list(tramo) for tramo in row] for row in after],
+    }
+
+'''
+
 
 _ORACLE_FUNCTIONS = '''def earliest_start(busy, a, b, cycle, capacity):
     cursor = a

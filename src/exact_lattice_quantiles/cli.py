@@ -2251,10 +2251,12 @@ def _print_minimax_sweep(catalogue: tuple[int, ...], transition: int,
                          first: int, last: int, step: int, max_items: int,
                          window_mode: str, as_json: bool,
                          wait: bool = False,
-                         migrate: bool = False) -> int:
+                         migrate: bool = False,
+                         protect_migration: bool = False) -> int:
     """The exact arrival game and the six desk rules on the same census."""
     result = minimax_census(catalogue, transition, profiles, first, last,
-                            step, max_items, window_mode)
+                            step, max_items, window_mode,
+                            protected=protect_migration)
     floor = (wait_floor(catalogue, transition, profiles, first, last, step,
                         max_items, window_mode) if wait else None)
     migration = (migration_floor(catalogue, transition, profiles, first, last,
@@ -2343,6 +2345,22 @@ def _print_minimax_sweep(catalogue: tuple[int, ...], transition: int,
               f"{result.net_recovery} + irreducible "
               f"{result.irreducible_regret} = {result.lost_minutes} min"
               f"  ({'holds' if result.partition_holds else 'BROKEN'})")
+        protected = result.protected
+        if protected is not None:
+            print(f"  H_ELQ_13a migrations       {protected.moves}"
+                  f"  served {protected.minutes} min"
+                  f"  violations {protected.violations}")
+            print(f"  H_ELQ_13a recoverable      "
+                  f"{protected.recoverable_minutes} min in "
+                  f"{protected.recoverable_cases} cases"
+                  f"  regressions {protected.regression_minutes} min in "
+                  f"{protected.regressions} cases")
+            holds = (protected.net_recovery + protected.irreducible
+                     == result.lost_minutes)
+            print(f"  H_ELQ_13a partition        net "
+                  f"{protected.net_recovery} + irreducible "
+                  f"{protected.irreducible} = {result.lost_minutes} min"
+                  f"  ({'holds' if holds else 'BROKEN'})")
 
     def demand_text(demand: tuple[tuple[int, int, int], ...]) -> str:
         return "; ".join(f"{d} in [{a}, {b}]" for d, a, b in demand)
@@ -3008,6 +3026,10 @@ def build_parser() -> argparse.ArgumentParser:
         help="also solve the game with irrevocable acceptance and repacking"
              " (H_ELQ_11a), and print the loss decomposition (H_ELQ_11b)")
     p_agenda_minimax.add_argument(
+        "--migracion-protegida", action="store_true",
+        help="also measure migracion_minimo_peor_caso, the minimal move with"
+             " the capacity-preserving guard (H_ELQ_13a)")
+    p_agenda_minimax.add_argument(
         "--migrate-cost", type=_fraction, default=None, metavar="P/Q",
         help="price every station reassignment at the exact rational P/Q and"
              " print the whole value curve with its critical prices (H_ELQ_12a)")
@@ -3464,7 +3486,7 @@ def main(argv: list[str] | None = None) -> int:
                 _int_list(args.durations), args.transition,
                 _profile_list(args.perfiles), args.first, args.last, args.step,
                 args.max_items, args.modo_ventanas, args.json, args.wait,
-                args.migrate)
+                args.migrate, args.migracion_protegida)
         if args.command == "hetero-verify":
             return _print_diagnostic_verify(args.receipt,
                                             verify_hetero_receipt_text,

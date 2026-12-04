@@ -80,11 +80,13 @@ from .hetero import (HeteroAdjudication, HeteroCensus, HeteroFirstFit,
 from .minimax import (H_ELQ_11_GAP, H_ELQ_11_VALUE, H_ELQ_12_C_STAR,
                       H_ELQ_12_FIRST_BREAK, H_ELQ_8_FLOOR, MINIMAX_POLICY,
                       MigrationCostCase, MigrationCostCurve, MigrationFloor,
-                      MigrationGame, MigrationPlay, MinimaxCensus, MinimaxGame,
+                      MigrationGame, MigrationPlay, MigrationTally,
+                      MinimaxCensus, MinimaxGame,
                       WaitFloor, WaitWitness, migration_cost_curve,
                       migration_cost_value, migration_floor, migration_value,
                       migration_witness, minimax_census, minimax_value,
-                      minimo_peor_caso, wait_floor, wait_witness)
+                      minimo_peor_caso, minimo_peor_caso_migracion,
+                      wait_floor, wait_witness)
 from .ceiling import (Ceiling, InfeasibleAboveInstanceCeiling,
                       OddPeriodUnsupported, ceiling_by_product,
                       ceiling_by_scan, ceiling_census, instance_ceiling)
@@ -129,7 +131,7 @@ from .solve import (OK, PROBES_INSUFFICIENT, UNDERCOVERED,
                     InfeasibleWithinBudget, Schedule, ladder,
                     solve_lattice_schedule)
 
-__version__ = "0.39.0"
+__version__ = "0.40.0"
 
 __all__ = [
     "Ceiling",
@@ -351,6 +353,7 @@ __all__ = [
     "MigrationFloor",
     "MigrationGame",
     "MigrationPlay",
+    "MigrationTally",
     "MinimaxCensus",
     "MinimaxGame",
     "WaitFloor",
@@ -363,6 +366,7 @@ __all__ = [
     "minimax_census",
     "minimax_value",
     "minimo_peor_caso",
+    "minimo_peor_caso_migracion",
     "wait_floor",
     "wait_witness",
 ]

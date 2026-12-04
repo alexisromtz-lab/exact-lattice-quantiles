@@ -69,6 +69,7 @@ from exact_lattice_quantiles.minimax import (H_ELQ_11_GAP, H_ELQ_11_VALUE,
                                              migration_floor, migration_value,
                                              migration_witness, minimax_census,
                                              minimax_value, minimo_peor_caso,
+                                             minimo_peor_caso_migracion,
                                              wait_floor, wait_witness)
 
 TRANSITION = 10
@@ -1431,14 +1432,12 @@ class ReassignmentTest(unittest.TestCase):
             self.assertEqual(schedule.migrations, 0)
             self.assertEqual(schedule.policy, "reasignacion_minima")
 
-    def test_the_heterogeneous_package_refuses_what_it_cannot_verify(self) -> None:
+    def test_the_heterogeneous_package_refuses_an_unknown_policy(self) -> None:
         with self.assertRaises(ValueError):
             hetero_package(CATALOGUE, TRANSITION,
                            ((30, 45, 60, 90), (30, 60)), 180,
                            ((30, 0, 80), (30, 0, 80), (90, 0, 20)), "demo",
-                           policy="reasignacion_minima")
-        with self.assertRaises(ValueError):
-            hetero_autonomous_verifier_text("reasignacion_minima")
+                           policy="no_existe")
 
     def test_the_regret_splits_into_recoverable_plus_future(self) -> None:
         census = minimax_census(CATALOGUE, TRANSITION, self.profiles,
@@ -1465,6 +1464,287 @@ class ReassignmentTest(unittest.TestCase):
         self.assertEqual(payload["reasignacion_minima"]["recuperable_neto"],
                          380)
         self.assertEqual(payload["reasignacion_minima"]["irreducible"], 17540)
+
+
+CENSUS_PROFILES = (((30, 45, 60, 90), (30,)),
+                   ((30, 45, 60, 90), (30, 60)),
+                   ((30, 45), (30, 60, 90)),
+                   ((30, 60), (60,)))
+
+_CENSUS_CACHE: dict[str, object] = {}
+
+
+def protected_census():
+    """The H_ELQ_13a census, measured once for every test that reads it."""
+    if "value" not in _CENSUS_CACHE:
+        _CENSUS_CACHE["value"] = minimax_census(
+            CATALOGUE, TRANSITION, CENSUS_PROFILES, 180, 360, 60, 4,
+            protected=True)
+    return _CENSUS_CACHE["value"]
+
+
+class ProtectedMigrationTest(unittest.TestCase):
+    """H_ELQ_13a: the minimal move guarded by the capacity it must preserve."""
+
+    def test_the_guard_refuses_the_myopic_move(self) -> None:
+        profile = ((30, 45), (30, 60, 90))
+        trips = ((30, 0, 80), (30, 0, 80), (45, 0, 65), (45, 0, 65))
+        order = (2, 0, 3, 1)
+        base = minimo_peor_caso(CATALOGUE, TRANSITION, profile, 180, 60,
+                                trips, order, "ajustada")
+        myopic = minimo_peor_caso_migracion(
+            CATALOGUE, TRANSITION, profile, 180, 60, trips, order,
+            "ajustada", False)
+        guarded = minimo_peor_caso_migracion(
+            CATALOGUE, TRANSITION, profile, 180, 60, trips, order,
+            "ajustada", True)
+        self.assertEqual(base.minutes, 135)
+        self.assertEqual(myopic.minutes, 190)
+        self.assertEqual(myopic.minutes - base.minutes, 55)
+        self.assertEqual(myopic.migrations, 1)
+        self.assertEqual(guarded.minutes, base.minutes)
+        self.assertEqual(guarded.migrations, 0)
+        self.assertEqual(schedule_violations(trips, profile, TRANSITION, 180,
+                                             guarded), ())
+
+    def test_the_policy_matches_an_independent_oracle(self) -> None:
+        profile = ((30, 45), (30, 60, 90))
+        trips = ((30, 0, 50), (45, 0, 35), (60, 0, 60))
+        order = (0, 1, 2)
+        schedule = online_schedule(CATALOGUE, TRANSITION, profile, 180,
+                                   trips, "migracion_minimo_peor_caso", order)
+        self.assertEqual(schedule.minutes, 165)
+        self.assertEqual(schedule.jobs, 3)
+        self.assertEqual(schedule.migrations, 1)
+        self.assertEqual(schedule.stations, (1, 0, 1))
+        self.assertEqual(schedule.starts, (0, 0, 40))
+        self.assertEqual(online_oracle(CATALOGUE, TRANSITION, profile, 180,
+                                       trips, "migracion_minimo_peor_caso",
+                                       order), (165, 3))
+        self.assertEqual(schedule_violations(trips, profile, TRANSITION, 180,
+                                             schedule), ())
+        for index, (duration, _, _) in enumerate(trips):
+            row = schedule.segments[index]
+            self.assertEqual(sum(end - start for start, end, _ in row),
+                             duration)
+            for start, end, station in row:
+                self.assertIn(duration, profile[station])
+                self.assertEqual(end - start, duration)
+                self.assertGreaterEqual(start, 0)
+                self.assertLessEqual(end, 180)
+        self.assertEqual(schedule.initial[0], ((0, 30, 0),))
+        self.assertEqual(schedule.segments[0], ((0, 30, 1),))
+
+    def test_the_protected_census_closes_the_gap(self) -> None:
+        census = protected_census()
+        tally = census.protected
+        self.assertIsNotNone(tally)
+        assert tally is not None
+        self.assertEqual(census.cases, 5440)
+        self.assertEqual(census.lost_minutes, 17920)
+        self.assertEqual(tally.policy, "migracion_minimo_peor_caso")
+        self.assertEqual(tally.violations, 0)
+        self.assertEqual(tally.moves, 7)
+        self.assertEqual(tally.recoverable_cases, 7)
+        self.assertEqual(tally.recoverable_minutes, 385)
+        self.assertEqual(tally.regressions, 0)
+        self.assertEqual(tally.regression_minutes, 0)
+        self.assertEqual(tally.net_recovery, 385)
+        self.assertEqual(tally.irreducible, 17535)
+        self.assertEqual(tally.net_recovery + tally.irreducible,
+                         census.lost_minutes)
+        self.assertEqual(tally.ratio, Fraction(4, 9))
+        payload = census.as_dict()["migracion_minimo_peor_caso"]
+        self.assertEqual(payload["migraciones_ejecutadas"], 7)
+        self.assertEqual(payload["ganancia_neta"], 385)
+        self.assertEqual(payload["irreducible"], 17535)
+
+    def test_the_previous_census_keeps_its_exact_fields(self) -> None:
+        plain = minimax_census(CATALOGUE, TRANSITION, CENSUS_PROFILES,
+                               180, 360, 60, 4)
+        guarded = protected_census()
+        self.assertNotIn("migracion_minimo_peor_caso", plain.as_dict())
+        self.assertEqual(plain.migration_moves, 10)
+        self.assertEqual(plain.recoverable_minutes, 440)
+        self.assertEqual(plain.migration_regression_minutes, 60)
+        self.assertEqual(plain.net_recovery, 380)
+        self.assertEqual(plain.irreducible_regret, 17540)
+        self.assertEqual(plain.ratio_migration, Fraction(4, 9))
+        reduced = guarded.as_dict()
+        removed = reduced.pop("migracion_minimo_peor_caso")
+        canon = lambda value: json.dumps(value, sort_keys=True,
+                                         separators=(",", ":"))
+        self.assertEqual(canon(reduced), canon(plain.as_dict()))
+        self.assertEqual(removed["regresiones"],
+                         {"casos": 0, "minutos": 0})
+
+    def test_the_cli_flag_is_opt_in(self) -> None:
+        base = ("agenda-minimax", "--first", "180", "--last", "300",
+                "--step", "60", "--max-items", "3", "--json")
+        rc, text = run(*base)
+        self.assertEqual(rc, 0, text)
+        payload = json.loads(text)
+        self.assertNotIn("migracion_minimo_peor_caso", payload)
+        self.assertNotIn("H_ELQ_13a", text)
+        rc, guarded = run(*(base + ("--migracion-protegida",)))
+        self.assertEqual(rc, 0, guarded)
+        payload = json.loads(guarded)
+        self.assertIn("migracion_minimo_peor_caso", payload)
+        block = payload["migracion_minimo_peor_caso"]
+        self.assertEqual(block["politica"], "migracion_minimo_peor_caso")
+        self.assertGreaterEqual(block["ganancia_neta"], 0)
+        rc, readable = run(*(base[:-1] + ("--migracion-protegida",)))
+        self.assertEqual(rc, 0, readable)
+        self.assertIn("H_ELQ_13a migrations", readable)
+
+
+class MigrationTramosTest(unittest.TestCase):
+    """H_ELQ_13b: a heterogeneous package certifies the migrated tramos."""
+
+    profile = ((30, 45), (30, 60, 90))
+    trips = ((30, 0, 50), (45, 0, 35), (60, 0, 60))
+    order = (0, 1, 2)
+
+    def package(self, policy: str) -> dict[str, str]:
+        return hetero_package(CATALOGUE, TRANSITION, self.profile, 180,
+                              self.trips, "demo", order=self.order,
+                              policy=policy)
+
+    def test_the_package_certifies_the_migrated_tramos(self) -> None:
+        files = self.package("migracion_minimo_peor_caso")
+        payload = json.loads(files["recibo_heterogeneo.json"])
+        block = payload["modelo"]["migracion"]
+        self.assertEqual(block["migraciones_ejecutadas"], 1)
+        self.assertEqual(block["tramos_iniciales"][0], [[0, 30, 0]])
+        self.assertEqual(block["tramos"][0], [[0, 30, 1]])
+        self.assertEqual(block["tramos"][1], [[0, 45, 0]])
+        self.assertEqual(block["tramos"][2], [[40, 100, 1]])
+        self.assertEqual(
+            sum(1 for before, after in zip(block["tramos_iniciales"],
+                                           block["tramos"])
+                if before != after), block["migraciones_ejecutadas"])
+        self.assertEqual(payload["llegada"]["migracion_minimo_peor_caso"]
+                         ["tramos"], block["tramos"])
+        self.assertEqual(verify_hetero_receipt_text(
+            files["recibo_heterogeneo.json"]), 0)
+        for text in files.values():
+            self.assertNotIn("/Users", text)
+            self.assertNotIn("$HOME", text)
+            self.assertNotIn("marlene", text)
+        self.assertEqual(files, self.package("migracion_minimo_peor_caso"))
+
+    def test_the_minimal_move_also_certifies_its_tramos(self) -> None:
+        files = self.package("reasignacion_minima")
+        payload = json.loads(files["recibo_heterogeneo.json"])
+        block = payload["modelo"]["migracion"]
+        self.assertEqual(block["migraciones_ejecutadas"], 1)
+        self.assertEqual(block["tramos"][0], [[0, 30, 1]])
+        self.assertEqual(verify_hetero_receipt_text(
+            files["recibo_heterogeneo.json"]), 0)
+
+    def test_a_dropped_service_stays_empty(self) -> None:
+        files = hetero_package(CATALOGUE, TRANSITION,
+                               ((30, 45, 60, 90), (30,)), 180,
+                               ((90, 0, 80), (90, 0, 80)), "demo",
+                               order=(0, 1),
+                               policy="migracion_minimo_peor_caso")
+        payload = json.loads(files["recibo_heterogeneo.json"])
+        block = payload["modelo"]["migracion"]
+        self.assertEqual(block["migraciones_ejecutadas"], 0)
+        self.assertEqual(block["tramos"], [[[0, 90, 0]], []])
+        self.assertEqual(block["tramos_iniciales"], [[[0, 90, 0]], []])
+        self.assertEqual(payload["llegada"]["migracion_minimo_peor_caso"]
+                         ["citas"], 1)
+        self.assertEqual(verify_hetero_receipt_text(
+            files["recibo_heterogeneo.json"]), 0)
+
+    def test_the_previous_receipts_keep_their_exact_bytes(self) -> None:
+        first = self.package("primero_libre")
+        payload = json.loads(first["recibo_heterogeneo.json"])
+        self.assertNotIn("migracion", payload["modelo"])
+        self.assertNotIn("migraciones_ejecutadas", payload["llegada"])
+        self.assertEqual(first["verificar_heterogeneo_autonomo.py"],
+                         hetero_autonomous_verifier_text("primero_libre"))
+        self.assertNotEqual(first["verificar_heterogeneo_autonomo.py"],
+                            self.package("migracion_minimo_peor_caso")
+                            ["verificar_heterogeneo_autonomo.py"])
+
+    def test_the_verifier_accepts_and_refuses_one_byte(self) -> None:
+        files = self.package("migracion_minimo_peor_caso")
+        with tempfile.TemporaryDirectory() as directory:
+            write_hetero_package(directory, files)
+            receipt = Path(directory) / "recibo_heterogeneo.json"
+            verifier = Path(directory) / "verificar_heterogeneo_autonomo.py"
+            accepted = subprocess.run([sys.executable, "-B", str(verifier),
+                                       str(receipt)], capture_output=True,
+                                      text=True)
+            self.assertEqual(accepted.returncode, 0, accepted.stderr)
+            raw = bytearray(receipt.read_bytes())
+            marker = b'"tramos":[[[0,30,1]]'
+            index = raw.index(marker) + len(marker) - 3
+            self.assertEqual(raw[index], ord("1"))
+            raw[index] = ord("0")
+            receipt.write_bytes(bytes(raw))
+            refused = subprocess.run([sys.executable, "-B", str(verifier),
+                                      str(receipt)], capture_output=True,
+                                     text=True)
+        self.assertEqual(refused.returncode, 1)
+        self.assertIn("FALLA", refused.stdout)
+
+    def test_the_verifier_refuses_an_overlapping_tramo(self) -> None:
+        files = self.package("migracion_minimo_peor_caso")
+        text = files["recibo_heterogeneo.json"].encode("utf-8")
+        self.assertIn(b'"tramos_iniciales":[[[0,30,0]]', text)
+        self.assertIn(b'"tramos":[[[0,30,1]]', text)
+        shifted = text.replace(b'"tramos_iniciales":[[[0,30,0]]',
+                               b'"tramos_iniciales":[[[5,35,0]]')
+        shifted = shifted.replace(b'"tramos":[[[0,30,1]]',
+                                  b'"tramos":[[[5,35,1]]')
+        with tempfile.TemporaryDirectory() as directory:
+            write_hetero_package(directory, files)
+            receipt = Path(directory) / "recibo_heterogeneo.json"
+            verifier = Path(directory) / "verificar_heterogeneo_autonomo.py"
+            receipt.write_bytes(shifted)
+            refused = subprocess.run([sys.executable, "-B", str(verifier),
+                                      str(receipt)], capture_output=True,
+                                     text=True)
+        self.assertEqual(refused.returncode, 1)
+        self.assertIn("solapan", refused.stdout)
+
+    def test_the_verifier_under_python_39(self) -> None:
+        candidates = [path for path in ("/usr/bin/python3", "python3")
+                      if Path(path).exists() or path == "python3"]
+        checked = False
+        with tempfile.TemporaryDirectory() as directory:
+            receipt = Path(directory) / "recibo_heterogeneo.json"
+            verifier = Path(directory) / "verificar_heterogeneo_autonomo.py"
+            for policy in ("migracion_minimo_peor_caso",
+                           "reasignacion_minima"):
+                write_hetero_package(directory, self.package(policy))
+                pristine = receipt.read_bytes()
+                for python in candidates:
+                    version = subprocess.run([python, "-V"],
+                                             capture_output=True, text=True)
+                    text = (version.stdout + version.stderr).strip()
+                    if "3.9" not in text:
+                        continue
+                    checked = True
+                    receipt.write_bytes(pristine)
+                    accepted = subprocess.run(
+                        [python, "-B", str(verifier), str(receipt)],
+                        capture_output=True)
+                    self.assertEqual(accepted.returncode, 0, accepted.stderr)
+                    raw = bytearray(receipt.read_bytes())
+                    marker = b'"migraciones_ejecutadas":1'
+                    index = raw.index(marker) + len(marker) - 1
+                    raw[index] = ord("2")
+                    receipt.write_bytes(bytes(raw))
+                    refused = subprocess.run(
+                        [python, "-B", str(verifier), str(receipt)],
+                        capture_output=True)
+                    self.assertEqual(refused.returncode, 1)
+        if not checked:
+            self.skipTest("no Python 3.9 on this machine")
 
 
 class MigrationOraclePackageTest(unittest.TestCase):

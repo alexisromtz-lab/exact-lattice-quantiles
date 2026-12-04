@@ -234,8 +234,42 @@ class _Game:
                                   tuple(starts))
         return schedule, tuple(steps)
 
+    def _placeability(self, busy) -> tuple[bool, ...]:
+        """Which catalogue durations still fit somewhere inside their window.
+
+        This is the capacity a causal desk can protect: a duration is
+        *placeable* when some station that offers it has a free slot inside
+        ``[0, window-duration-transition-step]``.  The vector is exact and
+        needs no future booking.
+        """
+        values = []
+        for duration in self.catalogue:
+            cycle = duration + self.transition
+            fits = False
+            for station, offered in enumerate(self.profile):
+                if duration not in offered:
+                    continue
+                start = _earliest_start(busy[station], 0,
+                                        self.bounds[duration], cycle,
+                                        self.window)
+                if start is not None:
+                    fits = True
+                    break
+            values.append(fits)
+        return tuple(values)
+
+    @staticmethod
+    def _protects(after: tuple[bool, ...],
+                  before: tuple[bool, ...]) -> bool:
+        """Every duration the base state could still place stays placeable."""
+        for new, old in zip(after, before):
+            if old and not new:
+                return False
+        return True
+
     def migration_play(self, bookings: tuple[tuple[int, int, int], ...],
-                       order: tuple[int, ...]) -> OnlineSchedule:
+                       order: tuple[int, ...],
+                       protect: bool = False) -> OnlineSchedule:
         """Replay one order under the minimax rule plus one causal move.
 
         The desk follows :meth:`play` exactly -- every arrival is placed by its
@@ -248,6 +282,11 @@ class _Game:
         moves per arrival, and only when the arrival fits afterwards.  The rule
         is causal: it reads the bookings already seen and the current arrival,
         never a future one.  ``migrations`` counts the moves actually executed.
+
+        ``protect=True`` is H_ELQ_13a: the move is allowed only when no future
+        booking remains or when it leaves every duration that the dropped
+        arrival could still place just as placeable.  It therefore refuses the
+        myopic move that wins an arrival now and loses a longer one later.
         """
         checked = _check_order(order, len(bookings))
         busy = self.empty
@@ -259,6 +298,10 @@ class _Game:
         mask = 0
         migrations = 0
         placed: list[int] = []
+        segments: list[tuple[tuple[int, int, int], ...]] = [
+            () for _ in bookings]
+        initial: list[tuple[tuple[int, int, int], ...]] = [
+            () for _ in bookings]
         for index in checked:
             duration, a, b = bookings[index]
             found = self.children(remaining, busy, served, counts, duration,
@@ -266,7 +309,7 @@ class _Game:
             if not found:
                 moved = self._migration(bookings, placed, starts, stations,
                                         busy, remaining, served, counts,
-                                        duration, a, b)
+                                        duration, a, b, protect)
                 if moved is not None:
                     other, destination, moved_busy, candidate = moved
                     next_counts = list(counts)
@@ -277,6 +320,11 @@ class _Game:
                         busy = moved_busy
                         found = candidate
                         stations[other] = destination
+                        moved_start = starts[other]
+                        moved_duration = bookings[other][0]
+                        segments[other] = ((moved_start,
+                                            moved_start + moved_duration,
+                                            destination),)
                         migrations += 1
             if found:
                 _, place, busy, counts, cycle = max(
@@ -287,23 +335,30 @@ class _Game:
                 served += cycle
                 mask |= 1 << index
                 placed.append(index)
+                segments[index] = ((start, start + duration, station),)
+                initial[index] = segments[index]
             else:
                 next_counts = list(counts)
                 next_counts[self.index[duration]] += 1
                 counts = tuple(next_counts)
             remaining -= 1
-        return OnlineSchedule("reasignacion_minima", checked, served,
+        policy = ("migracion_minimo_peor_caso" if protect
+                  else "reasignacion_minima")
+        return OnlineSchedule(policy, checked, served,
                               bin(mask).count("1"), mask, tuple(stations),
-                              tuple(starts), migrations)
+                              tuple(starts), migrations, tuple(segments),
+                              tuple(initial))
 
     def _migration(self, bookings, placed, starts, stations, busy, remaining,
-                   served, counts, duration, a, b):
+                   served, counts, duration, a, b, protect: bool = False):
         """The first causal move that lets the blocked arrival fit, if any."""
         compatible = [station for station, offered in enumerate(self.profile)
                       if duration in offered]
         if len(compatible) != 1:
             return None
         exclusive = compatible[0]
+        before = (self._placeability(busy)
+                  if protect and remaining > 1 else None)
         best = None
         for other in sorted(placed):
             if stations[other] != exclusive:
@@ -328,6 +383,12 @@ class _Game:
                                           counts, duration, a, b)
                 if not candidate:
                     continue
+                if before is not None:
+                    candidate = tuple(
+                        row for row in candidate
+                        if self._protects(self._placeability(row[2]), before))
+                    if not candidate:
+                        continue
                 key = (max(row[0] for row in candidate), -other, -destination)
                 if best is None or key > best[0]:
                     best = (key, other, destination, tuple(moved_busy),
@@ -1553,6 +1614,67 @@ def migration_cost_value(catalogue: tuple[int, ...] | list[int],
 
 
 @dataclass(frozen=True)
+class MigrationTally:
+    """One migration rule measured over the same census as the base rule.
+
+    ``recoverable_minutes`` is the gross gain over the rule without moves;
+    ``regression_minutes`` is what the rule loses by moving badly.  The net is
+    their difference, and ``irreducible`` is what remains of the base regret
+    after the net.  Everything is an ``int`` or a :class:`Fraction`.
+    """
+
+    policy: str
+    moves: int
+    violations: int
+    minutes: int
+    recoverable_cases: int
+    recoverable_minutes: int
+    regressions: int
+    regression_minutes: int
+    irreducible: int
+    ratio: Fraction
+    witness: tuple
+
+    @property
+    def net_recovery(self) -> int:
+        return self.recoverable_minutes - self.regression_minutes
+
+    def as_dict(self) -> dict[str, object]:
+        trips, profile, window, order, served, offline = self.witness
+
+        def fraction(value: Fraction) -> str:
+            return f"{value.numerator}/{value.denominator}"
+
+        return {
+            "politica": self.policy,
+            "fraccion": fraction(self.ratio),
+            "migraciones_ejecutadas": self.moves,
+            "violaciones": self.violations,
+            "minutos_servidos": self.minutes,
+            "ganancia_bruta": {
+                "casos": self.recoverable_cases,
+                "minutos": self.recoverable_minutes,
+            },
+            "regresiones": {
+                "casos": self.regressions,
+                "minutos": self.regression_minutes,
+            },
+            "ganancia_neta": self.net_recovery,
+            "irreducible": self.irreducible,
+            "peor_caso": {
+                "citas": [list(trip) for trip in trips],
+                "estaciones": [list(station) for station in profile],
+                "ventana": window,
+                "llegada": list(order),
+                "minutos_en_linea": served,
+                "minutos_offline": offline,
+                "fraccion": fraction(Fraction(served, offline))
+                if offline else "1/1",
+            },
+        }
+
+
+@dataclass(frozen=True)
 class MinimaxCensus:
     """Every arrival order under the minimax desk rule, and the online rules."""
 
@@ -1605,6 +1727,7 @@ class MinimaxCensus:
     migration_regression_minutes: int = 0
     irreducible_regret: int = 0
     migration_minutes: int = 0
+    protected: "MigrationTally | None" = None
 
     @property
     def net_recovery(self) -> int:
@@ -1724,6 +1847,8 @@ class MinimaxCensus:
                 "irreducible": self.irreducible_regret,
                 "particion": self.partition_holds,
             },
+            **({"migracion_minimo_peor_caso": self.protected.as_dict()}
+               if self.protected is not None else {}),
             "contra_menor_catalogo": {
                 "mejora": {"casos": self.better_cases,
                             "minutos": self.better_minutes},
@@ -1747,8 +1872,15 @@ def minimax_census(catalogue: tuple[int, ...] | list[int], transition: int,
                    | list[tuple[tuple[int, ...], ...]],
                    first: int, last: int, step: int = 30,
                    max_items: int = 4,
-                   window_mode: str = "ajustada") -> MinimaxCensus:
-    """Replay the whole H_ELQ_8 census under the exact minimax desk rule."""
+                   window_mode: str = "ajustada",
+                   protected: bool = False) -> MinimaxCensus:
+    """Replay the whole H_ELQ_8 census under the exact minimax desk rule.
+
+    ``protected=True`` also replays every case under
+    ``migracion_minimo_peor_caso`` (H_ELQ_13a), the same minimal move with the
+    capacity-preserving guard.  The block is added to :meth:`as_dict` only when
+    it is asked for, so the H_ELQ_12 output keeps its exact bytes.
+    """
     known, checked = _checked(catalogue, transition, profiles)
     _check_positive(step, "step")
     _check_positive(max_items, "max_items")
@@ -1816,6 +1948,15 @@ def minimax_census(catalogue: tuple[int, ...] | list[int], transition: int,
     migration_regressions = 0
     migration_regression_minutes = 0
     irreducible_regret = 0
+    protected_moves = 0
+    protected_violations = 0
+    protected_minutes = 0
+    protected_ratio = Fraction(1, 1)
+    protected_witness = empty
+    protected_recoverable_cases = 0
+    protected_recoverable_minutes = 0
+    protected_regressions = 0
+    protected_regression_minutes = 0
     for window in range(first, last + 1, step):
         for profile in checked:
             game = games[(profile, window)]
@@ -1860,6 +2001,11 @@ def minimax_census(catalogue: tuple[int, ...] | list[int], transition: int,
                     migration = game.migration_play(trips, order)
                     migration_violations += len(schedule_violations(
                         trips, profile, transition, window, migration))
+                    guarded = (game.migration_play(trips, order, protect=True)
+                               if protected else None)
+                    if guarded is not None:
+                        protected_violations += len(schedule_violations(
+                            trips, profile, transition, window, guarded))
                     cases += 1
                     requested_minutes += sum(
                         duration + transition for duration in demand)
@@ -1932,6 +2078,14 @@ def minimax_census(catalogue: tuple[int, ...] | list[int], transition: int,
                                 ratio = value
                                 witness = (trips, profile, window, order,
                                            schedule.minutes, scheduled)
+                        if guarded is not None:
+                            guarded_value = Fraction(guarded.minutes,
+                                                     scheduled)
+                            if guarded_value < protected_ratio:
+                                protected_ratio = guarded_value
+                                protected_witness = (
+                                    trips, profile, window, order,
+                                    guarded.minutes, scheduled)
                     improvement = served.minutes - smallest.minutes
                     if improvement > 0:
                         better_cases += 1
@@ -1956,7 +2110,27 @@ def minimax_census(catalogue: tuple[int, ...] | list[int], transition: int,
                     elif gain < 0:
                         migration_regressions += 1
                         migration_regression_minutes += -gain
+                    if guarded is not None:
+                        protected_moves += guarded.migrations
+                        protected_minutes += guarded.minutes
+                        guarded_gain = guarded.minutes - served.minutes
+                        if guarded_gain > 0:
+                            protected_recoverable_cases += 1
+                            protected_recoverable_minutes += min(
+                                regret, guarded_gain)
+                        elif guarded_gain < 0:
+                            protected_regressions += 1
+                            protected_regression_minutes += -guarded_gain
     irreducible_regret = oracle_minutes - migration_minutes
+    protected_tally = None
+    if protected:
+        protected_tally = MigrationTally(
+            "migracion_minimo_peor_caso", protected_moves,
+            protected_violations, protected_minutes,
+            protected_recoverable_cases, protected_recoverable_minutes,
+            protected_regressions, protected_regression_minutes,
+            oracle_minutes - protected_minutes, protected_ratio,
+            protected_witness)
     return MinimaxCensus(
         known, transition, checked, first, last, step, max_items, window_mode,
         cases, loss_cases, lost_minutes, requested_minutes, ratio_cases, ratio,
@@ -1977,7 +2151,8 @@ def minimax_census(catalogue: tuple[int, ...] | list[int], transition: int,
         decomposition_violations, oracle_nodes, ratio_migration,
         witness_migration, migration_moves, migration_violations,
         recoverable_cases, recoverable_minutes, migration_regressions,
-        migration_regression_minutes, irreducible_regret, migration_minutes)
+        migration_regression_minutes, irreducible_regret, migration_minutes,
+        protected_tally)
 
 
 def minimo_peor_caso(catalogue: tuple[int, ...] | list[int], transition: int,
@@ -2014,7 +2189,8 @@ def minimo_peor_caso_migracion(
         profile: tuple[tuple[int, ...], ...] | list[tuple[int, ...]],
         window: int, step: int,
         bookings, order: tuple[int, ...] | list[int] | None = None,
-        window_mode: str = "ajustada") -> OnlineSchedule:
+        window_mode: str = "ajustada",
+        protect: bool = False) -> OnlineSchedule:
     """The minimax desk rule with one causal reassignment per blocked arrival.
 
     This is the H_ELQ_12b policy.  It starts from the exact worst-case rule of
@@ -2022,7 +2198,9 @@ def minimo_peor_caso_migracion(
     only one station can serve finds that station full and another station is
     free at the same mesh instant for a service already placed there, the
     active service moves and the arrival takes its place.  The schedule it
-    returns carries ``migrations``.
+    returns carries ``migrations``.  ``protect=True`` is the H_ELQ_13a guard:
+    the move must preserve every duration the dropped arrival could still
+    place, unless no future arrival remains.
     """
     known, checked = _checked(catalogue, transition, (profile,))
     _check_window(window)
@@ -2036,4 +2214,4 @@ def minimo_peor_caso_migracion(
     checked_order = (tuple(range(len(trips))) if order is None
                      else _check_order(order, len(trips)))
     game = _Game(known, transition, checked[0], window, step, window_mode)
-    return game.migration_play(trips, checked_order)
+    return game.migration_play(trips, checked_order, protect)
