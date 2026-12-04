@@ -2390,6 +2390,112 @@ shipped receipt
 [recibo_ventanas_20261203.json](src/exact_lattice_quantiles/manifests/recibo_ventanas_20261203.json)
 is the witness above and reproduces from its own model.
 
+## When the stations are not the same
+
+Everything above keeps the last grant of the product law: every station offers
+the same catalogue. A real shop does not. The 90-minute service lives on the
+chair with the lamp, the quick one on the second chair, and the desk -- not the
+optimizer -- decides where a booking goes. Station `i` offers only `S_i`, a
+subset of the catalogue, and the myopic policy is first-fit: the first station,
+in catalogue order, that offers the duration and has room for the whole cycle.
+
+    loss = empaquetado_exacto - miope_primero_encaja >= 0
+
+**A witness.** Station `A = {30, 90}` and station `B = {30}`, three bookings of
+30, 30 and 90 minutes, ten minutes of turnover, a window of 140. The exact
+packing puts `90 + 30` on `A` and `30` on `B`: 180 minutes. First-fit reads the
+30s first, fills `A` with two of them (80 minutes) and then has nowhere to put
+the 90 because `B` does not offer it. It keeps 80, so 100 minutes -- `5/9` -- are
+lost to the assignment rule, not to the demand.
+
+The exact packing is a depth-first search over labelled stations, and the
+oracle is a different program: every subset of the demand, every assignment of
+bookings to stations, no symmetry break. A census over three station profiles,
+every multiset up to four bookings and every window from 240 to 360 checks all
+621 cases against it:
+
+```
+$ PYTHONPATH=src python -m exact_lattice_quantiles.cli hetero-sweep \
+    --durations 30,45,60,90 --transition 10 \
+    --perfiles '30,45,60,90|30;30,45,60,90|30,60;30,45|30,60,90' \
+    --first 240 --last 360 --step 60 --max-items 4 --oracle-items 4 \
+    --cancelacion-en 0
+catalogue 30,45,60,90  transition 10  profiles 3  windows 240..360 step 60  up to 4 bookings
+  cases                      621
+  cases with a loss          62
+  cases against the oracle   621
+  lost minutes               3930  of 19125 requested in loss cases  (262/1275)
+  discrepancies              0
+  minimal witness            demand 60,90,90  stations 30,45,60,90|30,60  window 240  100 min
+  largest loss               demand 60,90,90  stations 30,45,60,90|30,60  window 240  100 min
+  VERDICT                    CONFIRMADA
+  cancellations at minute    0
+  cases / cancellations      621 / 1950
+  cases with a rescue        10
+  rescued minutes            375  of 314405 relocated  (75/62881)
+  discrepancies              0
+  best rescue                demand 45,45,90,90  stations 30,45,60,90|30  window 240  cancelled 0  210 -> 155 -> 200  +45 min
+  VERDICT                    CONFIRMADA
+```
+
+**A cancellation.** The printed plan is frozen when a booking cancels. What is
+frozen is the plan minus the cancelled row, with the freed gaps of that station
+refilled only by bookings the plan was not serving; what is relocated is the
+exact optimum of the remaining demand with every station free from minute zero.
+Since the surviving plan is feasible there, the rescue can never be negative:
+
+    rescue = reubicado - congelado >= 0
+
+The witness above shows why the two sides differ. Two 45s and one 90 on
+`A = {30, 45, 90}` and `B = {30}`, window 140, cancel one 45 at minute zero. The
+frozen plan keeps the other 45 and cannot fit the 90 in the 55-minute gap left
+before it: 55 minutes. Re-optimizing drops the surviving 45 and serves the 90:
+100 minutes, a rescue of 45 = `9/20`. The same sweep cancels every served booking
+of 1,950 calendars and finds 10 rescues, 375 minutes over 314,405 relocated
+(`75/62881`), with no case where relocation undercuts the frozen plan and no
+disagreement with the oracle.
+
+### A case file, not a command line
+
+`demand-receipt --desde-json` accepts one neutral case -- catalogue, turnover,
+window, stations, bookings and an optional cancellation -- and routes it to the
+heterogeneous receipt. The case is data: no price, no prospect, no path:
+
+```json
+{"rotulo": "caso_estudio_a",
+ "catalogo": [30, 45, 90], "transicion": 10, "ventana": 140,
+ "estaciones": [{"nombre": "estacion_1", "catalogo": [30, 45, 90]},
+                {"nombre": "estacion_2", "catalogo": [30]}],
+ "citas": [[45, 0, 85], [45, 0, 85], [90, 0, 40]],
+ "cancelacion": {"cita": 0, "en": 0}}
+```
+
+`estaciones` also accepts a count or a list of catalogues; homogeneous stations
+are just the case where every `S_i` is equal. With `--paquete-diagnostico` the
+command writes the same three deterministic artifacts as H_ELQ_5, under their
+own names:
+
+```
+$ PYTHONPATH=src python -m exact_lattice_quantiles.cli demand-receipt \
+    --desde-json caso.json --paquete-diagnostico --salida-dir diagnostico/
+diagnostico/HOJA_HETEROGENEA.md
+diagnostico/recibo_heterogeneo.json
+diagnostico/verificar_heterogeneo_autonomo.py
+$ python3 diagnostico/verificar_heterogeneo_autonomo.py \
+    diagnostico/recibo_heterogeneo.json
+ok     el recibo heterogeneo reproduce su modelo y su sha256
+```
+
+The standalone verifier imports only the standard library -- it enumerates
+subsets, permutations and station assignments itself and refills the frozen
+gaps with its own dynamic program -- so it does not share the library's
+arithmetic. It also runs under Python 3.9. The receipt carries the model, the
+three readings (divisible product, exact packing, first-fit), the printed plan,
+the window loss, the assignment loss and the frozen/relocated/rescue triple;
+every derived number is recomputed from `modelo`, and one changed byte gives
+RC 1. Two runs are byte-identical. `hetero-verify` performs the same
+recomputation from inside the library.
+
 ## Exactness
 
 Everything the library computes and returns is `int` or
@@ -2404,7 +2510,7 @@ located with `Fraction` and confirmed with `int`, floors included.
 ## Verification
 
 ```
-python -m unittest discover -s tests -t .     # 628 tests
+python -m unittest discover -s tests -t .     # 658 tests
 exact-lattice-quantiles --self-test           # 167 checks, RC 0
 exact-lattice-quantiles median-oracle --max-period 6000    # 0 splits, RC 0
 exact-lattice-quantiles carrier-law --max-divisor 3000     # 245 gaps of 2999, RC 0

@@ -1,0 +1,2074 @@
+"""Heterogeneous stations: when the chairs are not interchangeable.
+
+H_ELQ_4 and H_ELQ_5 kept one last grant of the product law: ``m`` identical
+stations, so the reachable profiles are ``S^m`` and a booking may go to any of
+them.  A real studio rarely has that.  One room has the full catalogue; another
+is a basic station that only takes the short services; a third may be a
+specialist that takes only the long ones.  Writing ``C_1, ..., C_m`` for the
+services each station can perform, the reachable set is the anisotropic product
+``S_1 x ... x S_m``, and assigning a short booking to the one station that can
+also take the long one can block the long one even when total minutes are free.
+
+The myopic policy is first-fit in the catalogue order: each booking goes to the
+first station whose catalogue contains it and which still has room, and is
+dropped otherwise.  It is a plausible desk rule -- it never looks ahead and
+never reserves specialty capacity.  The exact optimum is a dynamic program over
+``(served mask, loads by station)``; the reference is a different program that
+enumerates every subset and every assignment, so a wrong transition is reported
+rather than repeated:
+
+    loss = cap_optimo - cap_miope >= 0
+
+**A witness.**  Stations ``A = {30, 90}`` (the full room) and ``B = {30}``
+(the basic room), window 140, turnover 10, demand ``30, 30, 90``.  First-fit
+sends both 30-minute bookings to A, which then has 80 of 140 cycle-minutes
+left and cannot take the 90 (100); B is the only station that can take a 30,
+so the 90 is dropped.  First-fit sells ``40 + 40 = 80`` cycle-minutes.  The
+optimum puts one 30 on B (``40``) and ``30 + 90`` on A (``40 + 100 = 140``):
+``180`` cycle-minutes, the whole demand.  The loss is 100 cycle-minutes,
+``5/9`` of the request.
+
+**A cancellation, and relocation.**  When a booking is cancelled at ``t0`` the
+station that held it is free from ``t0`` on.  Freezing the rest of the printed
+plan can waste that capacity: an appointment that has to stay put may split
+the freed horizon into gaps too short for the services still waiting, while
+another station could take that appointment instead.  Relocation re-optimizes
+the remaining bookings with the freed station available from ``t0``, and the
+rescue is the difference in cycle-minutes:
+
+    rescue = cap_reubicado - cap_congelado >= 0
+
+The census measures both sides exactly, with the frozen side filling only the
+free gaps of the cancelled station and the relocated side re-solving the whole
+remaining demand.
+
+Every figure is ``int`` or ``Fraction``; there is no float, no clock and no
+network anywhere in the receipts.
+"""
+
+from __future__ import annotations
+
+import json
+from collections import Counter
+from dataclasses import dataclass
+from fractions import Fraction
+from itertools import (combinations, combinations_with_replacement,
+                       permutations, product)
+
+from .capacity import (AmbiguousReceipt, apery, canonical, cycles, digest,
+                       max_upto)
+
+__all__ = [
+    "HeteroAdjudication",
+    "HeteroCensus",
+    "HeteroFirstFit",
+    "HeteroPacking",
+    "HeteroSchedule",
+    "RelocationAdjudication",
+    "RelocationRescue",
+    "case_from_data",
+    "first_fit",
+    "hetero_census",
+    "hetero_pack_oracle",
+    "hetero_pack_optimum",
+    "hetero_package",
+    "hetero_receipt_from_case",
+    "hetero_receipt_text",
+    "hetero_schedule_optimum",
+    "hetero_schedule_oracle",
+    "hetero_sheet",
+    "hetero_sweep",
+    "hetero_autonomous_verifier_text",
+    "load_case",
+    "relocation_rescue",
+    "relocation_sweep",
+    "station_catalogues",
+    "verify_hetero_receipt_text",
+    "write_hetero_package",
+]
+
+
+def _check_positive(value: int, name: str) -> int:
+    if not isinstance(value, int) or isinstance(value, bool):
+        raise ValueError(f"{name} must be an integer")
+    if value < 1:
+        raise ValueError(f"{name} must be positive, got {value}")
+    return value
+
+
+def _check_window(window: int) -> int:
+    if not isinstance(window, int) or isinstance(window, bool):
+        raise ValueError("window must be an integer")
+    if window < 0:
+        raise ValueError(f"window must be non-negative, got {window}")
+    return window
+
+
+def _fraction_text(value: Fraction) -> str:
+    return f"{value.numerator}/{value.denominator}"
+
+
+def _durations(catalogue: tuple[int, ...] | list[int]
+               ) -> tuple[int, ...]:
+    values = tuple(catalogue)
+    if not values:
+        raise ValueError("the catalogue cannot be empty")
+    for value in values:
+        if not isinstance(value, int) or isinstance(value, bool):
+            raise ValueError("catalogue durations must be integers")
+        if value <= 0:
+            raise ValueError(f"catalogue durations must be positive, got {value}")
+    return tuple(sorted(set(values)))
+
+
+def station_catalogues(catalogue: tuple[int, ...] | list[int],
+                       catalogues: tuple[tuple[int, ...], ...]
+                       | list[tuple[int, ...]]
+                       ) -> tuple[tuple[int, ...], ...]:
+    """Validate one service list per station; each is a subset of the catalogue."""
+    known = set(_durations(catalogue))
+    if not isinstance(catalogues, (tuple, list)) or not catalogues:
+        raise ValueError("at least one station is required")
+    checked = []
+    for index, station in enumerate(catalogues):
+        if not isinstance(station, (tuple, list)) or not station:
+            raise ValueError(f"station {index} has an empty catalogue")
+        values = set()
+        for value in station:
+            if not isinstance(value, int) or isinstance(value, bool):
+                raise ValueError("station durations must be integers")
+            if value not in known:
+                raise ValueError(
+                    f"station {index} offers {value}, outside the catalogue "
+                    f"{sorted(known)}")
+            values.add(value)
+        checked.append(tuple(sorted(values)))
+    return tuple(checked)
+
+
+def _compat(demand: tuple[int, ...], catalogues: tuple[tuple[int, ...], ...]
+            ) -> tuple[tuple[bool, ...], ...]:
+    """``compat[i][j]``: can station ``j`` take booking ``i``?"""
+    return tuple(tuple(duration in station for station in catalogues)
+                 for duration in demand)
+
+
+@dataclass(frozen=True)
+class HeteroPacking:
+    """Exact packing on labelled stations, and the assignment that attains it."""
+
+    minutes: int
+    jobs: int
+    stations: tuple[int, ...]
+    loads: tuple[int, ...]
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "minutos_ciclo": self.minutes,
+            "citas": self.jobs,
+            "estaciones": list(self.stations),
+            "cargas": list(self.loads),
+        }
+
+
+@dataclass(frozen=True)
+class HeteroFirstFit:
+    """The myopic first-fit desk policy and what it leaves on the table."""
+
+    minutes: int
+    jobs: int
+    stations: tuple[int, ...]
+    loads: tuple[int, ...]
+
+
+def _pack_optimum(demand: tuple[int, ...], transition: int,
+                  catalogues: tuple[tuple[int, ...], ...],
+                  capacity: int) -> HeteroPacking:
+    count = len(demand)
+    compat = _compat(demand, catalogues)
+    items = tuple(duration + transition for duration in demand)
+    memo: dict[tuple[int, tuple[int, ...]], tuple[int, int, tuple[int, ...]]] = {}
+
+    def best(index: int, loads: tuple[int, ...]
+             ) -> tuple[int, int, tuple[int, ...]]:
+        if index == count:
+            return (0, 0, ())
+        key = (index, loads)
+        if key in memo:
+            return memo[key]
+        # Skipping is always available; the assignment records -1.
+        minutes, jobs, tail = best(index + 1, loads)
+        chosen = (minutes, jobs, (-1,) + tail)
+        item = items[index]
+        for station, load in enumerate(loads):
+            if not compat[index][station] or load + item > capacity:
+                continue
+            nxt = tuple(load + item if k == station else value
+                        for k, value in enumerate(loads))
+            rest_minutes, rest_jobs, rest = best(index + 1, nxt)
+            candidate = (rest_minutes + item, rest_jobs + 1,
+                         (station,) + rest)
+            if candidate[0] > chosen[0] or (
+                    candidate[0] == chosen[0]
+                    and candidate[1] > chosen[1]):
+                chosen = candidate
+        memo[key] = chosen
+        return chosen
+
+    minutes, jobs, assignment = best(0, (0,) * len(catalogues))
+    loads = [0] * len(catalogues)
+    for index, station in enumerate(assignment):
+        if station >= 0:
+            loads[station] += items[index]
+    return HeteroPacking(minutes, jobs, assignment, tuple(loads))
+
+
+def hetero_pack_optimum(catalogue: tuple[int, ...] | list[int],
+                        transition: int,
+                        catalogues: tuple[tuple[int, ...], ...]
+                        | list[tuple[int, ...]],
+                        window: int,
+                        demand: tuple[int, ...] | list[int]
+                        ) -> HeteroPacking:
+    """The most cycle-minutes the labelled stations can hold, exactly.
+
+    ``demand`` is a multiset of service durations.  A booking that no station can
+    take is dropped, never split, and the objective counts full cycles
+    ``d + tau`` so it is comparable with H_ELQ_4 and H_ELQ_5.
+    """
+    known = _durations(catalogue)
+    stations = station_catalogues(known, catalogues)
+    _check_window(window)
+    if not isinstance(transition, int) or isinstance(transition, bool):
+        raise ValueError("transition must be an integer")
+    if transition < 0:
+        raise ValueError(f"transition must be non-negative, got {transition}")
+    items = tuple(demand)
+    if not items:
+        raise ValueError("at least one booking is required")
+    for duration in items:
+        if not isinstance(duration, int) or isinstance(duration, bool):
+            raise ValueError("durations must be integers")
+        if duration not in known:
+            raise ValueError(f"duration {duration} is not in the catalogue "
+                             f"{list(known)}")
+    return _pack_optimum(items, transition, stations, window)
+
+
+def hetero_pack_oracle(catalogue: tuple[int, ...] | list[int],
+                       transition: int,
+                       catalogues: tuple[tuple[int, ...], ...]
+                       | list[tuple[int, ...]],
+                       window: int,
+                       demand: tuple[int, ...] | list[int]
+                       ) -> tuple[int, int]:
+    """The same optimum by every subset and every assignment, no DP."""
+    known = _durations(catalogue)
+    stations = station_catalogues(known, catalogues)
+    _check_window(window)
+    items = tuple(demand)
+    if not items:
+        raise ValueError("at least one booking is required")
+    for duration in items:
+        if not isinstance(duration, int) or isinstance(duration, bool):
+            raise ValueError("durations must be integers")
+        if duration not in known:
+            raise ValueError(f"duration {duration} is not in the catalogue "
+                             f"{list(known)}")
+    compat = _compat(items, stations)
+    count = len(items)
+    best = (0, 0)
+    for size in range(1, count + 1):
+        for chosen in combinations(range(count), size):
+            choices = [(-1,) + tuple(
+                station for station in range(len(stations))
+                if compat[index][station]) for index in chosen]
+            for assignment in product(*choices):
+                loads = [0] * len(stations)
+                valid = True
+                for index, station in zip(chosen, assignment):
+                    if station < 0:
+                        continue
+                    loads[station] += items[index] + transition
+                    if loads[station] > window:
+                        valid = False
+                        break
+                if not valid:
+                    continue
+                minutes = sum(items[index] + transition
+                              for index, station in zip(chosen, assignment)
+                              if station >= 0)
+                jobs = sum(1 for station in assignment if station >= 0)
+                if (minutes, jobs) > best:
+                    best = (minutes, jobs)
+    return best
+
+
+def first_fit(catalogue: tuple[int, ...] | list[int], transition: int,
+              catalogues: tuple[tuple[int, ...], ...]
+              | list[tuple[int, ...]],
+              window: int,
+              demand: tuple[int, ...] | list[int]) -> HeteroFirstFit:
+    """First compatible station with room, in catalogue order; never look ahead."""
+    known = _durations(catalogue)
+    stations = station_catalogues(known, catalogues)
+    _check_window(window)
+    items = tuple(demand)
+    if not items:
+        raise ValueError("at least one booking is required")
+    loads = [0] * len(stations)
+    assigned = []
+    minutes = 0
+    jobs = 0
+    for duration in items:
+        if not isinstance(duration, int) or isinstance(duration, bool):
+            raise ValueError("durations must be integers")
+        if duration not in known:
+            raise ValueError(f"duration {duration} is not in the catalogue "
+                             f"{list(known)}")
+        item = duration + transition
+        for station, load in enumerate(loads):
+            if duration in stations[station] and load + item <= window:
+                loads[station] += item
+                assigned.append(station)
+                minutes += item
+                jobs += 1
+                break
+        else:
+            assigned.append(-1)
+    return HeteroFirstFit(minutes, jobs, tuple(assigned), tuple(loads))
+
+
+@dataclass(frozen=True)
+class HeteroSchedule:
+    """An exact appointment schedule on labelled stations."""
+
+    minutes: int
+    jobs: int
+    mask: int
+    stations: tuple[int, ...]
+    starts: tuple[int, ...]
+    ends: tuple[int, ...]
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "minutos_ciclo": self.minutes,
+            "citas": self.jobs,
+            "mascara": self.mask,
+            "estaciones": list(self.stations),
+            "inicios": list(self.starts),
+            "fines": list(self.ends),
+        }
+
+
+def _schedule_checks(catalogue: tuple[int, ...], transition: int,
+                     catalogues: tuple[tuple[int, ...], ...], window: int,
+                     demand: tuple[int, ...], windows, release) -> None:
+    if len(demand) != len(windows):
+        raise ValueError(f"{len(demand)} bookings but {len(windows)} windows")
+    for index, (duration, appointment) in enumerate(zip(demand, windows)):
+        if not isinstance(duration, int) or isinstance(duration, bool):
+            raise ValueError("durations must be integers")
+        if duration not in catalogue:
+            raise ValueError(f"duration {duration} is not in the catalogue "
+                             f"{list(catalogue)}")
+        if (not isinstance(appointment, (tuple, list))
+                or len(appointment) != 2):
+            raise ValueError(f"a window is an (a, b) pair, got {appointment!r}")
+        a, b = appointment
+        for value in (a, b):
+            if not isinstance(value, int) or isinstance(value, bool):
+                raise ValueError("appointment bounds must be integers")
+        if a < 0:
+            raise ValueError(f"an appointment cannot start before 0, got {a}")
+        if a > b:
+            raise ValueError(f"an appointment needs a <= b, got {a} > {b}")
+        if b + duration + transition > window:
+            raise ValueError(
+                f"the appointment [{a}, {b}] of a {duration}-minute booking "
+                f"does not fit in a {window}-minute window")
+    for station, value in enumerate(release):
+        if not isinstance(value, int) or isinstance(value, bool):
+            raise ValueError("release times must be integers")
+        if value < 0 or value > window:
+            raise ValueError(f"release time {value} is outside [0, {window}]")
+
+
+def _schedule(demand: tuple[int, ...], transition: int,
+              catalogues: tuple[tuple[int, ...], ...], capacity: int,
+              windows: tuple[tuple[int, int], ...],
+              release: tuple[int, ...]) -> HeteroSchedule:
+    """Pareto DP over ``(served mask, station end times)`` with reconstruction."""
+    count = len(demand)
+    compat = _compat(demand, catalogues)
+    items = tuple(duration + transition for duration in demand)
+    weight = [0] * (1 << count)
+    for mask in range(1, 1 << count):
+        low = mask & -mask
+        index = low.bit_length() - 1
+        weight[mask] = weight[mask ^ low] + items[index]
+    fronts: dict[int, list[tuple[int, ...]]] = {0: [release]}
+    origin: dict[tuple[int, tuple[int, ...]],
+                 tuple[int, tuple[int, ...], int, int, int]] = {}
+    for mask in range(1 << count):
+        if mask not in fronts:
+            continue
+        for ends in fronts[mask]:
+            for index in range(count):
+                if mask >> index & 1:
+                    continue
+                cycle = items[index]
+                a, b = windows[index]
+                for station in range(len(catalogues)):
+                    if not compat[index][station]:
+                        continue
+                    start = max(a, ends[station], release[station])
+                    if start > b or start + cycle > capacity:
+                        continue
+                    nxt = tuple(start + cycle if k == station else value
+                                for k, value in enumerate(ends))
+                    target = fronts.setdefault(mask | 1 << index, [])
+                    if any(all(old[k] <= nxt[k]
+                               for k in range(len(catalogues)))
+                           for old in target):
+                        continue
+                    target[:] = [
+                        old for old in target
+                        if not all(nxt[k] <= old[k]
+                                   for k in range(len(catalogues)))]
+                    target.append(nxt)
+                    state = (mask | 1 << index, nxt)
+                    step = (mask, ends, station, index, start)
+                    if state not in origin or step < origin[state]:
+                        origin[state] = step
+    best_mask = 0
+    best_key = (0, 0)
+    for mask in sorted(fronts):
+        candidate = (weight[mask], bin(mask).count("1"))
+        if candidate > best_key:
+            best_key = candidate
+            best_mask = mask
+    final_ends = min(fronts[best_mask])
+    ends = final_ends
+    starts = [-1] * count
+    stations = [-1] * count
+    mask = best_mask
+    while mask:
+        previous_mask, previous_ends, station, index, start = origin[(mask, ends)]
+        starts[index] = start
+        stations[index] = station
+        mask, ends = previous_mask, previous_ends
+    return HeteroSchedule(best_key[0], best_key[1], best_mask, tuple(stations),
+                          tuple(starts), final_ends)
+
+
+def hetero_schedule_optimum(catalogue: tuple[int, ...] | list[int],
+                            transition: int,
+                            catalogues: tuple[tuple[int, ...], ...]
+                            | list[tuple[int, ...]],
+                            window: int,
+                            demand: tuple[int, ...] | list[int],
+                            windows: tuple[tuple[int, int], ...]
+                            | list[tuple[int, int]],
+                            release: tuple[int, ...] | list[int] | None = None
+                            ) -> HeteroSchedule:
+    """Hard appointments on labelled stations; earliest start for a fixed order.
+
+    ``release[j]`` is the first minute station ``j`` is available, which is how a
+    cancellation enters the model.
+    """
+    known = _durations(catalogue)
+    stations = station_catalogues(known, catalogues)
+    _check_window(window)
+    if not isinstance(transition, int) or isinstance(transition, bool):
+        raise ValueError("transition must be an integer")
+    if transition < 0:
+        raise ValueError(f"transition must be non-negative, got {transition}")
+    items = tuple(demand)
+    if not items:
+        raise ValueError("at least one booking is required")
+    pairs = tuple(tuple(pair) for pair in windows)
+    if release is None:
+        release = (0,) * len(stations)
+    checked_release = tuple(release)
+    if len(checked_release) != len(stations):
+        raise ValueError(f"{len(checked_release)} release times but "
+                         f"{len(stations)} stations")
+    _schedule_checks(known, transition, stations, window, items, pairs,
+                     checked_release)
+    return _schedule(items, transition, stations, window, pairs,
+                     checked_release)
+
+
+def hetero_schedule_oracle(catalogue: tuple[int, ...] | list[int],
+                           transition: int,
+                           catalogues: tuple[tuple[int, ...], ...]
+                           | list[tuple[int, ...]],
+                           window: int,
+                           demand: tuple[int, ...] | list[int],
+                           windows: tuple[tuple[int, int], ...]
+                           | list[tuple[int, int]],
+                           release: tuple[int, ...] | list[int] | None = None
+                           ) -> tuple[int, int]:
+    """The same optimum by every subset, order and room assignment, no DP.
+
+    A global permutation covers every per-station order, and a station choice
+    per booking labels the rooms; the earliest start for a fixed order is
+    optimal, so the enumeration is exact.
+    """
+    known = _durations(catalogue)
+    stations = station_catalogues(known, catalogues)
+    _check_window(window)
+    items = tuple(demand)
+    pairs = tuple(tuple(pair) for pair in windows)
+    if release is None:
+        release = (0,) * len(stations)
+    checked_release = tuple(release)
+    if len(checked_release) != len(stations):
+        raise ValueError(f"{len(checked_release)} release times but "
+                         f"{len(stations)} stations")
+    _schedule_checks(known, transition, stations, window, items, pairs,
+                     checked_release)
+    compat = _compat(items, stations)
+    cycles_of = tuple(duration + transition for duration in items)
+    count = len(items)
+    best = (0, 0)
+    for size in range(1, count + 1):
+        for chosen in combinations(range(count), size):
+            for order in permutations(chosen):
+                for assignment in product(range(len(stations)),
+                                          repeat=size):
+                    ends = list(checked_release)
+                    total = 0
+                    jobs = 0
+                    for index, station in zip(order, assignment):
+                        if not compat[index][station]:
+                            break
+                        a, b = pairs[index]
+                        start = max(a, ends[station])
+                        if start > b or start + cycles_of[index] > window:
+                            break
+                        ends[station] = start + cycles_of[index]
+                        total += cycles_of[index]
+                        jobs += 1
+                    else:
+                        if (total, jobs) > best:
+                            best = (total, jobs)
+    return best
+
+
+def _gaps(fixed: tuple[tuple[int, int], ...], release: int,
+          capacity: int) -> tuple[tuple[int, int], ...]:
+    """Free intervals in ``[release, capacity]`` after the fixed appointments."""
+    gaps = []
+    cursor = release
+    for start, end in sorted(fixed):
+        if end <= cursor:
+            continue
+        if start > cursor:
+            gaps.append((cursor, min(start, capacity)))
+        cursor = max(cursor, end)
+        if cursor >= capacity:
+            break
+    if cursor < capacity:
+        gaps.append((cursor, capacity))
+    return tuple((a, b) for a, b in gaps if a < b)
+
+
+def _extras_in_gaps(optional: tuple[int, ...], items: tuple[int, ...],
+                    windows: tuple[tuple[int, int], ...],
+                    compatible: tuple[bool, ...], capacity: int,
+                    gaps: tuple[tuple[int, int], ...]) -> tuple[int, int]:
+    """Best optional subset schedulable inside the free gaps, exactly.
+
+    The station is one machine: inside each gap the order is free, and a booking
+    may go to any later gap.  A small DP over ``(used mask, gap, clock)`` keeps
+    the optimum.
+    """
+    memo: dict[tuple[int, int, int], tuple[int, int]] = {}
+    count = len(optional)
+
+    def best(mask: int, gap: int, clock: int) -> tuple[int, int]:
+        if gap == len(gaps):
+            return (0, 0)
+        key = (mask, gap, clock)
+        if key in memo:
+            return memo[key]
+        start_gap, end_gap = gaps[gap]
+        chosen = best(mask, gap + 1,
+                      gaps[gap + 1][0] if gap + 1 < len(gaps) else capacity)
+        for index in optional:
+            if mask >> index & 1 or not compatible[index]:
+                continue
+            a, b = windows[index]
+            start = max(a, clock, start_gap)
+            if start > b or start + items[index] > end_gap:
+                continue
+            rest = best(mask | 1 << index, gap, start + items[index])
+            candidate = (rest[0] + items[index], rest[1] + 1)
+            if candidate > chosen:
+                chosen = candidate
+        memo[key] = chosen
+        return chosen
+
+    return best(0, 0, gaps[0][0] if gaps else capacity)
+
+
+@dataclass(frozen=True)
+class RelocationRescue:
+    """What re-optimizing after a cancellation recovers over a frozen plan."""
+
+    cancelled: int
+    at: int
+    before: int
+    frozen: int
+    relocated: int
+    plan: "HeteroSchedule"
+
+    @property
+    def rescue(self) -> int:
+        return self.relocated - self.frozen
+
+    @property
+    def fraction(self) -> Fraction:
+        if not self.relocated:
+            return Fraction(0, 1)
+        return Fraction(self.rescue, self.relocated)
+
+    @property
+    def verdict(self) -> str:
+        return "REUBICACION_RECUPERA" if self.rescue else "SIN_RESCATE"
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "cita": self.cancelled,
+            "en": self.at,
+            "antes": self.before,
+            "congelado": self.frozen,
+            "reubicado": self.relocated,
+            "rescate": self.rescue,
+            "fraccion_rescate": _fraction_text(self.fraction),
+            "veredicto": self.verdict,
+        }
+
+
+def relocation_rescue(catalogue: tuple[int, ...] | list[int],
+                      transition: int,
+                      catalogues: tuple[tuple[int, ...], ...]
+                      | list[tuple[int, ...]],
+                      window: int,
+                      demand: tuple[int, ...] | list[int],
+                      windows: tuple[tuple[int, int], ...]
+                      | list[tuple[int, int]],
+                      cancelled: int, at: int) -> RelocationRescue:
+    """Cancel one booking at ``at`` and compare a frozen plan with relocation."""
+    known = _durations(catalogue)
+    stations = station_catalogues(known, catalogues)
+    _check_window(window)
+    items = tuple(demand)
+    pairs = tuple(tuple(pair) for pair in windows)
+    if not isinstance(cancelled, int) or isinstance(cancelled, bool):
+        raise ValueError("the cancelled booking must be an index")
+    if cancelled < 0 or cancelled >= len(items):
+        raise ValueError(f"cancelled booking {cancelled} is outside "
+                         f"0..{len(items) - 1}")
+    if not isinstance(at, int) or isinstance(at, bool):
+        raise ValueError("the cancellation time must be an integer")
+    if at < 0 or at > window:
+        raise ValueError(f"the cancellation time must be in [0, {window}], "
+                         f"got {at}")
+    plan = _schedule(items, transition, stations, window, pairs,
+                     (0,) * len(stations))
+    if not plan.mask >> cancelled & 1:
+        raise ValueError("the cancelled booking is not served by the optimum, "
+                         "so cancelling it frees nothing")
+    station = plan.stations[cancelled]
+    cycles_of = tuple(duration + transition for duration in items)
+    fixed = []
+    for other in range(len(items)):
+        if other == cancelled or not plan.mask >> other & 1:
+            continue
+        # Only the appointments on the cancelled station occupy its gaps; a
+        # booking on another room says nothing about this room's horizon.
+        if plan.stations[other] != station:
+            continue
+        start = plan.starts[other]
+        fixed.append((start, start + cycles_of[other]))
+    dropped = tuple(index for index in range(len(items))
+                    if index != cancelled and not plan.mask >> index & 1)
+    gaps = _gaps(tuple(fixed), at, window)
+    compatible = tuple(duration in stations[station] for duration in items)
+    added, _ = _extras_in_gaps(dropped, cycles_of, pairs, compatible, window,
+                               gaps) if dropped and gaps else (0, 0)
+    frozen = plan.minutes - cycles_of[cancelled] + added
+    remaining = tuple(index for index in range(len(items)) if index != cancelled)
+    # The relocated side is the optimum of what is still on the desk with every
+    # station free: the surviving plan is feasible there, so rescue >= 0.
+    relocated = _schedule(tuple(items[index] for index in remaining), transition,
+                          stations, window,
+                          tuple(pairs[index] for index in remaining),
+                          (0,) * len(stations))
+    return RelocationRescue(cancelled, at, plan.minutes, frozen,
+                            relocated.minutes, relocated)
+
+
+@dataclass(frozen=True)
+class HeteroCensus:
+    """One demand on one set of stations: optimum, first-fit, appointments."""
+
+    catalogue: tuple[int, ...]
+    transition: int
+    catalogues: tuple[tuple[int, ...], ...]
+    window: int
+    demand: tuple[int, ...]
+    windows: tuple[tuple[int, int], ...]
+    optimum: HeteroPacking
+    myopic: HeteroFirstFit
+    scheduled: HeteroSchedule
+    oracle: bool
+    discrepancies: int
+
+    @property
+    def loss(self) -> int:
+        return self.optimum.minutes - self.myopic.minutes
+
+    @property
+    def loss_fraction(self) -> Fraction:
+        if not self.optimum.minutes:
+            return Fraction(0, 1)
+        return Fraction(self.loss, self.optimum.minutes)
+
+    @property
+    def window_loss(self) -> int:
+        return self.optimum.minutes - self.scheduled.minutes
+
+    @property
+    def window_loss_fraction(self) -> Fraction:
+        if not self.optimum.minutes:
+            return Fraction(0, 1)
+        return Fraction(self.window_loss, self.optimum.minutes)
+
+    @property
+    def verdict(self) -> str:
+        if self.loss:
+            return "ASIGNACION_RESTRINGE"
+        if self.window_loss:
+            return "VENTANAS_RESTRINGEN"
+        return "CAPACIDAD_COMPATIBLE"
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "catalogo": list(self.catalogue),
+            "transicion": self.transition,
+            "estaciones": [list(station) for station in self.catalogues],
+            "ventana": self.window,
+            "citas": [[duration, a, b]
+                      for duration, (a, b) in zip(self.demand, self.windows)],
+            "optimo": self.optimum.as_dict(),
+            "miope": self.myopic.as_dict(),
+            "agenda": self.scheduled.as_dict(),
+            "perdida_asignacion": self.loss,
+            "fraccion_perdida_asignacion": _fraction_text(self.loss_fraction),
+            "perdida_ventanas": self.window_loss,
+            "fraccion_perdida_ventanas": _fraction_text(
+                self.window_loss_fraction),
+            "verificado_contra_oraculo": self.oracle,
+            "discrepancias": self.discrepancies,
+            "veredicto": self.verdict,
+        }
+
+
+def hetero_census(catalogue: tuple[int, ...] | list[int], transition: int,
+                  catalogues: tuple[tuple[int, ...], ...]
+                  | list[tuple[int, ...]],
+                  window: int, demand: tuple[int, ...] | list[int],
+                  windows: tuple[tuple[int, int], ...]
+                  | list[tuple[int, int]],
+                  oracle: bool | None = None) -> HeteroCensus:
+    """One demand, one station set, exact optimum against first-fit and oracle."""
+    known = _durations(catalogue)
+    stations = station_catalogues(known, catalogues)
+    _check_window(window)
+    items = tuple(sorted(demand))
+    pairs = tuple(tuple(pair) for pair in windows)
+    if len(items) != len(pairs):
+        raise ValueError(f"{len(items)} bookings but {len(pairs)} windows")
+    _schedule_checks(known, transition, stations, window, items, pairs,
+                     (0,) * len(stations))
+    optimum = _pack_optimum(items, transition, stations, window)
+    myopic = first_fit(known, transition, stations, window, items)
+    scheduled = _schedule(items, transition, stations, window, pairs,
+                          (0,) * len(stations))
+    if oracle is None:
+        oracle = len(items) <= 4
+    discrepancies = 0
+    if oracle:
+        if hetero_pack_oracle(known, transition, stations, window,
+                              items) != (optimum.minutes, optimum.jobs):
+            discrepancies += 1
+        if hetero_schedule_oracle(known, transition, stations, window, items,
+                                  pairs) != (scheduled.minutes,
+                                             scheduled.jobs):
+            discrepancies += 1
+    if myopic.minutes > optimum.minutes:
+        discrepancies += 1
+    if scheduled.minutes > optimum.minutes:
+        discrepancies += 1
+    return HeteroCensus(tuple(known), transition, stations, window, items, pairs,
+                        optimum, myopic, scheduled, oracle, discrepancies)
+
+
+@dataclass(frozen=True)
+class HeteroAdjudication:
+    """A census of demands, windows and station profiles."""
+
+    catalogue: tuple[int, ...]
+    transition: int
+    profiles: tuple[tuple[tuple[int, ...], ...], ...]
+    first: int
+    last: int
+    step: int
+    max_items: int
+    cases: int
+    loss_cases: int
+    oracle_cases: int
+    discrepancies: int
+    lost_minutes: int
+    requested_minutes: int
+    best_loss: tuple[tuple[int, ...], tuple[tuple[int, ...], ...], int, int]
+    minimal_witness: tuple[tuple[int, ...], tuple[tuple[int, ...], ...], int,
+                           int]
+
+    @property
+    def fraction(self) -> Fraction:
+        if not self.requested_minutes:
+            return Fraction(0, 1)
+        return Fraction(self.lost_minutes, self.requested_minutes)
+
+    @property
+    def verdict(self) -> str:
+        if self.cases and not self.discrepancies and self.loss_cases:
+            return "CONFIRMADA"
+        return "REFUTADA"
+
+    def as_dict(self) -> dict[str, object]:
+        def witness(item) -> dict[str, object]:
+            demand, profile, window, loss = item
+            return {
+                "citas": list(demand),
+                "estaciones": [list(station) for station in profile],
+                "ventana": window,
+                "perdida": loss,
+            }
+
+        return {
+            "catalogo": list(self.catalogue),
+            "transicion": self.transition,
+            "perfiles": [[list(station) for station in profile]
+                         for profile in self.profiles],
+            "ventanas": [self.first, self.last, self.step],
+            "citas_maximas": self.max_items,
+            "casos": self.cases,
+            "casos_con_perdida": self.loss_cases,
+            "casos_contra_oraculo": self.oracle_cases,
+            "discrepancias_contra_oraculo_exacto": self.discrepancies,
+            "minutos_perdidos": self.lost_minutes,
+            "minutos_pedidos": self.requested_minutes,
+            "fraccion_perdida_global": _fraction_text(self.fraction),
+            "testigo_minimo": witness(self.minimal_witness),
+            "mejor_perdida": witness(self.best_loss),
+            "veredicto": self.verdict,
+        }
+
+
+def hetero_sweep(catalogue: tuple[int, ...] | list[int], transition: int,
+                 profiles: tuple[tuple[tuple[int, ...], ...], ...]
+                 | list[tuple[tuple[int, ...], ...]],
+                 first: int, last: int, step: int = 30,
+                 max_items: int = 5,
+                 oracle_items: int = 4) -> HeteroAdjudication:
+    """Every multiset of the catalogue on every station profile, window by window.
+
+    The demand is taken in ascending catalogue order, which is the order the
+    myopic first-fit policy reads it in; the optimum does not care about order.
+    """
+    known = _durations(catalogue)
+    checked = tuple(station_catalogues(known, profile)
+                    for profile in profiles)
+    if not checked:
+        raise ValueError("at least one station profile is required")
+    _check_positive(step, "step")
+    _check_positive(max_items, "max_items")
+    if first < 0 or last < first:
+        raise ValueError(f"bad window range {first}..{last}")
+    demands = [tuple(item) for size in range(1, max_items + 1)
+               for item in combinations_with_replacement(known, size)]
+    cases = 0
+    loss_cases = 0
+    oracle_cases = 0
+    discrepancies = 0
+    lost_minutes = 0
+    requested_minutes = 0
+    best_key = (-1, 0)
+    best_loss = ((), checked[0], 0, 0)
+    minimal_key = (10 ** 9, 0)
+    minimal_witness = ((), checked[0], 0, 0)
+    for window in range(first, last + 1, step):
+        for profile in checked:
+            for demand in demands:
+                optimum = _pack_optimum(demand, transition, profile, window)
+                myopic = first_fit(known, transition, profile, window, demand)
+                cases += 1
+                if myopic.minutes > optimum.minutes:
+                    discrepancies += 1
+                oracle = len(demand) <= oracle_items
+                if oracle:
+                    oracle_cases += 1
+                    if hetero_pack_oracle(
+                            known, transition, profile, window,
+                            demand) != (optimum.minutes, optimum.jobs):
+                        discrepancies += 1
+                if optimum.minutes > myopic.minutes:
+                    loss = optimum.minutes - myopic.minutes
+                    loss_cases += 1
+                    lost_minutes += loss
+                    requested_minutes += sum(d + transition for d in demand)
+                    if (loss, -len(demand)) > best_key:
+                        best_key = (loss, -len(demand))
+                        best_loss = (demand, profile, window, loss)
+                    key = (len(demand), -loss)
+                    if key < minimal_key:
+                        minimal_key = key
+                        minimal_witness = (demand, profile, window, loss)
+    return HeteroAdjudication(tuple(known), transition, checked, first, last,
+                              step, max_items, cases, loss_cases, oracle_cases,
+                              discrepancies, lost_minutes, requested_minutes,
+                              best_loss, minimal_witness)
+
+
+@dataclass(frozen=True)
+class RelocationAdjudication:
+    """How often re-optimizing after a cancellation beats the frozen plan."""
+
+    catalogue: tuple[int, ...]
+    transition: int
+    profiles: tuple[tuple[tuple[int, ...], ...], ...]
+    first: int
+    last: int
+    step: int
+    max_items: int
+    at: int
+    cases: int
+    cancellations: int
+    rescue_cases: int
+    discrepancies: int
+    rescue_minutes: int
+    relocated_minutes: int
+    best_rescue: tuple[tuple[int, ...], tuple[tuple[int, ...], ...], int, int,
+                       int, int, int, int]
+    minimal_witness: tuple[tuple[int, ...], tuple[tuple[int, ...], ...], int,
+                           int, int, int, int, int]
+
+    @property
+    def fraction(self) -> Fraction:
+        if not self.relocated_minutes:
+            return Fraction(0, 1)
+        return Fraction(self.rescue_minutes, self.relocated_minutes)
+
+    @property
+    def verdict(self) -> str:
+        if self.cases and self.rescue_cases and not self.discrepancies:
+            return "CONFIRMADA"
+        return "REFUTADA"
+
+    def as_dict(self) -> dict[str, object]:
+        def witness(item) -> dict[str, object]:
+            demand, profile, window, index, before, frozen, relocated, rescue = item
+            return {
+                "citas": list(demand),
+                "estaciones": [list(station) for station in profile],
+                "ventana": window,
+                "cancelada": index,
+                "antes": before,
+                "congelado": frozen,
+                "reubicado": relocated,
+                "rescate": rescue,
+                "fraccion_rescate": _fraction_text(
+                    Fraction(rescue, relocated) if relocated
+                    else Fraction(0, 1)),
+            }
+
+        return {
+            "catalogo": list(self.catalogue),
+            "transicion": self.transition,
+            "perfiles": [[list(station) for station in profile]
+                         for profile in self.profiles],
+            "ventanas": [self.first, self.last, self.step],
+            "citas_maximas": self.max_items,
+            "cancelacion_en": self.at,
+            "casos": self.cases,
+            "cancelaciones": self.cancellations,
+            "casos_con_rescate": self.rescue_cases,
+            "discrepancias": self.discrepancies,
+            "minutos_rescatados": self.rescue_minutes,
+            "minutos_reubicados": self.relocated_minutes,
+            "fraccion_rescate_global": _fraction_text(self.fraction),
+            "mejor_rescate": witness(self.best_rescue),
+            "testigo_minimo": witness(self.minimal_witness),
+            "veredicto": self.verdict,
+        }
+
+
+def relocation_sweep(catalogue: tuple[int, ...] | list[int], transition: int,
+                     profiles: tuple[tuple[tuple[int, ...], ...], ...]
+                     | list[tuple[tuple[int, ...], ...]],
+                     first: int, last: int, step: int = 30,
+                     max_items: int = 4, at: int = 0
+                     ) -> RelocationAdjudication:
+    """Cancel every served booking at ``at`` and score the frozen vs. new plan.
+
+    The appointments are the loosest the window allows, one per booking, so the
+    only restriction being measured is the station catalogue and the order the
+    printed plan froze.  A cancellation that frees a room is worth nothing if
+    the surviving appointments leave gaps shorter than the waiting services;
+    re-optimizing may move them and recover the difference.
+    """
+    known = _durations(catalogue)
+    checked = tuple(station_catalogues(known, profile)
+                    for profile in profiles)
+    if not checked:
+        raise ValueError("at least one station profile is required")
+    _check_positive(step, "step")
+    _check_positive(max_items, "max_items")
+    if first < 0 or last < first:
+        raise ValueError(f"bad window range {first}..{last}")
+    if not isinstance(at, int) or isinstance(at, bool) or at < 0:
+        raise ValueError("the cancellation time must be a non-negative integer")
+    demands = [tuple(item) for size in range(1, max_items + 1)
+               for item in combinations_with_replacement(known, size)]
+    cases = 0
+    cancellations = 0
+    rescue_cases = 0
+    discrepancies = 0
+    rescue_minutes = 0
+    relocated_minutes = 0
+    best_key = (-1, 0)
+    best = ((), checked[0], 0, 0, 0, 0, 0, 0)
+    minimal_key = (10 ** 9, 0)
+    minimal = ((), checked[0], 0, 0, 0, 0, 0, 0)
+    for window in range(first, last + 1, step):
+        if at > window:
+            raise ValueError(f"the cancellation time {at} is outside the "
+                             f"{window}-minute window")
+        for profile in checked:
+            for demand in demands:
+                pairs = tuple((0, window - duration - transition)
+                              for duration in demand)
+                plan = _schedule(demand, transition, profile, window, pairs,
+                                 (0,) * len(profile))
+                cases += 1
+                for index in range(len(demand)):
+                    if not plan.mask >> index & 1:
+                        continue
+                    result = relocation_rescue(
+                        known, transition, profile, window, demand, pairs,
+                        index, at)
+                    cancellations += 1
+                    relocated_minutes += result.relocated
+                    if result.frozen > result.relocated:
+                        discrepancies += 1
+                    if result.relocated > result.before:
+                        discrepancies += 1
+                    if result.rescue > 0:
+                        rescue_cases += 1
+                        rescue_minutes += result.rescue
+                        item = (demand, profile, window, index,
+                                result.before, result.frozen,
+                                result.relocated, result.rescue)
+                        if (result.rescue, -len(demand)) > best_key:
+                            best_key = (result.rescue, -len(demand))
+                            best = item
+                        key = (len(demand), -result.rescue)
+                        if key < minimal_key:
+                            minimal_key = key
+                            minimal = item
+    return RelocationAdjudication(tuple(known), transition, checked, first, last,
+                                  step, max_items, at, cases, cancellations,
+                                  rescue_cases, discrepancies, rescue_minutes,
+                                  relocated_minutes, best, minimal)
+
+
+def load_case(path: str) -> dict[str, object]:
+    """Read a neutral JSON case from a file; see :func:`case_from_data`."""
+    with open(path, encoding="utf-8") as handle:
+        data = json.load(handle)
+    return case_from_data(data)
+
+
+def case_from_data(data: dict[str, object]) -> dict[str, object]:
+    """Validate a neutral JSON case: model, bookings and a cancellation.
+
+    The data is never code: no price, no prospect name, no path is read back
+    into the receipt.  Homogeneous stations are accepted either as a count or
+    as a list of equal catalogues.
+    """
+    if not isinstance(data, dict):
+        raise ValueError("a case is a JSON object")
+    name = data.get("rotulo", "diagnostico")
+    if not isinstance(name, str):
+        raise ValueError("rotulo must be a string")
+    catalogue = _durations(data.get("catalogo", ()))
+    transition = data.get("transicion", 0)
+    if not isinstance(transition, int) or isinstance(transition, bool):
+        raise ValueError("transicion must be an integer")
+    if transition < 0:
+        raise ValueError("transicion must be non-negative")
+    window = data.get("ventana")
+    if not isinstance(window, int) or isinstance(window, bool):
+        raise ValueError("ventana must be an integer")
+    _check_window(window)
+    raw_stations = data.get("estaciones")
+    stations = []
+    if isinstance(raw_stations, int) and not isinstance(raw_stations, bool):
+        if raw_stations < 1:
+            raise ValueError("estaciones must be positive")
+        for index in range(raw_stations):
+            stations.append((f"estacion_{index + 1}", catalogue))
+    elif isinstance(raw_stations, (tuple, list)) and raw_stations:
+        for index, station in enumerate(raw_stations):
+            if isinstance(station, dict):
+                label = station.get("nombre", f"estacion_{index + 1}")
+                services = station.get("catalogo", catalogue)
+            else:
+                label = f"estacion_{index + 1}"
+                services = station
+            if not isinstance(label, str):
+                raise ValueError("station names must be strings")
+            stations.append((label, _durations(services)))
+    elif raw_stations is None:
+        stations.append(("estacion_1", catalogue))
+    else:
+        raise ValueError("estaciones must be a count or a list")
+    trips = data.get("citas")
+    demand = []
+    windows = []
+    if trips is None:
+        raw_demand = data.get("demanda", ())
+        raw_windows = data.get("ventanas", ())
+        if len(raw_demand) != len(raw_windows):
+            raise ValueError(f"{len(raw_demand)} bookings but "
+                             f"{len(raw_windows)} windows")
+        demand = list(raw_demand)
+        windows = [tuple(pair) for pair in raw_windows]
+    else:
+        for trip in trips:
+            if isinstance(trip, (tuple, list)) and len(trip) == 3:
+                demand.append(trip[0])
+                windows.append((trip[1], trip[2]))
+            elif isinstance(trip, dict):
+                demand.append(trip.get("duracion"))
+                windows.append((trip.get("desde"), trip.get("hasta")))
+            else:
+                raise ValueError(f"a booking is [duration, a, b], got {trip!r}")
+    cancelled = None
+    at = 0
+    cancel = data.get("cancelacion")
+    if cancel is not None:
+        if not isinstance(cancel, dict):
+            raise ValueError("cancelacion must be an object")
+        at = cancel.get("en")
+        if not isinstance(at, int) or isinstance(at, bool):
+            raise ValueError("cancelacion.en must be an integer")
+        if "cita" in cancel:
+            cancelled = cancel["cita"]
+            if not isinstance(cancelled, int) or isinstance(cancelled, bool):
+                raise ValueError("cancelacion.cita must be an index")
+    labels = tuple(label for label, _ in stations)
+    services = tuple(services for _, services in stations)
+    return {
+        "rotulo": name,
+        "catalogo": catalogue,
+        "transicion": transition,
+        "ventana": window,
+        "estaciones": labels,
+        "catalogos": services,
+        "demanda": tuple(demand),
+        "ventanas": tuple(windows),
+        "cancelada": cancelled,
+        "cancelacion_en": at,
+    }
+
+
+def _sorted_trips(bookings) -> tuple[tuple[int, int, int], ...]:
+    trips = []
+    for trip in bookings:
+        if not isinstance(trip, (tuple, list)) or len(trip) != 3:
+            raise ValueError(f"a booking is [duration, a, b], got {trip!r}")
+        trips.append(tuple(trip))
+    return tuple(sorted(trips))
+
+
+def _check_transition(transition: int) -> int:
+    if not isinstance(transition, int) or isinstance(transition, bool):
+        raise ValueError("transition must be an integer")
+    if transition < 0:
+        raise ValueError(f"transition must be non-negative, got {transition}")
+    return transition
+
+
+def _plan_entries(plan, trips: tuple[tuple[int, int, int], ...],
+                  stations: tuple[tuple[int, ...], ...], window: int,
+                  transition: int) -> tuple[tuple[int, int, int, int, int], ...]:
+    """Validate a printed plan entry by entry and refuse any overlap."""
+    if not isinstance(plan, (tuple, list)):
+        raise ValueError("plan must be a list of [duration, a, b, station, start]")
+    left = Counter(trips)
+    entries = []
+    for raw in plan:
+        if not isinstance(raw, (tuple, list)) or len(raw) != 5:
+            raise ValueError(f"a plan entry is [duration, a, b, station, start],"
+                             f" got {raw!r}")
+        duration, a, b, station, start = raw
+        for value in (duration, a, b, station, start):
+            if not isinstance(value, int) or isinstance(value, bool):
+                raise ValueError("plan fields must be integers")
+        triple = (duration, a, b)
+        if left[triple] <= 0:
+            raise ValueError(f"the plan serves {list(triple)}, which is not a "
+                             f"booking")
+        left[triple] -= 1
+        if station < 0 or station >= len(stations):
+            raise ValueError(f"station {station} is outside "
+                             f"0..{len(stations) - 1}")
+        if duration not in stations[station]:
+            raise ValueError(f"station {station} does not offer {duration} "
+                             f"minutes")
+        if start < a or start > b or start + duration + transition > window:
+            raise ValueError(
+                f"the plan starts a {duration}-minute booking at {start}, "
+                f"outside [{a}, {b}] or the {window}-minute window")
+        entries.append((duration, a, b, station, start))
+    by_station: dict[int, list[tuple[int, int]]] = {}
+    for duration, _, _, station, start in entries:
+        by_station.setdefault(station, []).append(
+            (start, start + duration + transition))
+    for station, spans in by_station.items():
+        spans.sort()
+        for (_, end), (next_start, _) in zip(spans, spans[1:]):
+            if next_start < end:
+                raise ValueError(f"two bookings overlap on station {station}")
+    return tuple(entries)
+
+
+def _default_plan(trips: tuple[tuple[int, int, int], ...], transition: int,
+                  stations: tuple[tuple[int, ...], ...], window: int
+                  ) -> tuple[tuple[int, int, int, int, int], ...]:
+    demand = tuple(duration for duration, _, _ in trips)
+    pairs = tuple((a, b) for _, a, b in trips)
+    plan = _schedule(demand, transition, stations, window, pairs,
+                     (0,) * len(stations))
+    return tuple((duration, a, b, plan.stations[index], plan.starts[index])
+                 for index, (duration, a, b) in enumerate(trips)
+                 if plan.mask >> index & 1)
+
+
+def _plan_order(entries: tuple[tuple[int, int, int, int, int], ...]
+                ) -> tuple[tuple[int, int, int, int, int], ...]:
+    return tuple(sorted(entries, key=lambda e: (e[4], e[3], e[0], e[1], e[2])))
+
+
+def _rest_after_cancellation(trips: tuple[tuple[int, int, int], ...],
+                             entries: tuple[tuple[int, int, int, int, int], ...],
+                             plan_index: int
+                             ) -> tuple[tuple[int, int, int, int, int],
+                                        tuple[tuple[int, int, int], ...],
+                                        tuple[tuple[int, int, int], ...]]:
+    if plan_index < 0 or plan_index >= len(entries):
+        raise ValueError("the cancellation points outside the printed plan")
+    entry = entries[plan_index]
+    target = (entry[0], entry[1], entry[2])
+    left = Counter(trips)
+    left[target] -= 1
+    if left[target] < 0:
+        raise ValueError("the cancelled booking is not served by the plan, so "
+                         "cancelling it frees nothing")
+    rest = []
+    for triple in trips:
+        if left[triple] > 0:
+            rest.append(triple)
+            left[triple] -= 1
+    survivors = Counter((other[0], other[1], other[2])
+                        for other in entries if other != entry)
+    dropped = []
+    for triple in rest:
+        if survivors[triple] > 0:
+            survivors[triple] -= 1
+        else:
+            dropped.append(triple)
+    return entry, tuple(rest), tuple(dropped)
+
+
+def hetero_receipt_from_case(catalogue: tuple[int, ...] | list[int],
+                             transition: int,
+                             catalogues: tuple[tuple[int, ...], ...]
+                             | list[tuple[int, ...]],
+                             window: int, bookings, name: str = "diagnostico",
+                             cancelled: int | None = None, at: int = 0,
+                             plan=None, labels=None) -> dict[str, object]:
+    """The self-contained heterogeneous receipt: stations, plan, losses, rescue.
+
+    The model is the catalogue, the turnover, one service list per station, the
+    window, the bookings and the printed plan (``duration, a, b, station,
+    start``), plus an optional cancellation.  Every other field is recomputed
+    from that model by :func:`verify_hetero_receipt_text` and by the standalone
+    verifier shipped with the package, so no derived number is trusted.
+    """
+    known = _durations(catalogue)
+    stations = station_catalogues(known, catalogues)
+    _check_window(window)
+    _check_transition(transition)
+    if not isinstance(name, str):
+        raise ValueError("name must be a string")
+    trips = _sorted_trips(bookings)
+    if not trips:
+        raise ValueError("at least one booking is required")
+    if labels is None:
+        labels = tuple(f"estacion_{index + 1}"
+                       for index in range(len(stations)))
+    labels = tuple(labels)
+    if len(labels) != len(stations):
+        raise ValueError(f"{len(labels)} station labels but {len(stations)} "
+                         f"stations")
+    if not all(isinstance(label, str) for label in labels):
+        raise ValueError("station labels must be strings")
+    demand = tuple(duration for duration, _, _ in trips)
+    pairs = tuple((a, b) for _, a, b in trips)
+    _schedule_checks(known, transition, stations, window, demand, pairs,
+                     (0,) * len(stations))
+    if cancelled is not None:
+        if not isinstance(cancelled, int) or isinstance(cancelled, bool):
+            raise ValueError("cancelled must be a booking index")
+        if cancelled < 0 or cancelled >= len(trips):
+            raise ValueError(f"cancelled booking {cancelled} is outside "
+                             f"0..{len(trips) - 1}")
+        if not isinstance(at, int) or isinstance(at, bool):
+            raise ValueError("the cancellation time must be an integer")
+        if at < 0 or at > window:
+            raise ValueError(f"the cancellation time must be in [0, {window}],"
+                             f" got {at}")
+    if plan is None:
+        entries = _default_plan(trips, transition, stations, window)
+    else:
+        entries = _plan_entries(plan, trips, stations, window, transition)
+    entries = _plan_order(entries)
+    plan_minutes = sum(duration + transition
+                       for duration, _, _, _, _ in entries)
+    packed = _pack_optimum(demand, transition, stations, window)
+    myopic = first_fit(known, transition, stations, window, demand)
+    product = sum(max_upto(window, apery(cycles(station, transition)))
+                  for station in stations)
+    assignment_loss = packed.minutes - myopic.minutes
+    window_loss = packed.minutes - plan_minutes
+    if assignment_loss:
+        verdict = "ASIGNACION_RESTRINGE"
+    elif window_loss:
+        verdict = "VENTANAS_RESTRINGEN"
+    else:
+        verdict = "CAPACIDAD_COMPATIBLE"
+    cancellation = None
+    plan_index = None
+    if cancelled is not None:
+        target = trips[cancelled]
+        plan_index = next((index for index, entry in enumerate(entries)
+                           if (entry[0], entry[1], entry[2]) == target), None)
+        if plan_index is None:
+            raise ValueError("the cancelled booking is not served by the plan, "
+                             "so cancelling it frees nothing")
+        entry, rest, dropped = _rest_after_cancellation(trips, entries,
+                                                        plan_index)
+        station = entry[3]
+        cycle = entry[0] + transition
+        fixed = tuple((other[4], other[4] + other[0] + transition)
+                      for other in entries
+                      if other != entry and other[3] == station)
+        gaps = _gaps(fixed, at, window)
+        dropped_cycles = tuple(duration + transition
+                               for duration, _, _ in dropped)
+        compatible = tuple(duration in stations[station]
+                           for duration, _, _ in dropped)
+        added = 0
+        if dropped and gaps:
+            added, _ = _extras_in_gaps(tuple(range(len(dropped))),
+                                       dropped_cycles,
+                                       tuple((a, b) for _, a, b in dropped),
+                                       compatible, window, gaps)
+        frozen = plan_minutes - cycle + added
+        relocated = _schedule(tuple(duration for duration, _, _ in rest),
+                              transition, stations, window,
+                              tuple((a, b) for _, a, b in rest),
+                              (0,) * len(stations))
+        rescue = relocated.minutes - frozen
+        if rescue < 0:
+            raise RuntimeError("relocation cannot be worse than the frozen plan")
+        cancellation = {
+            "cita": cancelled,
+            "en": at,
+            "congelado": frozen,
+            "reubicado": relocated.minutes,
+            "rescate": rescue,
+            "fraccion_rescate": _fraction_text(
+                Fraction(rescue, relocated.minutes) if relocated.minutes
+                else Fraction(0, 1)),
+            "veredicto": ("REUBICACION_RECUPERA" if rescue else "SIN_RESCATE"),
+        }
+    return {
+        "modelo": {
+            "rotulo": name,
+            "catalogo": list(known),
+            "transicion": transition,
+            "ventana": window,
+            "estaciones": [[label, list(services)]
+                           for label, services in zip(labels, stations)],
+            "citas": [[duration, a, b] for duration, a, b in trips],
+            "plan": [[duration, a, b, station, start]
+                     for duration, a, b, station, start in entries],
+            "cancelacion": None if cancelled is None
+            else {"cita": cancelled, "plan": plan_index, "en": at},
+        },
+        "solicitado": {
+            "citas": len(trips),
+            "minutos_servicio": sum(demand),
+            "minutos_ciclo": sum(duration + transition for duration in demand),
+        },
+        "cotas": {
+            "producto_divisible": {
+                "minutos": product,
+                "nota": "H_ELQ_3: si cada cita pudiera partirse y cada "
+                        "estación ofreciera el catálogo completo",
+            },
+            "empaquetado_exacto": {
+                "minutos": packed.minutes,
+                "citas": packed.jobs,
+                "nota": "H_ELQ_4: demanda indivisible, sin ventanas",
+            },
+            "miope_primero_encaja": {
+                "minutos": myopic.minutes,
+                "citas": myopic.jobs,
+                "nota": "la regla de mostrador: primera estación compatible "
+                        "con hueco",
+            },
+        },
+        "agenda": {
+            "minutos_ciclo": plan_minutes,
+            "citas": len(entries),
+        },
+        "ventanas": {
+            "minutos": plan_minutes,
+            "citas": len(entries),
+            "perdida_vs_empaquetado": window_loss,
+            "fraccion_perdida": _fraction_text(
+                Fraction(window_loss, packed.minutes) if packed.minutes
+                else Fraction(0, 1)),
+        },
+        "asignacion": {
+            "perdida": assignment_loss,
+            "fraccion_perdida": _fraction_text(
+                Fraction(assignment_loss, packed.minutes) if packed.minutes
+                else Fraction(0, 1)),
+        },
+        "cancelacion": cancellation,
+        "veredicto": verdict,
+        "hash_scope": "canonical JSON of this object without the sha256 field",
+    }
+
+
+def hetero_receipt_text(catalogue: tuple[int, ...] | list[int],
+                        transition: int,
+                        catalogues: tuple[tuple[int, ...], ...]
+                        | list[tuple[int, ...]],
+                        window: int, bookings, name: str = "diagnostico",
+                        cancelled: int | None = None, at: int = 0,
+                        plan=None, labels=None) -> str:
+    """One line: the receipt plus the digest of the receipt without the digest."""
+    payload = hetero_receipt_from_case(catalogue, transition, catalogues,
+                                       window, bookings, name, cancelled, at,
+                                       plan, labels)
+    payload["sha256"] = digest(payload)
+    return canonical(payload)
+
+
+def verify_hetero_receipt_text(text: str) -> int:
+    """Recompute the heterogeneous receipt from its own model; ``0`` iff it holds."""
+    try:
+        payload = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise AmbiguousReceipt(f"not JSON: {exc}") from exc
+    if not isinstance(payload, dict):
+        raise AmbiguousReceipt("a receipt is a JSON object")
+    claimed = payload.pop("sha256", None)
+    if not isinstance(claimed, str) or len(claimed) != 64:
+        raise AmbiguousReceipt("missing or malformed sha256")
+    model = payload.get("modelo")
+    if not isinstance(model, dict):
+        raise AmbiguousReceipt("missing modelo")
+    try:
+        catalogue = tuple(int(d) for d in model["catalogo"])
+        transition = int(model["transicion"])
+        window = int(model["ventana"])
+        stations = []
+        labels = []
+        for station in model["estaciones"]:
+            labels.append(station[0])
+            stations.append(tuple(int(d) for d in station[1]))
+        trips = tuple((int(trip[0]), int(trip[1]), int(trip[2]))
+                      for trip in model["citas"])
+        plan = tuple(tuple(int(value) for value in entry)
+                     for entry in model["plan"])
+        cancel = model.get("cancelacion")
+        cancelled = None
+        at = 0
+        if cancel is not None:
+            cancelled = int(cancel["cita"])
+            at = int(cancel["en"])
+        name = model["rotulo"]
+    except (KeyError, TypeError, ValueError, IndexError) as exc:
+        raise AmbiguousReceipt(f"modelo is not a catalogue, a window, a list of "
+                               f"stations and a plan: {exc}") from exc
+    if not isinstance(name, str):
+        raise AmbiguousReceipt("rotulo must be a string")
+    try:
+        expected = hetero_receipt_from_case(catalogue, transition, stations,
+                                            window, trips, name, cancelled, at,
+                                            plan, labels)
+    except ValueError as exc:
+        raise AmbiguousReceipt(f"modelo is not a valid case: {exc}") from exc
+    if payload != expected:
+        differing = sorted(
+            key for key in set(payload) | set(expected)
+            if payload.get(key) != expected.get(key))
+        raise AmbiguousReceipt(
+            "fields do not reproduce from the model: " + ", ".join(differing))
+    if digest(expected) != claimed:
+        raise AmbiguousReceipt("sha256 does not match the canonical receipt")
+    return 0
+
+
+# The standalone verifier is shipped as text so the receipt cannot accidentally
+# depend on the package: it is written next to the receipt and run with a plain
+# ``python3``.  Raw string: the code keeps a line-continuation backslash.
+_HETERO_VERIFIER_TEXT = r'''#!/usr/bin/env python3
+"""Verificador autonomo del recibo heterogeneo: stdlib puro, sin el paquete.
+Uso: python3 verificar_heterogeneo_autonomo.py recibo_heterogeneo.json
+Sale 0 si el recibo reproduce desde su modelo y su sha256; 1 si no.
+"""
+import json
+import sys
+from fractions import Fraction
+from hashlib import sha256
+from itertools import combinations, permutations, product
+
+
+def canon(value):
+    return json.dumps(value, sort_keys=True, separators=(",", ":"),
+                      ensure_ascii=True)
+
+
+def fraction_text(num, den):
+    value = Fraction(num, den) if den else Fraction(0, 1)
+    return f"{value.numerator}/{value.denominator}"
+
+
+def apery(lengths):
+    m = min(lengths)
+    dist = [None] * m
+    dist[0] = 0
+    todo = [0]
+    while todo:
+        r = min(todo, key=lambda residue: dist[residue])
+        todo.remove(r)
+        for length in lengths:
+            nxt = dist[r] + length
+            q = nxt % m
+            if dist[q] is None or nxt < dist[q]:
+                dist[q] = nxt
+                if q not in todo:
+                    todo.append(q)
+    return dist
+
+
+def max_upto(window, ap):
+    m = len(ap)
+    reachable = [window - ((window - r) % m) for r, w in enumerate(ap)
+                 if w is not None and window - ((window - r) % m) >= w]
+    return max([0] + reachable)
+
+
+def pack_optimum(services, stations, capacity, tau):
+    best = [(0, 0)]
+    loads = [0] * len(stations)
+
+    def place(index, total, jobs):
+        if (total, jobs) > best[0]:
+            best[0] = (total, jobs)
+        if index == len(services):
+            return
+        place(index + 1, total, jobs)
+        duration = services[index]
+        for station, offered in enumerate(stations):
+            cycle = duration + tau
+            if duration in offered and loads[station] + cycle <= capacity:
+                loads[station] += cycle
+                place(index + 1, total + cycle, jobs + 1)
+                loads[station] -= cycle
+
+    place(0, 0, 0)
+    return best[0]
+
+
+def first_fit(trips, stations, capacity, tau):
+    loads = [0] * len(stations)
+    minutes = 0
+    jobs = 0
+    for duration, _, _ in trips:
+        cycle = duration + tau
+        for station, offered in enumerate(stations):
+            if duration in offered and loads[station] + cycle <= capacity:
+                loads[station] += cycle
+                minutes += cycle
+                jobs += 1
+                break
+    return (minutes, jobs)
+
+
+def schedule(trips, stations, capacity, tau):
+    best = (0, 0)
+    count = len(trips)
+    cycles = [duration + tau for duration, _, _ in trips]
+    for size in range(1, count + 1):
+        for chosen in combinations(range(count), size):
+            for order in permutations(chosen):
+                for assignment in product(range(len(stations)), repeat=size):
+                    ends = [0] * len(stations)
+                    total = 0
+                    jobs = 0
+                    for index, station in zip(order, assignment):
+                        duration, a, b = trips[index]
+                        if duration not in stations[station]:
+                            break
+                        start = max(a, ends[station])
+                        if start > b or start + cycles[index] > capacity:
+                            break
+                        ends[station] = start + cycles[index]
+                        total += cycles[index]
+                        jobs += 1
+                    else:
+                        if (total, jobs) > best:
+                            best = (total, jobs)
+    return best
+
+
+def gaps(fixed, release, capacity):
+    found = []
+    cursor = release
+    for start, end in sorted(fixed):
+        if end <= cursor:
+            continue
+        if start > cursor:
+            found.append((cursor, min(start, capacity)))
+        cursor = max(cursor, end)
+        if cursor >= capacity:
+            break
+    if cursor < capacity:
+        found.append((cursor, capacity))
+    return tuple((a, b) for a, b in found if a < b)
+
+
+def extras(optional, trips, cycles, offered, capacity, free):
+    memo = {}
+
+    def best(mask, gap, clock):
+        if gap == len(free):
+            return (0, 0)
+        key = (mask, gap, clock)
+        if key in memo:
+            return memo[key]
+        start_gap, end_gap = free[gap]
+        following = free[gap + 1][0] if gap + 1 < len(free) else capacity
+        chosen = best(mask, gap + 1, following)
+        for index in optional:
+            if mask >> index & 1:
+                continue
+            duration, a, b = trips[index]
+            if duration not in offered:
+                continue
+            start = max(a, clock, start_gap)
+            if start > b or start + cycles[index] > end_gap:
+                continue
+            rest = best(mask | 1 << index, gap, start + cycles[index])
+            candidate = (rest[0] + cycles[index], rest[1] + 1)
+            if candidate > chosen:
+                chosen = candidate
+        memo[key] = chosen
+        return chosen
+
+    return best(0, 0, free[0][0] if free else capacity)
+
+
+def check_plan(plan, trips, stations, capacity, tau):
+    left = {}
+    for trip in trips:
+        left[trip] = left.get(trip, 0) + 1
+    entries = []
+    for raw in plan:
+        if len(raw) != 5:
+            raise ValueError("una entrada de plan no tiene cinco campos")
+        duration, a, b, station, start = (int(value) for value in raw)
+        triple = (duration, a, b)
+        if left.get(triple, 0) <= 0:
+            raise ValueError("el plan sirve una cita que no existe")
+        left[triple] -= 1
+        if station < 0 or station >= len(stations):
+            raise ValueError("estacion fuera de rango")
+        if duration not in stations[station]:
+            raise ValueError("la estacion no ofrece esa duracion")
+        if start < a or start > b or start + duration + tau > capacity:
+            raise ValueError("una cita del plan esta fuera de su ventana")
+        entries.append((duration, a, b, station, start))
+    spans = {}
+    for duration, _, _, station, start in entries:
+        spans.setdefault(station, []).append((start, start + duration + tau))
+    for station, values in spans.items():
+        values.sort()
+        for (_, end), (next_start, _) in zip(values, values[1:]):
+            if next_start < end:
+                raise ValueError("dos citas del plan se solapan")
+    return tuple(sorted(entries, key=lambda e: (e[4], e[3], e[0], e[1], e[2])))
+
+
+def build(model):
+    tau = int(model["transicion"])
+    capacity = int(model["ventana"])
+    catalogue = tuple(sorted(set(int(d) for d in model["catalogo"])))
+    labels = []
+    stations = []
+    for pair in model["estaciones"]:
+        label = pair[0]
+        offered = tuple(sorted(set(int(d) for d in pair[1])))
+        if not offered:
+            raise ValueError("una estacion no ofrece nada")
+        for duration in offered:
+            if duration not in catalogue:
+                raise ValueError("una estacion ofrece fuera del catalogo")
+        labels.append(label)
+        stations.append(offered)
+    trips = tuple(sorted((int(d), int(a), int(b)) for d, a, b in model["citas"]))
+    if not trips:
+        raise ValueError("no hay citas")
+    for duration, a, b in trips:
+        if duration <= 0 or duration not in catalogue:
+            raise ValueError("duracion fuera del catalogo")
+        if a < 0 or a > b or b + duration + tau > capacity:
+            raise ValueError("ventana de cita invalida")
+    entries = check_plan(model["plan"], trips, stations, capacity, tau)
+    plan_minutes = sum(duration + tau
+                       for duration, _, _, _, _ in entries)
+    product = 0
+    for offered in stations:
+        product += max_upto(capacity, apery(tuple(d + tau for d in offered)))
+    packed, packed_jobs = pack_optimum(
+        tuple(duration for duration, _, _ in trips), stations, capacity, tau)
+    myopic, myopic_jobs = first_fit(trips, stations, capacity, tau)
+    assignment_loss = packed - myopic
+    window_loss = packed - plan_minutes
+    if assignment_loss:
+        verdict = "ASIGNACION_RESTRINGE"
+    elif window_loss:
+        verdict = "VENTANAS_RESTRINGEN"
+    else:
+        verdict = "CAPACIDAD_COMPATIBLE"
+    cancel = model.get("cancelacion")
+    cancellation = None
+    if cancel is not None:
+        cancelled = int(cancel["cita"])
+        plan_index = int(cancel["plan"])
+        at = int(cancel["en"])
+        if cancelled < 0 or cancelled >= len(trips):
+            raise ValueError("cancelacion fuera de rango")
+        if plan_index < 0 or plan_index >= len(entries):
+            raise ValueError("la cancelacion apunta fuera del plan")
+        if at < 0 or at > capacity:
+            raise ValueError("cancelacion fuera de la ventana")
+        target = trips[cancelled]
+        entry = entries[plan_index]
+        if (entry[0], entry[1], entry[2]) != target:
+            raise ValueError("la cita cancelada no es la fila del plan")
+        station = entry[3]
+        cycle = entry[0] + tau
+        fixed = tuple((other[4], other[4] + other[0] + tau)
+                      for other in entries
+                      if other != entry and other[3] == station)
+        free = gaps(fixed, at, capacity)
+        rest = []
+        left = {}
+        for trip in trips:
+            left[trip] = left.get(trip, 0) + 1
+        left[target] -= 1
+        if left[target] < 0:
+            raise ValueError("la cita cancelada no esta servida por el plan")
+        for trip in trips:
+            if left[trip] > 0:
+                rest.append(trip)
+                left[trip] -= 1
+        rest = tuple(rest)
+        survivors = {}
+        for other in entries:
+            if other != entry:
+                triple = (other[0], other[1], other[2])
+                survivors[triple] = survivors.get(triple, 0) + 1
+        dropped = []
+        for trip in rest:
+            if survivors.get(trip, 0) > 0:
+                survivors[trip] -= 1
+            else:
+                dropped.append(trip)
+        dropped = tuple(dropped)
+        dropped_cycles = tuple(duration + tau for duration, _, _ in dropped)
+        offered = stations[station]
+        added = 0
+        if dropped and free:
+            added, _ = extras(tuple(range(len(dropped))), dropped,
+                              dropped_cycles, offered, capacity, free)
+        frozen = plan_minutes - cycle + added
+        relocated, _ = schedule(rest, stations, capacity, tau)
+        rescue = relocated - frozen
+        if rescue < 0:
+            raise ValueError("la reubicacion no puede ser peor que el congelado")
+        cancellation = {
+            "cita": cancelled, "en": at,
+            "congelado": frozen, "reubicado": relocated,
+            "rescate": rescue,
+            "fraccion_rescate": fraction_text(rescue, relocated),
+            "veredicto": ("REUBICACION_RECUPERA" if rescue
+                          else "SIN_RESCATE"),
+        }
+    return {
+        "modelo": {
+            "rotulo": model["rotulo"],
+            "catalogo": list(catalogue),
+            "transicion": tau,
+            "ventana": capacity,
+            "estaciones": [[label, list(offered)]
+                           for label, offered in zip(labels, stations)],
+            "citas": [[d, a, b] for d, a, b in trips],
+            "plan": [[d, a, b, station, start]
+                     for d, a, b, station, start in entries],
+            "cancelacion": None if cancel is None
+            else {"cita": int(cancel["cita"]),
+                  "plan": int(cancel["plan"]), "en": int(cancel["en"])},
+        },
+        "solicitado": {
+            "citas": len(trips),
+            "minutos_servicio": sum(d for d, _, _ in trips),
+            "minutos_ciclo": sum(d + tau for d, _, _ in trips),
+        },
+        "cotas": {
+            "producto_divisible": {
+                "minutos": product,
+                "nota": "H_ELQ_3: si cada cita pudiera partirse y cada "
+                        "estación ofreciera el catálogo completo",
+            },
+            "empaquetado_exacto": {
+                "minutos": packed, "citas": packed_jobs,
+                "nota": "H_ELQ_4: demanda indivisible, sin ventanas",
+            },
+            "miope_primero_encaja": {
+                "minutos": myopic, "citas": myopic_jobs,
+                "nota": "la regla de mostrador: primera estación compatible "
+                        "con hueco",
+            },
+        },
+        "agenda": {"minutos_ciclo": plan_minutes, "citas": len(entries)},
+        "ventanas": {
+            "minutos": plan_minutes, "citas": len(entries),
+            "perdida_vs_empaquetado": window_loss,
+            "fraccion_perdida": fraction_text(window_loss, packed),
+        },
+        "asignacion": {
+            "perdida": assignment_loss,
+            "fraccion_perdida": fraction_text(assignment_loss, packed),
+        },
+        "cancelacion": cancellation,
+        "veredicto": verdict,
+        "hash_scope": "canonical JSON of this object without the sha256 field",
+    }
+
+
+def main(argv):
+    if len(argv) != 2:
+        print("uso: verificar_heterogeneo_autonomo.py recibo_heterogeneo.json")
+        return 2
+    try:
+        with open(argv[1], encoding="utf-8") as handle:
+            payload = json.loads(handle.read())
+        claimed = payload.pop("sha256")
+        expected = build(payload["modelo"])
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        print(f"FALLA  {exc}")
+        return 1
+    if payload != expected:
+        print("FALLA  los campos no reproducen desde el modelo")
+        return 1
+    if sha256(canon(expected).encode("utf-8")).hexdigest() != claimed:
+        print("FALLA  el sha256 no coincide")
+        return 1
+    print("ok     el recibo heterogeneo reproduce su modelo y su sha256")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv))
+'''
+
+
+def hetero_autonomous_verifier_text() -> str:
+    """The standalone heterogeneous verifier, as the exact text written out."""
+    return _HETERO_VERIFIER_TEXT
+
+
+def hetero_sheet(payload: dict[str, object]) -> str:
+    """One page in Spanish, derived only from the receipt's own numbers.
+
+    No date, no clock and no path: the sheet is a function of the receipt, so two
+    runs are byte-identical and the page can be re-derived after a year.
+    """
+    model = payload["modelo"]
+    requested = payload["solicitado"]
+    bounds = payload["cotas"]
+    windows = payload["ventanas"]
+    assignment = payload["asignacion"]
+    cancel = payload["cancelacion"]
+    tau = model["transicion"]
+    product = bounds["producto_divisible"]["minutos"]
+    packed = bounds["empaquetado_exacto"]["minutos"]
+    packed_jobs = bounds["empaquetado_exacto"]["citas"]
+    myopic = bounds["miope_primero_encaja"]["minutos"]
+    myopic_jobs = bounds["miope_primero_encaja"]["citas"]
+    station_lines = "; ".join(
+        f"{label}: {', '.join(str(d) for d in services)} min"
+        for label, services in model["estaciones"])
+    bookings = "; ".join(f"{duration} min en [{a}, {b}]"
+                         for duration, a, b in model["citas"])
+    plan_lines = "; ".join(
+        f"{duration} min en {model['estaciones'][station][0]} desde {start}"
+        for duration, _, _, station, start in model["plan"])
+    lines = [
+        f"# Diagnóstico heterogéneo — {model['rotulo']}",
+        "",
+        "Una página, sin fecha y sin reloj: todo se recalcula del modelo.",
+        "",
+        "## Modelo",
+        "",
+        f"- Catálogo: {', '.join(str(d) for d in model['catalogo'])} min de "
+        f"servicio; transición {tau} min.",
+        f"- Estaciones: {station_lines}.",
+        f"- Ventana: {model['ventana']} min.",
+        f"- Citas: {requested['citas']} ({requested['minutos_servicio']} min de "
+        f"servicio, {requested['minutos_ciclo']} min de ciclo).",
+        f"- Agenda pedida: {bookings}.",
+        "",
+        "## Las tres lecturas",
+        "",
+        f"- Producto divisible (H_ELQ_3): {product} min.",
+        f"- Empaquetado exacto (H_ELQ_4): {packed} min en {packed_jobs} citas.",
+        f"- Miope primero-encaja: {myopic} min en {myopic_jobs} citas.",
+        "",
+        "## Agenda impresa",
+        "",
+        f"- Colocadas: {windows['citas']} citas, {windows['minutos']} min de "
+        f"ciclo. {plan_lines if plan_lines else 'ninguna'}.",
+        f"- Pérdida por ventanas frente al empaquetado: "
+        f"{windows['perdida_vs_empaquetado']} min = "
+        f"{windows['fraccion_perdida']}.",
+        f"- Pérdida por asignación frente al empaquetado: "
+        f"{assignment['perdida']} min = {assignment['fraccion_perdida']}.",
+        "",
+        "## Cancelación",
+        "",
+    ]
+    if cancel is None:
+        lines.append("- Sin cancelación en este recibo.")
+    else:
+        lines.extend([
+            f"- Cancelada la cita {cancel['cita']} en el minuto {cancel['en']}.",
+            f"- Congelado (plan impreso menos la cita cancelada): "
+            f"{cancel['congelado']} min.",
+            f"- Reubicado (óptimo de lo que queda, todas las estaciones "
+            f"libres): {cancel['reubicado']} min.",
+            f"- Rescate: {cancel['rescate']} min = "
+            f"{cancel['fraccion_rescate']}. {cancel['veredicto']}.",
+        ])
+    lines.extend([
+        "",
+        "## Verificación",
+        "",
+        "- `python3 verificar_heterogeneo_autonomo.py recibo_heterogeneo.json` "
+        "→ RC 0.",
+        f"- `sha256 = {payload['sha256']}`; un byte cambiado da RC 1.",
+        "",
+        "## Lectura",
+        "",
+    ])
+    if assignment["perdida"]:
+        lines.append(
+            f"El catálogo por estación cuesta {assignment['perdida']} min: la "
+            "política de mostrador no coloca lo que el empaquetado exacto sí "
+            "coloca. Son citas, no un agujero del retículo.")
+    elif windows["perdida_vs_empaquetado"]:
+        lines.append(
+            f"Las ventanas cuestan {windows['perdida_vs_empaquetado']} min: la "
+            "agenda no puede colocar todo lo que el empaquetado sí coloca.")
+    else:
+        lines.append(
+            "Ni la asignación ni las ventanas cuestan minutos en este caso.")
+    gap = product - packed
+    if gap:
+        lines.append(
+            f"El producto divisible promete {product} min y el empaquetado "
+            f"entrega {packed}: la brecha de {gap} min es indivisibilidad.")
+    if cancel is not None and cancel["rescate"]:
+        lines.append(
+            f"Reoptimizar tras la cancelación recupera {cancel['rescate']} min "
+            f"({cancel['fraccion_rescate']}) sobre el plan congelado.")
+    lines.append("")
+    return "\n".join(lines)
+
+
+def hetero_package(catalogue: tuple[int, ...] | list[int], transition: int,
+                   catalogues: tuple[tuple[int, ...], ...]
+                   | list[tuple[int, ...]],
+                   window: int, bookings, name: str = "diagnostico",
+                   cancelled: int | None = None, at: int = 0, plan=None,
+                   labels=None) -> dict[str, str]:
+    """The three deterministic artifacts of the heterogeneous diagnostic."""
+    text = hetero_receipt_text(catalogue, transition, catalogues, window,
+                               bookings, name, cancelled, at, plan, labels)
+    return {
+        "recibo_heterogeneo.json": text + "\n",
+        "verificar_heterogeneo_autonomo.py": _HETERO_VERIFIER_TEXT,
+        "HOJA_HETEROGENEA.md": hetero_sheet(json.loads(text)),
+    }
+
+
+def write_hetero_package(directory: str, files: dict[str, str]
+                         ) -> tuple[str, ...]:
+    """Write the package, creating ``directory``; return the paths in order."""
+    from pathlib import Path
+
+    root = Path(directory)
+    root.mkdir(parents=True, exist_ok=True)
+    written = []
+    for name in sorted(files):
+        target = root / name
+        target.write_text(files[name], encoding="utf-8", newline="\n")
+        written.append(str(target))
+    return tuple(written)

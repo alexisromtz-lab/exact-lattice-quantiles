@@ -49,6 +49,9 @@ from .sequence import (autonomous_verifier_text, cancellation_residual,
                        schedule_oracle, schedule_optimum, sequence_sweep,
                        verify_diagnostic_receipt_text,
                        write_diagnostic_package)
+from .hetero import (case_from_data, hetero_package, hetero_receipt_text,
+                     hetero_sweep, relocation_sweep,
+                     verify_hetero_receipt_text, write_hetero_package)
 from .lattice import (TABLE_BUDGET, MaskTableTooLarge, carriers, cell_widths,
                       grids, mask_table, median_oracle_census, period_of,
                       universe)
@@ -2000,6 +2003,127 @@ def _print_demand_receipt(catalogue: tuple[int, ...], transition: int,
     return RC_OK
 
 
+def _print_hetero_receipt(data: dict[str, object], name: str | None,
+                         package: bool, output_dir: str | None) -> int:
+    """The heterogeneous receipt from a JSON case, or its three-file package."""
+    case = case_from_data(data)
+    label = name if name is not None else case["rotulo"]
+    bookings = tuple((duration, a, b)
+                     for duration, (a, b) in zip(case["demanda"],
+                                                 case["ventanas"]))
+    cancelled = case["cancelada"]
+    if cancelled is not None:
+        order = sorted(range(len(bookings)), key=lambda index: bookings[index])
+        cancelled = order.index(cancelled)
+    if not package:
+        print(hetero_receipt_text(case["catalogo"], case["transicion"],
+                                  case["catalogos"], case["ventana"], bookings,
+                                  label, cancelled, case["cancelacion_en"]))
+        return RC_OK
+    if output_dir is None:
+        raise ValueError("--desde-json with --paquete-diagnostico needs "
+                         "--salida-dir")
+    files = hetero_package(case["catalogo"], case["transicion"],
+                           case["catalogos"], case["ventana"], bookings, label,
+                           cancelled, case["cancelacion_en"])
+    for path in write_hetero_package(output_dir, files):
+        print(path)
+    return RC_OK
+
+
+def _profile_list(text: str) -> tuple[tuple[tuple[int, ...], ...], ...]:
+    """``a,b|c;d|e,f`` -- profiles split by ``;``, stations by ``|``."""
+    profiles = []
+    for chunk in text.split(";"):
+        chunk = chunk.strip()
+        if not chunk:
+            continue
+        stations = []
+        for station in chunk.split("|"):
+            services = tuple(int(piece) for piece in station.split(",")
+                             if piece.strip())
+            if not services:
+                raise ValueError(f"a station is a list of durations, got "
+                                 f"{station!r}")
+            stations.append(services)
+        if not stations:
+            raise ValueError(f"a profile is a list of stations, got {chunk!r}")
+        profiles.append(tuple(stations))
+    if not profiles:
+        raise ValueError("the profile list is empty")
+    return tuple(profiles)
+
+
+def _print_hetero_sweep(catalogue: tuple[int, ...], transition: int,
+                        profiles: tuple[tuple[tuple[int, ...], ...], ...],
+                        first: int, last: int, step: int, max_items: int,
+                        oracle_items: int, at: int | None,
+                        as_json: bool) -> int:
+    """Every demand on every station profile, and the rescue of a cancellation."""
+    packing = hetero_sweep(catalogue, transition, profiles, first, last, step,
+                           max_items, oracle_items)
+    rescue = None
+    if at is not None:
+        rescue = relocation_sweep(catalogue, transition, profiles, first, last,
+                                  step, max_items, at)
+    ok = packing.verdict == "CONFIRMADA"
+    if rescue is not None:
+        ok = ok and rescue.verdict == "CONFIRMADA"
+    if as_json:
+        payload: dict[str, object] = {"empaquetado": packing.as_dict()}
+        if rescue is not None:
+            payload["rescate"] = rescue.as_dict()
+        print(canonical(payload))
+        return RC_OK if ok else RC_REFUTED
+    print(f"catalogue {','.join(str(d) for d in packing.catalogue)}"
+          f"  transition {transition}"
+          f"  profiles {len(profiles)}"
+          f"  windows {first}..{last} step {step}"
+          f"  up to {max_items} bookings")
+    print(f"  cases                      {packing.cases}")
+    print(f"  cases with a loss          {packing.loss_cases}")
+    print(f"  cases against the oracle   {packing.oracle_cases}")
+    print(f"  lost minutes               {packing.lost_minutes}"
+          f"  of {packing.requested_minutes} requested in loss cases"
+          f"  ({packing.fraction.numerator}/{packing.fraction.denominator})")
+    print(f"  discrepancies              {packing.discrepancies}")
+
+    def demand_text(demand: tuple[int, ...]) -> str:
+        return ",".join(str(d) for d in demand)
+
+    def profile_text(profile: tuple[tuple[int, ...], ...]) -> str:
+        return "|".join(",".join(str(d) for d in station)
+                        for station in profile)
+
+    demand, profile, window, loss = packing.minimal_witness
+    print(f"  minimal witness            demand {demand_text(demand)}"
+          f"  stations {profile_text(profile)}"
+          f"  window {window}  {loss} min")
+    demand, profile, window, loss = packing.best_loss
+    print(f"  largest loss               demand {demand_text(demand)}"
+          f"  stations {profile_text(profile)}"
+          f"  window {window}  {loss} min")
+    print(f"  VERDICT                    {packing.verdict}")
+    if rescue is not None:
+        print(f"  cancellations at minute    {rescue.at}")
+        print(f"  cases / cancellations      {rescue.cases}"
+              f" / {rescue.cancellations}")
+        print(f"  cases with a rescue        {rescue.rescue_cases}")
+        print(f"  rescued minutes            {rescue.rescue_minutes}"
+              f"  of {rescue.relocated_minutes} relocated"
+              f"  ({rescue.fraction.numerator}/{rescue.fraction.denominator})")
+        print(f"  discrepancies              {rescue.discrepancies}")
+        demand, profile, window, index, before, frozen, relocated, gained = \
+            rescue.best_rescue
+        print(f"  best rescue                demand {demand_text(demand)}"
+              f"  stations {profile_text(profile)}"
+              f"  window {window}  cancelled {index}"
+              f"  {before} -> {frozen} -> {relocated}"
+              f"  +{gained} min")
+        print(f"  VERDICT                    {rescue.verdict}")
+    return RC_OK if ok else RC_REFUTED
+
+
 def _print_sequence_sweep(catalogue: tuple[int, ...], transition: int,
                           stations: tuple[int, ...], first: int, last: int,
                           step: int, max_items: int, oracle_items: int,
@@ -2037,8 +2161,11 @@ def _print_sequence_sweep(catalogue: tuple[int, ...], transition: int,
     return RC_OK if result.verdict == "CONFIRMADA" else RC_REFUTED
 
 
-def _print_diagnostic_verify(path: str) -> int:
-    """Recompute a capacity receipt from its own model."""
+def _print_diagnostic_verify(path: str, verifier=None,
+                             label: str = "capacidad") -> int:
+    """Recompute a receipt from its own model; ``label`` names which one."""
+    if verifier is None:
+        verifier = verify_diagnostic_receipt_text
     if path == "-":
         text = sys.stdin.read()
     else:
@@ -2049,11 +2176,11 @@ def _print_diagnostic_verify(path: str) -> int:
             print(f"NO_MEDIDO: {exc}")
             return RC_NO_MEDIDO
     try:
-        verify_diagnostic_receipt_text(text.strip())
+        verifier(text.strip())
     except AmbiguousReceipt as exc:
-        print(f"FALLA  el recibo no reproduce: {exc}")
+        print(f"FALLA  el recibo de {label} no reproduce: {exc}")
         return RC_REFUTED
-    print("ok     el recibo de capacidad reproduce su modelo y su sha256")
+    print(f"ok     el recibo de {label} reproduce su modelo y su sha256")
     return RC_OK
 
 
@@ -2439,12 +2566,21 @@ def build_parser() -> argparse.ArgumentParser:
     p_demand_receipt = sub.add_parser(
         "demand-receipt",
         help="one line: the per-demand diagnostic receipt, with its sha256")
-    p_demand_receipt.add_argument("--durations", required=True)
+    p_demand_receipt.add_argument(
+        "--durations", default=None,
+        help="catalogue as a,b,c; not needed with --desde-json")
     p_demand_receipt.add_argument("--transition", type=int, default=0)
     p_demand_receipt.add_argument("--stations", default="2")
-    p_demand_receipt.add_argument("--window", type=int, required=True)
-    p_demand_receipt.add_argument("--demanda", required=True)
-    p_demand_receipt.add_argument("--nombre", default="diagnostico",
+    p_demand_receipt.add_argument(
+        "--window", type=int, default=None,
+        help="window in minutes; not needed with --desde-json")
+    p_demand_receipt.add_argument(
+        "--demanda", default=None,
+        help="durations of the bookings; not needed with --desde-json")
+    p_demand_receipt.add_argument(
+        "--desde-json", default=None,
+        help="read a heterogeneous case from a JSON file, or - for stdin")
+    p_demand_receipt.add_argument("--nombre", default=None,
                                   help="free label carried by the receipt and"
                                        " pinned by its digest")
     p_demand_receipt.add_argument(
@@ -2482,6 +2618,33 @@ def build_parser() -> argparse.ArgumentParser:
         "--oracle-items", type=int, default=4,
         help="largest demand the oracle enumerates")
     p_sequence_sweep.add_argument("--json", action="store_true")
+
+    p_hetero_sweep = sub.add_parser(
+        "hetero-sweep",
+        help="every demand on heterogeneous stations, against the exact"
+             " oracle, and the rescue of a cancellation")
+    p_hetero_sweep.add_argument("--durations", default="30,45,60,90")
+    p_hetero_sweep.add_argument("--transition", type=int, default=10)
+    p_hetero_sweep.add_argument(
+        "--perfiles", default="30,45,60,90|30;30,45,60,90|30,60;"
+                              "30,45|30,60,90",
+        help="profiles split by ';', stations by '|', durations by ','")
+    p_hetero_sweep.add_argument("--first", type=int, default=240)
+    p_hetero_sweep.add_argument("--last", type=int, default=360)
+    p_hetero_sweep.add_argument("--step", type=int, default=60)
+    p_hetero_sweep.add_argument("--max-items", type=int, default=4)
+    p_hetero_sweep.add_argument("--oracle-items", type=int, default=4)
+    p_hetero_sweep.add_argument(
+        "--cancelacion-en", type=int, default=None,
+        help="minute a booking is cancelled; adds the relocation sweep")
+    p_hetero_sweep.add_argument("--json", action="store_true")
+
+    p_hetero_verify = sub.add_parser(
+        "hetero-verify",
+        help="recompute a heterogeneous receipt from its own model; rc 0 iff"
+             " it reproduces field by field and by digest")
+    p_hetero_verify.add_argument("receipt",
+                                 help="path to the receipt, or - for stdin")
 
     p_diagnostic_verify = sub.add_parser(
         "diagnostic-verify",
@@ -2851,6 +3014,34 @@ def main(argv: list[str] | None = None) -> int:
                                        args.last, args.step, args.max_items,
                                        args.oracle_items, args.json)
         if args.command == "demand-receipt":
+            if args.desde_json is not None:
+                if (args.durations is not None or args.window is not None
+                        or args.demanda is not None
+                        or args.ventanas is not None
+                        or args.transition != 0 or args.stations != "2"
+                        or args.cancelacion != 0):
+                    raise ValueError(
+                        "--desde-json carries the whole model: drop "
+                        "--durations/--window/--demanda/--stations/"
+                        "--transition/--ventanas/--cancelacion")
+                if args.desde_json == "-":
+                    raw = sys.stdin.read()
+                else:
+                    with open(args.desde_json, "r", encoding="utf-8") as handle:
+                        raw = handle.read()
+                try:
+                    data = json.loads(raw)
+                except json.JSONDecodeError as exc:
+                    raise ValueError(f"the case is not JSON: {exc}") from exc
+                if not isinstance(data, dict):
+                    raise ValueError("the case is a JSON object")
+                return _print_hetero_receipt(data, args.nombre,
+                                             args.paquete_diagnostico,
+                                             args.salida_dir)
+            if (args.durations is None or args.window is None
+                    or args.demanda is None):
+                raise ValueError("--durations, --window and --demanda are "
+                                 "required unless --desde-json is given")
             chosen = _int_list(args.stations)
             if len(chosen) != 1:
                 raise ValueError("a receipt names exactly one station count")
@@ -2859,7 +3050,7 @@ def main(argv: list[str] | None = None) -> int:
             return _print_demand_receipt(_int_list(args.durations),
                                          args.transition, chosen[0],
                                          args.window, _int_list(args.demanda),
-                                         args.nombre, windows,
+                                         args.nombre or "diagnostico", windows,
                                          args.cancelacion,
                                          args.paquete_diagnostico,
                                          args.salida_dir)
@@ -2869,6 +3060,16 @@ def main(argv: list[str] | None = None) -> int:
                                          _int_list(args.stations), args.first,
                                          args.last, args.step, args.max_items,
                                          args.oracle_items, args.json)
+        if args.command == "hetero-sweep":
+            return _print_hetero_sweep(
+                _int_list(args.durations), args.transition,
+                _profile_list(args.perfiles), args.first, args.last, args.step,
+                args.max_items, args.oracle_items, args.cancelacion_en,
+                args.json)
+        if args.command == "hetero-verify":
+            return _print_diagnostic_verify(args.receipt,
+                                            verify_hetero_receipt_text,
+                                            "heterogéneo")
         if args.command == "diagnostic-verify":
             return _print_diagnostic_verify(args.receipt)
         if args.command == "demand-verify":
