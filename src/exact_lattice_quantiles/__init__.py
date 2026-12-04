@@ -73,8 +73,9 @@ from .hetero import (HeteroAdjudication, HeteroCensus, HeteroFirstFit,
                      relocation_sweep, station_catalogues,
                      verify_hetero_receipt_text, write_hetero_package)
 from .minimax import (H_ELQ_8_FLOOR, MINIMAX_POLICY, MinimaxCensus,
-                      MinimaxGame, minimax_census, minimax_value,
-                      minimo_peor_caso)
+                      MinimaxGame, WaitFloor, WaitWitness, minimax_census,
+                      minimax_value, minimo_peor_caso, wait_floor,
+                      wait_witness)
 from .ceiling import (Ceiling, InfeasibleAboveInstanceCeiling,
                       OddPeriodUnsupported, ceiling_by_product,
                       ceiling_by_scan, ceiling_census, instance_ceiling)
@@ -119,7 +120,7 @@ from .solve import (OK, PROBES_INSUFFICIENT, UNDERCOVERED,
                     InfeasibleWithinBudget, Schedule, ladder,
                     solve_lattice_schedule)
 
-__version__ = "0.36.0"
+__version__ = "0.37.0"
 
 __all__ = [
     "Ceiling",
@@ -327,7 +328,11 @@ __all__ = [
     "MINIMAX_POLICY",
     "MinimaxCensus",
     "MinimaxGame",
+    "WaitFloor",
+    "WaitWitness",
     "minimax_census",
     "minimax_value",
     "minimo_peor_caso",
+    "wait_floor",
+    "wait_witness",
 ]

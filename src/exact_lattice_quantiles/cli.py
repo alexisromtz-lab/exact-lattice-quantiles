@@ -53,7 +53,8 @@ from .hetero import (case_from_data, example_case, hetero_package,
                      hetero_receipt_text, hetero_sweep, loss_cascade,
                      online_schedule, online_sweep, relocation_sweep,
                      verify_hetero_receipt_text, write_hetero_package)
-from .minimax import H_ELQ_8_FLOOR, MINIMAX_POLICY, minimax_census
+from .minimax import (H_ELQ_8_FLOOR, H_ELQ_9_WITNESS_WINDOW,
+                      MINIMAX_POLICY, minimax_census, wait_floor)
 from .lattice import (TABLE_BUDGET, MaskTableTooLarge, carriers, cell_widths,
                       grids, mask_table, median_oracle_census, period_of,
                       universe)
@@ -2233,13 +2234,19 @@ def _print_online_sweep(catalogue: tuple[int, ...], transition: int,
 def _print_minimax_sweep(catalogue: tuple[int, ...], transition: int,
                          profiles: tuple[tuple[tuple[int, ...], ...], ...],
                          first: int, last: int, step: int, max_items: int,
-                         window_mode: str, as_json: bool) -> int:
-    """The exact arrival game and the four desk rules on the same census."""
+                         window_mode: str, as_json: bool,
+                         wait: bool = False) -> int:
+    """The exact arrival game and the six desk rules on the same census."""
     result = minimax_census(catalogue, transition, profiles, first, last,
                             step, max_items, window_mode)
+    floor = (wait_floor(catalogue, transition, profiles, first, last, step,
+                        max_items, window_mode) if wait else None)
     ok = result.verdict == "REFUTADA"
     if as_json:
-        print(canonical(result.as_dict()))
+        payload = result.as_dict()
+        if floor is not None:
+            payload["espera_deliberada"] = floor.as_dict()
+        print(canonical(payload))
         return RC_OK if ok else RC_REFUTED
     print(f"catalogue {','.join(str(d) for d in result.catalogue)}"
           f"  transition {transition}"
@@ -2255,9 +2262,27 @@ def _print_minimax_sweep(catalogue: tuple[int, ...], transition: int,
           f"  menor_catalogo {result.ratio_smallest}"
           f"  potencial_semigrupo {result.ratio_potential}"
           f"  escasez_semigrupo {result.ratio_scarcity}"
+          f"  reserva_especialista {result.ratio_reserve}"
           f"  {MINIMAX_POLICY} {result.ratio}")
     print(f"  H_ELQ_8 floor              {H_ELQ_8_FLOOR}"
           f"  ({'exceeded' if result.beats_bound else 'not exceeded'})")
+    if floor is not None:
+        fixed = floor.fixed
+        print(f"  H_ELQ_10a no waiting       {floor.restricted}"
+              f"  (H_ELQ_9 rule on this family)")
+        print(f"  H_ELQ_10a rho_lib*         {floor.liberal}"
+              f"  delta_espera {floor.gap}")
+        if fixed is None:
+            print(f"  H_ELQ_10a witness          window "
+                  f"{H_ELQ_9_WITNESS_WINDOW} is outside {first}..{last};"
+                  f" the 5/6 claim is not measured here")
+        else:
+            print(f"  H_ELQ_10a witness          "
+                  f"{fixed.as_dict()['sin_espera']['fraccion']}"
+                  f" -> {fixed.as_dict()['con_espera']['fraccion']}"
+                  f"  claim 5/6 "
+                  f"{fixed.as_dict()['reclamacion']}")
+        print(f"  VERDICT H_ELQ_10a          {floor.verdict}")
 
     def demand_text(demand: tuple[tuple[int, int, int], ...]) -> str:
         return "; ".join(f"{d} in [{a}, {b}]" for d, a, b in demand)
@@ -2840,6 +2865,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--modo-ventanas", default="ajustada",
         choices=("holgada", "ajustada"),
         help="loose appointments, or one step tighter")
+    p_agenda_minimax.add_argument(
+        "--wait", action="store_true",
+        help="also solve the game with deliberate waiting inside each window"
+             " (H_ELQ_10a)")
     p_agenda_minimax.add_argument("--json", action="store_true")
 
     p_hetero_verify = sub.add_parser(
@@ -3282,7 +3311,7 @@ def main(argv: list[str] | None = None) -> int:
             return _print_minimax_sweep(
                 _int_list(args.durations), args.transition,
                 _profile_list(args.perfiles), args.first, args.last, args.step,
-                args.max_items, args.modo_ventanas, args.json)
+                args.max_items, args.modo_ventanas, args.json, args.wait)
         if args.command == "hetero-verify":
             return _print_diagnostic_verify(args.receipt,
                                             verify_hetero_receipt_text,

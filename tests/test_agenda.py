@@ -52,7 +52,8 @@ from exact_lattice_quantiles.hetero import (case_from_data, example_case,
                                             write_hetero_package)
 from exact_lattice_quantiles.minimax import (H_ELQ_8_FLOOR, MINIMAX_POLICY,
                                              minimax_census, minimax_value,
-                                             minimo_peor_caso)
+                                             minimo_peor_caso, wait_floor,
+                                             wait_witness)
 
 TRANSITION = 10
 CATALOGUE = (30, 45, 60, 90)
@@ -547,7 +548,7 @@ class MinimaxGameTest(unittest.TestCase):
                          f"{census.ratio.numerator}/{census.ratio.denominator}")
         for name in ("primero_libre", "menor_catalogo",
                      "potencial_semigrupo", "escasez_semigrupo",
-                     MINIMAX_POLICY):
+                     "reserva_especialista", MINIMAX_POLICY):
             witness = payload["razon_competitiva"][name]
             if witness["minutos_offline"]:
                 self.assertEqual(Fraction(witness["fraccion"]),
@@ -569,6 +570,188 @@ class MinimaxGameTest(unittest.TestCase):
         self.assertEqual(payload["frontera"]["fraccion_exacta"], "4/9")
         self.assertEqual(payload["casos"], 340)
         self.assertIn("minimo_peor_caso", payload["razon_competitiva"])
+
+
+class WaitGameTest(unittest.TestCase):
+    """H_ELQ_10a: waiting inside the window, measured against 4/9."""
+
+    def test_the_wait_game_does_not_move_the_value(self) -> None:
+        game = minimax_value(CATALOGUE, TRANSITION,
+                             ((30, 45), (30, 60, 90)), 180, 60, 4,
+                             wait=True)
+        self.assertEqual(game.value, Fraction(4, 9))
+        self.assertTrue(game.as_dict()["espera"])
+
+    def test_the_fixed_witness_rises_to_a_full_window(self) -> None:
+        witness = wait_witness(CATALOGUE, TRANSITION)
+        self.assertEqual(witness.restricted.minutes, 80)
+        self.assertEqual(witness.liberal.minutes, 180)
+        self.assertEqual(witness.offline, 180)
+        self.assertTrue(witness.risen)
+        self.assertFalse(witness.claim_holds)
+        payload = witness.as_dict()
+        self.assertEqual(payload["sin_espera"]["fraccion"], "4/9")
+        self.assertEqual(payload["con_espera"]["fraccion"], "1/1")
+        self.assertEqual(payload["fraccion_reclamada"], "5/6")
+        self.assertEqual(payload["reclamacion"], "REFUTADA")
+        self.assertEqual(payload["con_espera"]["inicios"], [0, 40, 0, -1])
+
+    def test_the_family_floor_stays_at_four_ninths(self) -> None:
+        profiles = (((30, 45, 60, 90), (30,)),
+                    ((30, 45, 60, 90), (30, 60)),
+                    ((30, 45), (30, 60, 90)),
+                    ((30, 60), (60,)))
+        floor = wait_floor(CATALOGUE, TRANSITION, profiles, 180, 360, 60, 4)
+        self.assertEqual(floor.restricted, Fraction(4, 9))
+        self.assertEqual(floor.liberal, Fraction(4, 9))
+        self.assertEqual(floor.gap, Fraction(0, 1))
+        self.assertEqual(floor.verdict, "REFUTADA")
+        self.assertIsNotNone(floor.fixed)
+
+    def test_the_cli_reports_the_wait_section_only_when_asked(self) -> None:
+        common = ("agenda-minimax", "--perfiles", "30,45|30,60,90",
+                  "--first", "180", "--last", "180", "--step", "60",
+                  "--max-items", "4", "--json")
+        rc, text = run(*common)
+        self.assertEqual(rc, 0, text)
+        self.assertNotIn("espera_deliberada", text)
+        rc, text = run(*(common + ("--wait",)))
+        self.assertEqual(rc, 0, text)
+        payload = json.loads(text)
+        wait = payload["espera_deliberada"]
+        self.assertEqual(wait["restringido"], "4/9")
+        self.assertEqual(wait["liberal"], "4/9")
+        self.assertEqual(wait["delta_espera"], "0/1")
+        self.assertEqual(wait["veredicto"], "REFUTADA")
+        self.assertEqual(wait["testigo_fijo"]["reclamacion"], "REFUTADA")
+
+    def test_the_cli_text_names_the_gap_honestly(self) -> None:
+        rc, text = run("agenda-minimax", "--perfiles", "30,45|30,60,90",
+                       "--first", "180", "--last", "180", "--step", "60",
+                       "--max-items", "4", "--wait")
+        self.assertEqual(rc, 0, text)
+        self.assertIn("delta_espera 0", text)
+        self.assertIn("claim 5/6 REFUTADA", text)
+
+
+class ReservaReceiptTest(unittest.TestCase):
+    """H_ELQ_10b: reserva_especialista, in the census and in its package."""
+
+    profiles = (((30, 45, 60, 90), (30,)),
+                ((30, 45, 60, 90), (30, 60)),
+                ((30, 45), (30, 60, 90)),
+                ((30, 60), (60,)))
+
+    def package(self) -> dict[str, str]:
+        case = case_from_data(example_case())
+        bookings = tuple((duration, a, b)
+                         for duration, (a, b)
+                         in zip(case["demanda"], case["ventanas"]))
+        return hetero_package(case["catalogo"], case["transicion"],
+                              case["catalogos"], case["ventana"], bookings,
+                              case["rotulo"], 0, 0, order=(0, 2, 1),
+                              policy="reserva_especialista")
+
+    def test_the_census_ties_the_smallest_catalogue(self) -> None:
+        census = minimax_census(CATALOGUE, TRANSITION, self.profiles,
+                                180, 360, 60, 4, "ajustada")
+        self.assertEqual(census.cases, 5440)
+        self.assertEqual(census.discrepancies, 0)
+        totals = {policy: (cases, minutes)
+                  for policy, cases, minutes in census.policy_losses}
+        self.assertEqual(totals["reserva_especialista"], (548, 18190))
+        self.assertEqual(totals["menor_catalogo"], (548, 18190))
+        self.assertEqual(totals["minimo_peor_caso"], (541, 17920))
+        self.assertEqual(census.ratio_reserve, Fraction(8, 19))
+        self.assertEqual(census.ratio_reserve, census.ratio_smallest)
+
+    def test_the_oracle_agrees_on_every_order(self) -> None:
+        profile = ((30, 45), (30, 60, 90))
+        trips = ((30, 0, 80), (30, 0, 80), (90, 0, 20), (90, 0, 20))
+        for order in permutations(range(4)):
+            fast = online_schedule(CATALOGUE, TRANSITION, profile, 180,
+                                   trips, "reserva_especialista", order)
+            oracle = online_oracle(CATALOGUE, TRANSITION, profile, 180,
+                                   trips, "reserva_especialista", order)
+            self.assertEqual((fast.minutes, fast.jobs), oracle)
+
+    def test_the_receipt_carries_the_reservation_schedule(self) -> None:
+        files = self.package()
+        payload = json.loads(files["recibo_heterogeneo.json"])
+        self.assertEqual(payload["modelo"]["politica"],
+                         "reserva_especialista")
+        arrival = payload["llegada"]
+        self.assertIn("reserva_especialista", arrival)
+        exact = Fraction(arrival["reserva_especialista"]["minutos_ciclo"],
+                         payload["agenda"]["minutos_ciclo"])
+        self.assertEqual(arrival["eficiencia_reserva"],
+                         f"{exact.numerator}/{exact.denominator}")
+        self.assertIn("Reserva de especialista", files["HOJA_HETEROGENEA.md"])
+        self.assertLess(len(files["HOJA_HETEROGENEA.md"].splitlines()), 50)
+        self.assertEqual(verify_hetero_receipt_text(
+            files["recibo_heterogeneo.json"]), 0)
+        for text in files.values():
+            self.assertNotIn("/Users", text)
+            self.assertNotIn("$HOME", text)
+        self.assertEqual(files, self.package())
+
+    def test_the_previous_verifiers_stay_byte_identical(self) -> None:
+        base = hetero_autonomous_verifier_text()
+        self.assertEqual(base, hetero_autonomous_verifier_text("primero_libre"))
+        self.assertEqual(base,
+                         hetero_autonomous_verifier_text("menor_catalogo"))
+        self.assertNotIn("reserva_especialista", base)
+        potential = hetero_autonomous_verifier_text("potencial_semigrupo")
+        self.assertNotIn("reserva_especialista", potential)
+        scarcity = hetero_autonomous_verifier_text("escasez_semigrupo")
+        self.assertNotIn("reserva_especialista", scarcity)
+        extended = hetero_autonomous_verifier_text("reserva_especialista")
+        self.assertIn("reserva_especialista", extended)
+        self.assertNotIn("escasez_semigrupo", extended)
+        self.assertNotIn("potencial_semigrupo", extended)
+        self.assertGreater(len(extended), len(base))
+        files = self.package()
+        self.assertEqual(files["verificar_heterogeneo_autonomo.py"], extended)
+
+    def test_the_reservation_verifier_under_python_39(self) -> None:
+        candidates = [path for path in ("/usr/bin/python3", "python3")
+                      if Path(path).exists() or path == "python3"]
+        files = self.package()
+        with tempfile.TemporaryDirectory() as directory:
+            write_hetero_package(directory, files)
+            receipt = Path(directory) / "recibo_heterogeneo.json"
+            verifier = Path(directory) / "verificar_heterogeneo_autonomo.py"
+            checked = False
+            for python in candidates:
+                version = subprocess.run([python, "-V"], capture_output=True,
+                                         text=True)
+                text = (version.stdout + version.stderr).strip()
+                if "3.9" not in text:
+                    continue
+                checked = True
+                result = subprocess.run(
+                    [python, "-B", str(verifier), str(receipt)],
+                    capture_output=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+            if not checked:
+                self.skipTest("no Python 3.9 on this machine")
+
+    def test_one_changed_reservation_byte_is_refused(self) -> None:
+        files = self.package()
+        with tempfile.TemporaryDirectory() as directory:
+            write_hetero_package(directory, files)
+            receipt = Path(directory) / "recibo_heterogeneo.json"
+            verifier = Path(directory) / "verificar_heterogeneo_autonomo.py"
+            raw = bytearray(receipt.read_bytes())
+            marker = b'"eficiencia_reserva":"'
+            index = raw.index(marker) + len(marker)
+            raw[index] = ord("9") if raw[index] != ord("9") else ord("8")
+            receipt.write_bytes(bytes(raw))
+            result = subprocess.run([sys.executable, "-B", str(verifier),
+                                     str(receipt)], capture_output=True,
+                                    text=True)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("FALLA", result.stdout)
 
 
 class EscasezReceiptTest(unittest.TestCase):

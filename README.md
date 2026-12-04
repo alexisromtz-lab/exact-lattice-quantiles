@@ -2704,7 +2704,7 @@ $ PYTHONPATH=src python -m exact_lattice_quantiles.cli agenda-minimax \
   cases with a loss          541
   lost minutes               17920  of 1327120 requested
   discrepancies              0
-  competitive ratio          primero_libre 2/7  menor_catalogo 8/19  potencial_semigrupo 8/19  escasez_semigrupo 8/19  minimo_peor_caso 4/9
+  competitive ratio          primero_libre 2/7  menor_catalogo 8/19  potencial_semigrupo 8/19  escasez_semigrupo 8/19  reserva_especialista 8/19  minimo_peor_caso 4/9
   H_ELQ_8 floor              8/19  (exceeded)
   worst case                 30 in [0, 80]; 30 in [0, 80]; 90 in [0, 20]; 90 in [0, 20]  stations 30,45|30,60,90  window 180  order [0, 1, 2, 3]  80/180
   minimax - menor            800 / 530 min in 14 / 8 cases  net 270 min
@@ -2715,7 +2715,7 @@ $ PYTHONPATH=src python -m exact_lattice_quantiles.cli agenda-minimax \
 The same desk rule, run on the 5,440 census, loses 17,920 minutes in 541 cases,
 gains 800 and loses 530 minutes against `menor_catalogo` (net +270) and gains
 5,860 while losing 615 against the potential (net +5,245). `--json` carries the
-64 game values, the witness and all five ratios.
+64 game values, the witness and all six ratios.
 
 ## Scarcity of the semigroup
 
@@ -2753,6 +2753,69 @@ base standalone verifier is untouched; the scarcity copy is the same template
 with its own branch grafted in, and it verifies under Python 3.9. One changed
 byte gives RC 1.
 
+## Waiting inside the window
+
+H_ELQ_10 asks a different question: the desk cannot choose the order of the
+day, but it can decide *when* to start a booking that has already arrived. A
+booking with window `[a, b]` may wait, so the online rule chooses a start in
+`[a, b]`, not merely the earliest one. The pre-registered claim was
+`rho_lib* > 4/9`, with the witness `30 in [0, 80]; 30 in [0, 80];
+90 in [0, 20]; 90 in [0, 20]` on stations `30,45 | 30,60,90` and window 180
+rising from `80/180 = 4/9` to `150/180 = 5/6`.
+
+The game with waiting is the same adversarial game with one more move per turn:
+the start, not only the station. Its value is still `4/9`. The adversary simply
+punishes a desk that saves a station: waiting for the specialist's slot gains
+nothing when a `45` or a `90` can be chosen to make the reservation useless. So
+
+    rho_lib* = 4/9,    delta_espera = rho_lib* - 4/9 = 0
+
+and H_ELQ_10a is **REFUTADA**. The game value is computed from the interval
+formula over candidate starts (extremes of occupied spans, `l - c`, `W - c`,
+clamped to `[a, b]`), and the interval rule is checked against a full
+minute-by-minute enumeration on the witness; both give `4/9`, the interval scan
+in hundredths of a second rather than a minute.
+
+The fixed witness is a separate, honest number, and it must not be confused
+with the game. With the sequence known in advance the four bookings rise from
+80 to 180 minutes: the first `30` takes station 0 at 0, the second `30` waits to
+40 and still fits in `[0, 80]`, and the two `90`s split the second station. That
+is `150` minutes of work plus three transitions, `180/180 = 1/1`. The `5/6` of
+the claim counted the work without its transitions; the window, not the claim,
+is what the fixed schedule fills. `agenda-minimax --wait` prints both numbers
+and labels the claim **REFUTADA**.
+
+## Reserving the specialist
+
+H_ELQ_10b adds a sixth policy, `reserva_especialista`: when a booking fits on a
+general station and on a station with a smaller catalogue, it prefers the
+smaller station, and only then the earliest start. The intent is to keep the
+long bookings' only compatible station free.
+
+On the same 5,440 arrival cases the policy is **exactly** `menor_catalogo`:
+548 losing cases, 18,190 lost minutes, ratio `8/19`, zero differences in every
+case and order. The definition as written collapses to the catalogue key, so
+the honest result is a tie, not an improvement. `minimo_peor_caso` remains the
+best of the six at 541 / 17,920, and the table now reads:
+
+| policy | losing cases | lost min | ratio |
+| --- | ---: | ---: | ---: |
+| `primero_libre` | 1,063 | 57,650 | 2/7 |
+| `menor_catalogo` | 548 | 18,190 | 8/19 |
+| `potencial_semigrupo` | 612 | 23,165 | 8/19 |
+| `escasez_semigrupo` | 548 | 18,190 | 8/19 |
+| `reserva_especialista` | 548 | 18,190 | 8/19 |
+| `minimo_peor_caso` | 541 | 17,920 | 4/9 |
+
+The receipt for `policy="reserva_especialista"` adds
+`llegada.reserva_especialista`, `llegada.perdida_reserva_especialista`,
+`llegada.eficiencia_reserva` and `llegada.mejora_reserva_frente_a_primero`,
+and the sheet prints the schedule's minutes, loss and efficiency. Packages for
+the earlier policies keep their exact bytes, and the base standalone verifier
+is untouched; the reservation copy is the same template with its own branch,
+accepted name, simulation and fields grafted in, and it verifies under Python
+3.9. One changed byte gives RC 1.
+
 ## Exactness
 
 Everything the library computes and returns is `int` or
@@ -2767,7 +2830,7 @@ located with `Fraction` and confirmed with `int`, floors included.
 ## Verification
 
 ```
-python -m unittest discover -s tests -t .     # 697 tests
+python -m unittest discover -s tests -t .     # 707 tests
 exact-lattice-quantiles --self-test           # 170 checks, RC 0
 exact-lattice-quantiles median-oracle --max-period 6000    # 0 splits, RC 0
 exact-lattice-quantiles carrier-law --max-divisor 3000     # 245 gaps of 2999, RC 0

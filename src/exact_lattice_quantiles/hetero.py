@@ -590,7 +590,7 @@ class OnlineSchedule:
 
 
 ONLINE_POLICIES = ("primero_libre", "menor_catalogo", "potencial_semigrupo",
-                   "escasez_semigrupo")
+                   "escasez_semigrupo", "reserva_especialista")
 
 
 def _check_policy(policy: str) -> str:
@@ -715,6 +715,17 @@ def _online(
                         before_capacity - after_capacity, candidate_start,
                         candidate)
             station, start = min(candidates, key=scarcity)
+        elif policy == "reserva_especialista":
+            # Hold the booking out of the general stations: take the
+            # smallest-catalogue stations compatible with it and give the
+            # booking their first free minute, which may be later than the
+            # release.  If none can serve it inside [a, b], the booking falls
+            # back to every compatible station under the same key.
+            fewest = min(len(catalogues[pair[0]]) for pair in candidates)
+            reserved = [pair for pair in candidates
+                        if len(catalogues[pair[0]]) == fewest]
+            station, start = min(reserved,
+                                 key=lambda pair: (pair[1], pair[0]))
         else:
             # First compatible station in catalogue order, not the earliest one.
             station, start = min(candidates, key=lambda pair: pair[0])
@@ -746,9 +757,14 @@ def online_schedule(catalogue: tuple[int, ...] | list[int], transition: int,
     catalogue, earliest start and station index;
     ``escasez_semigrupo`` puts first the station the placement would not leave
     with zero sellable capacity, then the smaller catalogue, then the smaller
-    semigroup destruction, earliest start and station index.  All four start the
-    booking as early as the appointment allows.  A booking that finds no
-    compatible station with room is dropped, never delayed past its window.
+    semigroup destruction, earliest start and station index;
+    ``reserva_especialista`` holds the booking out of the general stations: it
+    keeps the smallest-catalogue compatible stations and gives the booking their
+    first free instant, which may be later than its release, so the specialist
+    is not consumed by a request that a general station could have taken later.
+    All five start the booking as early as the appointment allows.  A booking
+    that finds no compatible station with room is dropped, never delayed past
+    its window.
     """
     known = _durations(catalogue)
     stations = station_catalogues(known, catalogues)
@@ -2156,6 +2172,7 @@ def hetero_receipt_from_case(catalogue: tuple[int, ...] | list[int],
                            "menor_catalogo", checked_order, _earliest_start)
         potential = None
         scarcity = None
+        reserve = None
         if policy == "potencial_semigrupo":
             potential = _online(trips, stations, transition, window,
                                 "potencial_semigrupo", checked_order,
@@ -2166,6 +2183,11 @@ def hetero_receipt_from_case(catalogue: tuple[int, ...] | list[int],
                                "escasez_semigrupo", checked_order,
                                _earliest_start)
             real = scarcity
+        elif policy == "reserva_especialista":
+            reserve = _online(trips, stations, transition, window,
+                              "reserva_especialista", checked_order,
+                              _earliest_start)
+            real = reserve
         else:
             real = first if policy == "primero_libre" else smallest
         cascade = loss_cascade(len(stations) * window, product, packed.minutes,
@@ -2207,6 +2229,15 @@ def hetero_receipt_from_case(catalogue: tuple[int, ...] | list[int],
                 if scheduled.minutes else Fraction(0, 1))
             arrival_block["mejora_escasez_frente_a_primero"] = (
                 scarcity.minutes - first.minutes)
+        if reserve is not None:
+            arrival_block["reserva_especialista"] = reserve.as_dict()
+            arrival_block["perdida_reserva_especialista"] = (
+                scheduled.minutes - reserve.minutes)
+            arrival_block["eficiencia_reserva"] = _fraction_text(
+                Fraction(reserve.minutes, scheduled.minutes)
+                if scheduled.minutes else Fraction(0, 1))
+            arrival_block["mejora_reserva_frente_a_primero"] = (
+                reserve.minutes - first.minutes)
     assignment_loss = packed.minutes - myopic.minutes
     window_loss = packed.minutes - plan_minutes
     if assignment_loss:
@@ -2937,6 +2968,14 @@ _ESCASEZ_ONLINE_BRANCH = '''        elif policy == "escasez_semigrupo":
 '''
 
 
+_RESERVA_ONLINE_BRANCH = '''        elif policy == "reserva_especialista":
+            fewest = min(len(stations[pair[0]]) for pair in candidates)
+            reserved = [pair for pair in candidates
+                        if len(stations[pair[0]]) == fewest]
+            station, start = min(reserved, key=lambda pair: (pair[1], pair[0]))
+'''
+
+
 def _replace_once(text: str, old: str, new: str) -> str:
     if text.count(old) != 1:
         raise RuntimeError("the verifier template no longer matches its graft")
@@ -3060,6 +3099,57 @@ def _escasez_verifier_text() -> str:
     return text
 
 
+def _reserva_verifier_text() -> str:
+    """The base verifier with ``reserva_especialista`` grafted in.
+
+    Four exact insertions: the reserved-station branch of ``online``, the
+    accepted policy name, the simulation and the extra arrival fields.  This
+    policy prices no semigroup, so it needs no Apery patterns.
+    """
+    text = _HETERO_VERIFIER_TEXT
+    text = _replace_once(
+        text,
+        "        else:\n"
+        "            station, start = min(candidates, key=lambda pair: pair[0])\n",
+        _RESERVA_ONLINE_BRANCH
+        + "        else:\n"
+        "            station, start = min(candidates, key=lambda pair: pair[0])\n")
+    text = _replace_once(
+        text,
+        '        if policy not in ("primero_libre", "menor_catalogo"):\n',
+        '        if policy not in ("primero_libre", "menor_catalogo",\n'
+        '                          "reserva_especialista"):\n')
+    text = _replace_once(
+        text,
+        '        real = first if policy == "primero_libre" else smallest\n',
+        '        reserve = None\n'
+        '        if policy == "reserva_especialista":\n'
+        '            reserve = online(trips, stations, capacity, tau,\n'
+        '                             "reserva_especialista", order)\n'
+        '            real = reserve\n'
+        '        else:\n'
+        '            real = first if policy == "primero_libre" else smallest\n')
+    text = _replace_once(
+        text,
+        '            "veredicto": ("LLEGADA_RESTRINGE"\n'
+        '                          if scheduled - real["minutos_ciclo"]\n'
+        '                          else "LLEGADA_COMPATIBLE"),\n'
+        '        }\n',
+        '            "veredicto": ("LLEGADA_RESTRINGE"\n'
+        '                          if scheduled - real["minutos_ciclo"]\n'
+        '                          else "LLEGADA_COMPATIBLE"),\n'
+        '        }\n'
+        '        if reserve is not None:\n'
+        '            arrival["reserva_especialista"] = reserve\n'
+        '            arrival["perdida_reserva_especialista"] = (\n'
+        '                scheduled - reserve["minutos_ciclo"])\n'
+        '            arrival["eficiencia_reserva"] = fraction_text(\n'
+        '                reserve["minutos_ciclo"], scheduled)\n'
+        '            arrival["mejora_reserva_frente_a_primero"] = (\n'
+        '                reserve["minutos_ciclo"] - first["minutos_ciclo"])\n')
+    return text
+
+
 def hetero_autonomous_verifier_text(policy: str = "primero_libre") -> str:
     """The standalone heterogeneous verifier, as the exact text written out.
 
@@ -3073,6 +3163,8 @@ def hetero_autonomous_verifier_text(policy: str = "primero_libre") -> str:
         return _potential_verifier_text()
     if policy == "escasez_semigrupo":
         return _escasez_verifier_text()
+    if policy == "reserva_especialista":
+        return _reserva_verifier_text()
     return _HETERO_VERIFIER_TEXT
 
 
@@ -3173,6 +3265,13 @@ def hetero_sheet(payload: dict[str, object]) -> str:
                 f"(pérdida {arrival['perdida_escasez_semigrupo']}); "
                 f"eficiencia {arrival['eficiencia_escasez']} frente al "
                 f"óptimo offline; {scarcity['citas']} citas colocadas.")
+        if "reserva_especialista" in arrival:
+            reserve = arrival["reserva_especialista"]
+            lines.append(
+                f"- Reserva de especialista: {reserve['minutos_ciclo']} min "
+                f"(pérdida {arrival['perdida_reserva_especialista']}); "
+                f"eficiencia {arrival['eficiencia_reserva']} frente al "
+                f"óptimo offline; {reserve['citas']} citas colocadas.")
     lines.extend([
         "",
         "## Cancelación",
