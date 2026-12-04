@@ -40,7 +40,8 @@ from itertools import combinations_with_replacement, permutations
 from .hetero import (LossDecomposition, OnlineSchedule, _check_order,
                      _check_positive, _check_transition, _check_window,
                      _durations, _earliest_start, _online, _schedule,
-                     _window_mode, optimo_offline, station_catalogues)
+                     _span_free, _window_mode, optimo_offline,
+                     schedule_violations, station_catalogues)
 
 MINIMAX_POLICY = "minimo_peor_caso"
 H_ELQ_8_FLOOR = Fraction(8, 19)
@@ -232,6 +233,109 @@ class _Game:
                                   bin(mask).count("1"), mask, tuple(stations),
                                   tuple(starts))
         return schedule, tuple(steps)
+
+    def migration_play(self, bookings: tuple[tuple[int, int, int], ...],
+                       order: tuple[int, ...]) -> OnlineSchedule:
+        """Replay one order under the minimax rule plus one causal move.
+
+        The desk follows :meth:`play` exactly -- every arrival is placed by its
+        exact worst-case value -- with one addition.  If an arrival can be
+        served on no station at all and only one station ``S2`` offers its
+        duration, the desk may move an already placed service off ``S2`` to a
+        station ``S1`` that offers that service's duration and is free at the
+        very same instant (same start, same cycle, so the service is
+        continuous), and then place the arrival on ``S2``.  Only one service
+        moves per arrival, and only when the arrival fits afterwards.  The rule
+        is causal: it reads the bookings already seen and the current arrival,
+        never a future one.  ``migrations`` counts the moves actually executed.
+        """
+        checked = _check_order(order, len(bookings))
+        busy = self.empty
+        served = 0
+        counts = self.zero
+        remaining = len(checked)
+        starts = [-1] * len(bookings)
+        stations = [-1] * len(bookings)
+        mask = 0
+        migrations = 0
+        placed: list[int] = []
+        for index in checked:
+            duration, a, b = bookings[index]
+            found = self.children(remaining, busy, served, counts, duration,
+                                  a, b)
+            if not found:
+                moved = self._migration(bookings, placed, starts, stations,
+                                        busy, remaining, served, counts,
+                                        duration, a, b)
+                if moved is not None:
+                    other, destination, moved_busy, candidate = moved
+                    next_counts = list(counts)
+                    next_counts[self.index[duration]] += 1
+                    drop_value = self._dp(remaining - 1, busy, served,
+                                          tuple(next_counts))
+                    if max(row[0] for row in candidate) >= drop_value:
+                        busy = moved_busy
+                        found = candidate
+                        stations[other] = destination
+                        migrations += 1
+            if found:
+                _, place, busy, counts, cycle = max(
+                    found, key=lambda row: row[0])
+                station, start = place
+                starts[index] = start
+                stations[index] = station
+                served += cycle
+                mask |= 1 << index
+                placed.append(index)
+            else:
+                next_counts = list(counts)
+                next_counts[self.index[duration]] += 1
+                counts = tuple(next_counts)
+            remaining -= 1
+        return OnlineSchedule("reasignacion_minima", checked, served,
+                              bin(mask).count("1"), mask, tuple(stations),
+                              tuple(starts), migrations)
+
+    def _migration(self, bookings, placed, starts, stations, busy, remaining,
+                   served, counts, duration, a, b):
+        """The first causal move that lets the blocked arrival fit, if any."""
+        compatible = [station for station, offered in enumerate(self.profile)
+                      if duration in offered]
+        if len(compatible) != 1:
+            return None
+        exclusive = compatible[0]
+        best = None
+        for other in sorted(placed):
+            if stations[other] != exclusive:
+                continue
+            moved_duration = bookings[other][0]
+            moved_start = starts[other]
+            moved_cycle = moved_duration + self.transition
+            span = (moved_start, moved_start + moved_cycle)
+            for destination in range(len(self.profile)):
+                if destination == exclusive:
+                    continue
+                if moved_duration not in self.profile[destination]:
+                    continue
+                if not _span_free(busy[destination], moved_start, moved_cycle):
+                    continue
+                moved_busy = list(busy)
+                moved_busy[exclusive] = tuple(
+                    item for item in busy[exclusive] if item != span)
+                moved_busy[destination] = tuple(
+                    sorted(busy[destination] + (span,)))
+                candidate = self.children(remaining, tuple(moved_busy), served,
+                                          counts, duration, a, b)
+                if not candidate:
+                    continue
+                key = (max(row[0] for row in candidate), -other, -destination)
+                if best is None or key > best[0]:
+                    best = (key, other, destination, tuple(moved_busy),
+                            candidate)
+        if best is None:
+            return None
+        _, other, destination, moved_busy, candidate = best
+        return other, destination, moved_busy, candidate
 
 
 def _checked(catalogue, transition, profiles):
@@ -963,6 +1067,491 @@ def migration_floor(catalogue: tuple[int, ...] | list[int], transition: int,
                           witness_migration, fixed)
 
 
+# ---------------------------------------------------------------------------
+# H_ELQ_12a: the migration cost curve and its exact critical thresholds.
+#
+# The desk of H_ELQ_11 may repack the accepted set for free; the desk of
+# H_ELQ_9 may not move a booking at all.  Between them sits a rational price
+# ``c >= 0`` per reassignment: a service that changes station after an arrival
+# costs ``c``, and the terminal ratio is
+#
+#     (total(accepted) - c * moves) / offline(realised).
+#
+# The desk is work-conserving: when the arrival fits in a free earliest slot it
+# must take one of those free placements (exactly the children of ``_Game``),
+# and it may additionally choose to repack to the canonical disposition at the
+# price of the stations it changes.  When the arrival fits nowhere it may
+# refuse it or buy the repack.  At ``c = 0`` this is the H_ELQ_11 game on every
+# game of the pre-registered family; as ``c`` grows it *is* the H_ELQ_9 game,
+# whose only admissible choices are the free placements and the refusal.
+#
+# The value is piecewise linear in ``c``, so it is solved once as a curve of
+# exact ``Fraction`` pieces instead of being bisected at a guessed price.  The
+# breakpoints are the answer: the first one is where the value abandons
+# ``11/20`` and the last one is where it collapses to ``4/9``.
+# ---------------------------------------------------------------------------
+
+H_ELQ_12_C_STAR = Fraction(100, 1)
+H_ELQ_12_FIRST_BREAK = Fraction(291, 4)
+
+_PL_ZERO = Fraction(0, 1)
+_PL_PIECE = tuple[Fraction, Fraction, Fraction]
+
+
+def _pl_point(curve: tuple[_PL_PIECE, ...], cost: Fraction) -> _PL_PIECE:
+    """The piece of ``curve`` that governs ``cost``."""
+    piece = curve[0]
+    for row in curve:
+        if row[0] <= cost:
+            piece = row
+        else:
+            break
+    return piece
+
+
+def _pl_value(curve: tuple[_PL_PIECE, ...], cost: Fraction) -> Fraction:
+    _, base, slope = _pl_point(curve, cost)
+    return base + slope * cost
+
+
+def _pl_constant(value) -> tuple[_PL_PIECE, ...]:
+    return ((_PL_ZERO, Fraction(value), _PL_ZERO),)
+
+
+def _pl_affine(base, slope) -> tuple[_PL_PIECE, ...]:
+    return ((_PL_ZERO, Fraction(base), Fraction(slope)),)
+
+
+def _pl_merge(rows: list[_PL_PIECE]) -> tuple[_PL_PIECE, ...]:
+    """Drop pieces that no breakpoint actually changes."""
+    merged: list[_PL_PIECE] = []
+    for left, base, slope in rows:
+        if merged:
+            _, previous_base, previous_slope = merged[-1]
+            if previous_slope == slope and (
+                    previous_base + previous_slope * left == base + slope * left):
+                continue
+        merged.append((left, base, slope))
+    return tuple(merged)
+
+
+def _pl_choice(first: tuple[_PL_PIECE, ...], second: tuple[_PL_PIECE, ...],
+               take_max: bool) -> tuple[_PL_PIECE, ...]:
+    """Pointwise max (or min) of two continuous piecewise-linear curves.
+
+    On every interval between breakpoints both curves are affine, so their
+    difference is affine and can cross at most once; the crossing is added as
+    a breakpoint and the winner is chosen at the midpoint of each interval.
+    """
+    cuts = sorted({row[0] for row in first} | {row[0] for row in second})
+    extra = []
+    for position, start in enumerate(cuts):
+        end = cuts[position + 1] if position + 1 < len(cuts) else None
+        left = _pl_point(first, start)
+        right = _pl_point(second, start)
+        if left[2] != right[2]:
+            crossing = (right[1] - left[1]) / (left[2] - right[2])
+            if crossing > start and (end is None or crossing < end):
+                extra.append(crossing)
+    cuts = sorted(set(cuts) | set(extra))
+    rows: list[_PL_PIECE] = []
+    for position, start in enumerate(cuts):
+        end = cuts[position + 1] if position + 1 < len(cuts) else None
+        middle = start + 1 if end is None else (start + end) / 2
+        left = _pl_point(first, middle)
+        right = _pl_point(second, middle)
+        left_value = left[1] + left[2] * middle
+        right_value = right[1] + right[2] * middle
+        if take_max:
+            chosen = left if left_value >= right_value else right
+        else:
+            chosen = left if left_value <= right_value else right
+        rows.append((start, chosen[1], chosen[2]))
+    return _pl_merge(rows)
+
+
+def _pl_max(first, second):
+    return _pl_choice(first, second, True)
+
+
+def _pl_min(first, second):
+    return _pl_choice(first, second, False)
+
+
+def _pl_limit(curve: tuple[_PL_PIECE, ...]) -> Fraction:
+    """The exact value as ``c -> infinity`` (the last piece must be flat)."""
+    _, base, slope = curve[-1]
+    if slope != 0:
+        raise ValueError("the cost curve has no finite limit")
+    return base
+
+
+class _CostGame:
+    """One profile and window: the migration game at a price ``c`` per move.
+
+    The state carries the realised multiset, the current disposition (duration,
+    station and start of every service the desk kept) and the number of moves
+    already paid for.  The value is a piecewise-linear function of ``c``, not a
+    number: the price is symbolic and the payoff is affine.
+    """
+
+    def __init__(self, catalogue: tuple[int, ...], transition: int,
+                 profile: tuple[tuple[int, ...], ...], window: int,
+                 step: int, window_mode: str = "ajustada") -> None:
+        self.catalogue = catalogue
+        self.transition = transition
+        self.profile = profile
+        self.window = window
+        self.step = step
+        self.window_mode = window_mode
+        self.index = {duration: position
+                      for position, duration in enumerate(catalogue)}
+        self.bounds = {
+            duration: _window_mode(window_mode, duration, transition, window,
+                                   step)[1]
+            for duration in catalogue
+        }
+        self.zero = (0,) * len(catalogue)
+        self.empty: tuple = ()
+        self.table = _Game(catalogue, transition, profile, window, step,
+                           window_mode)
+        self._canon: dict[tuple[int, ...], tuple] = {}
+        self._dp = lru_cache(maxsize=None)(self._value)
+
+    def total(self, counts: tuple[int, ...]) -> int:
+        return sum((duration + self.transition) * count
+                   for duration, count in zip(self.catalogue, counts))
+
+    def offline(self, counts: tuple[int, ...]) -> int:
+        return self.table.offline(counts)
+
+    def counts(self, layout: tuple) -> tuple[int, ...]:
+        counts = [0] * len(self.catalogue)
+        for duration, _, _ in layout:
+            counts[self.index[duration]] += 1
+        return tuple(counts)
+
+    def canon(self, counts: tuple[int, ...]) -> tuple:
+        if counts not in self._canon:
+            demand = tuple(
+                duration for duration, count in zip(self.catalogue, counts)
+                for _ in range(count))
+            if not demand:
+                value: tuple = ()
+            else:
+                schedule = _schedule(
+                    demand, self.transition, self.profile, self.window,
+                    tuple((0, self.bounds[duration]) for duration in demand),
+                    (0,) * len(self.profile))
+                value = tuple(sorted(zip(demand, schedule.stations,
+                                         schedule.starts)))
+            self._canon[counts] = value
+        return self._canon[counts]
+
+    def busy(self, layout: tuple) -> tuple[tuple[tuple[int, int], ...], ...]:
+        rows: list[list[tuple[int, int]]] = [[] for _ in self.profile]
+        for duration, station, start in layout:
+            rows[station].append(
+                (start, start + duration + self.transition))
+        return tuple(tuple(sorted(row)) for row in rows)
+
+    def free(self, layout: tuple, duration: int) -> tuple[tuple, ...]:
+        """The work-conserving placements: one earliest fit per station."""
+        spans = self.busy(layout)
+        cycle = duration + self.transition
+        found = []
+        for station, offered in enumerate(self.profile):
+            if duration not in offered:
+                continue
+            start = _earliest_start(spans[station], 0, self.bounds[duration],
+                                    cycle, self.window)
+            if start is None:
+                continue
+            found.append(layout + ((duration, station, start),))
+        return tuple(found)
+
+    @staticmethod
+    def distance(before: tuple, after: tuple) -> int:
+        """How many kept services change station between two dispositions."""
+        kept = 0
+        counts_before: dict[tuple[int, int], int] = {}
+        counts_after: dict[tuple[int, int], int] = {}
+        for duration, station, _ in before:
+            key = (duration, station)
+            counts_before[key] = counts_before.get(key, 0) + 1
+        for duration, station, _ in after:
+            key = (duration, station)
+            counts_after[key] = counts_after.get(key, 0) + 1
+        for key, count in counts_before.items():
+            kept += min(count, counts_after.get(key, 0))
+        return len(before) - kept
+
+    def _terminal(self, realised: tuple[int, ...], layout: tuple,
+                  moves: int) -> tuple[_PL_PIECE, ...]:
+        denominator = self.offline(realised)
+        if not denominator:
+            return _pl_constant(1)
+        return _pl_affine(Fraction(self.total(self.counts(layout)),
+                                   denominator),
+                          Fraction(-moves, denominator))
+
+    def _value(self, remaining: int, realised: tuple[int, ...], layout: tuple,
+               moves: int) -> tuple[_PL_PIECE, ...]:
+        if remaining == 0:
+            return self._terminal(realised, layout, moves)
+        worst = None
+        for duration in self.catalogue:
+            if self.bounds[duration] < 0:
+                continue
+            position = self.index[duration]
+            next_realised = list(realised)
+            next_realised[position] += 1
+            next_realised = tuple(next_realised)
+            next_counts = list(self.counts(layout))
+            next_counts[position] += 1
+            next_counts = tuple(next_counts)
+            free = self.free(layout, duration)
+            options = [(placement, 0) for placement in free]
+            if self.offline(next_counts) == self.total(next_counts):
+                target = self.canon(next_counts)
+                options.append((target, self.distance(layout, target)))
+            if free:
+                # Work-conserving: a free placement exists, so the arrival is
+                # served; the desk only chooses where.
+                best = None
+                for target, spent in options:
+                    candidate = self._dp(remaining - 1, next_realised, target,
+                                         moves + spent)
+                    best = (candidate if best is None
+                            else _pl_max(best, candidate))
+            else:
+                # Nowhere to put it for free: refuse it, or buy the repack.
+                best = self._dp(remaining - 1, next_realised, layout, moves)
+                for target, spent in options:
+                    best = _pl_max(
+                        best,
+                        self._dp(remaining - 1, next_realised, target,
+                                 moves + spent))
+            worst = best if worst is None else _pl_min(worst, best)
+        return _pl_constant(1) if worst is None else worst
+
+    def curve(self, size: int) -> tuple[_PL_PIECE, ...]:
+        if not isinstance(size, int) or isinstance(size, bool) or size < 1:
+            raise ValueError("the announced size must be positive")
+        return self._dp(size, self.zero, self.empty, 0)
+
+
+@dataclass(frozen=True)
+class MigrationCostCase:
+    """One (profile, window, size) and its exact value for every price."""
+
+    profile: tuple[tuple[int, ...], ...]
+    window: int
+    size: int
+    curve: tuple[_PL_PIECE, ...]
+
+    def value(self, cost) -> Fraction:
+        return _pl_value(self.curve, Fraction(cost))
+
+    @property
+    def initial(self) -> Fraction:
+        return _pl_value(self.curve, _PL_ZERO)
+
+    @property
+    def limit(self) -> Fraction:
+        return _pl_limit(self.curve)
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "estaciones": [list(station) for station in self.profile],
+            "ventana": self.window,
+            "citas": self.size,
+            "inicial": f"{self.initial.numerator}/"
+                       f"{self.initial.denominator}",
+            "limite": f"{self.limit.numerator}/{self.limit.denominator}",
+        }
+
+
+@dataclass(frozen=True)
+class MigrationCostCurve:
+    """The worst-case value of the cost game over a whole census family.
+
+    ``pieces`` is the lower envelope of the per-game curves: each row is
+    ``(start, base, slope)`` and governs ``base + slope * c`` from ``start``
+    up to the next row.  The family curve is continuous and non-increasing,
+    so the breakpoints are the only candidates for a change of regime.
+    """
+
+    catalogue: tuple[int, ...]
+    transition: int
+    profiles: tuple[tuple[tuple[int, ...], ...], ...]
+    first: int
+    last: int
+    step: int
+    max_items: int
+    window_mode: str
+    pieces: tuple[_PL_PIECE, ...]
+    cases: tuple[MigrationCostCase, ...]
+
+    def value(self, cost) -> Fraction:
+        return _pl_value(self.pieces, Fraction(cost))
+
+    @property
+    def initial(self) -> Fraction:
+        return self.value(0)
+
+    @property
+    def limit(self) -> Fraction:
+        return _pl_limit(self.pieces)
+
+    @property
+    def first_departure(self) -> Fraction | None:
+        """The first price at which the value is strictly below its ``c=0``."""
+        if self.pieces[0][2] < 0:
+            return _PL_ZERO
+        for left, _, slope in self.pieces[1:]:
+            if slope < 0:
+                return left
+        return None
+
+    @property
+    def collapse(self) -> Fraction | None:
+        """The first price at which the value reaches its ``c -> inf`` limit."""
+        last = self.pieces[-1]
+        if last[2] != 0:
+            return None
+        return last[0]
+
+    def witness(self, cost) -> tuple:
+        """The case that attains the family value at ``cost``."""
+        price = Fraction(cost)
+        best = None
+        for case in self.cases:
+            value = case.value(price)
+            row = (value, case.profile, case.window, case.size)
+            if best is None or (value, row[1], row[2], row[3]) < (
+                    best[0], best[1], best[2], best[3]):
+                best = row
+        return best
+
+    @property
+    def verdict(self) -> str:
+        if self.initial != H_ELQ_11_VALUE or self.limit != H_ELQ_9_VALUE:
+            return "NO_CONCLUYENTE"
+        if self.collapse is None or self.collapse <= 0:
+            return "REFUTADA"
+        return "CONFIRMADA"
+
+    def as_dict(self) -> dict[str, object]:
+        def fraction(value: Fraction) -> str:
+            return f"{value.numerator}/{value.denominator}"
+
+        def witness(cost) -> dict[str, object] | None:
+            row = self.witness(cost)
+            if row is None:
+                return None
+            value, profile, window, size = row
+            return {
+                "estaciones": [list(station) for station in profile],
+                "ventana": window,
+                "citas": size,
+                "fraccion": fraction(value),
+            }
+
+        collapse = self.collapse
+        departure = self.first_departure
+        return {
+            "catalogo": list(self.catalogue),
+            "transicion": self.transition,
+            "perfiles": [[list(station) for station in profile]
+                         for profile in self.profiles],
+            "ventanas": [self.first, self.last, self.step],
+            "citas_maximas": self.max_items,
+            "modo_ventanas": self.window_mode,
+            "curva": [
+                {
+                    "desde": fraction(left),
+                    "base": fraction(base),
+                    "pendiente": fraction(slope),
+                }
+                for left, base, slope in self.pieces
+            ],
+            "valor_inicial": fraction(self.initial),
+            "valor_limite": fraction(self.limit),
+            "primer_cambio": None if departure is None else fraction(departure),
+            "colapso": None if collapse is None else fraction(collapse),
+            "testigo_inicial": witness(0),
+            "testigo_colapso": None if collapse is None else witness(collapse),
+            "veredicto": self.verdict,
+        }
+
+
+def _cost_checked(catalogue, transition, profiles, first, last, step,
+                  max_items, window_mode):
+    known, checked = _checked(catalogue, transition, profiles)
+    _check_positive(step, "step")
+    _check_positive(max_items, "max_items")
+    if first < 0 or last < first:
+        raise ValueError(f"bad window range {first}..{last}")
+    if window_mode not in ("holgada", "ajustada"):
+        raise ValueError(f"unknown window mode {window_mode!r}")
+    return known, checked
+
+
+def migration_cost_curve(catalogue: tuple[int, ...] | list[int],
+                         transition: int,
+                         profiles: tuple[tuple[tuple[int, ...], ...], ...]
+                         | list[tuple[tuple[int, ...], ...]],
+                         first: int, last: int, step: int = 30,
+                         max_items: int = 4,
+                         window_mode: str = "ajustada") -> MigrationCostCurve:
+    """The exact worst-case value for every rational price per reassignment.
+
+    Every profile, window and announced size is solved once, symbolically in
+    ``c``.  The family value is the lower envelope of those curves; the two
+    endpoints are the H_ELQ_11 value (``c = 0``) and the H_ELQ_9 value
+    (``c -> infinity``), and the breakpoints are computed exactly, never by a
+    floating bisection.
+    """
+    known, checked = _cost_checked(catalogue, transition, profiles, first,
+                                   last, step, max_items, window_mode)
+    cases = []
+    pieces = None
+    for window in range(first, last + 1, step):
+        for profile in checked:
+            game = _CostGame(known, transition, profile, window, step,
+                             window_mode)
+            for size in range(1, max_items + 1):
+                curve = game.curve(size)
+                case = MigrationCostCase(profile, window, size, curve)
+                cases.append(case)
+                pieces = curve if pieces is None else _pl_min(pieces, curve)
+    if pieces is None:
+        pieces = _pl_constant(1)
+    return MigrationCostCurve(known, transition, checked, first, last, step,
+                              max_items, window_mode, pieces, tuple(cases))
+
+
+def migration_cost_value(catalogue: tuple[int, ...] | list[int],
+                         transition: int,
+                         profile: tuple[tuple[int, ...], ...]
+                         | list[tuple[int, ...]],
+                         window: int, step: int = 30, size: int = 4,
+                         cost=0,
+                         window_mode: str = "ajustada") -> Fraction:
+    """One game's exact value at one rational price per reassignment."""
+    known, checked = _checked(catalogue, transition, (profile,))
+    _check_window(window)
+    _check_positive(step, "step")
+    if window_mode not in ("holgada", "ajustada"):
+        raise ValueError(f"unknown window mode {window_mode!r}")
+    price = Fraction(cost)
+    if price < 0:
+        raise ValueError("the migration cost cannot be negative")
+    game = _CostGame(known, transition, checked[0], window, step, window_mode)
+    return _pl_value(game.curve(size), price)
+
+
 @dataclass(frozen=True)
 class MinimaxCensus:
     """Every arrival order under the minimax desk rule, and the online rules."""
@@ -1006,6 +1595,26 @@ class MinimaxCensus:
     decomposition: tuple[tuple[str, LossDecomposition], ...] = ()
     decomposition_violations: int = 0
     oracle_nodes: int = 0
+    ratio_migration: Fraction = Fraction(1, 1)
+    witness_migration: tuple = ()
+    migration_moves: int = 0
+    migration_violations: int = 0
+    recoverable_cases: int = 0
+    recoverable_minutes: int = 0
+    migration_regressions: int = 0
+    migration_regression_minutes: int = 0
+    irreducible_regret: int = 0
+    migration_minutes: int = 0
+
+    @property
+    def net_recovery(self) -> int:
+        """Minutes the causal move adds over the minimax rule, net of losses."""
+        return self.recoverable_minutes - self.migration_regression_minutes
+
+    @property
+    def partition_holds(self) -> bool:
+        """``regret = net recovery + irreducible uncertainty``, exactly."""
+        return self.lost_minutes == self.net_recovery + self.irreducible_regret
 
     @property
     def net(self) -> int:
@@ -1021,7 +1630,8 @@ class MinimaxCensus:
 
     @property
     def verdict(self) -> str:
-        if self.discrepancies or self.decomposition_violations:
+        if (self.discrepancies or self.decomposition_violations
+                or self.migration_violations):
             return "NO_CONCLUYENTE"
         return "REFUTADA" if self.beats_bound else "CONFIRMADA"
 
@@ -1083,6 +1693,7 @@ class MinimaxCensus:
                 "potencial_semigrupo": game_witness(self.witness_potential),
                 "escasez_semigrupo": game_witness(self.witness_scarcity),
                 "reserva_especialista": game_witness(self.witness_reserve),
+                "reasignacion_minima": game_witness(self.witness_migration),
                 "minimo_peor_caso": game_witness(self.witness),
             },
             "perdidas_por_politica": [
@@ -1095,6 +1706,24 @@ class MinimaxCensus:
             ],
             "descomposicion_violaciones": self.decomposition_violations,
             "nodos_oraculo": self.oracle_nodes,
+            "reasignacion_minima": {
+                "fraccion": f"{self.ratio_migration.numerator}/"
+                            f"{self.ratio_migration.denominator}",
+                "migraciones_ejecutadas": self.migration_moves,
+                "violaciones": self.migration_violations,
+                "minutos_servidos": self.migration_minutes,
+                "recuperable": {
+                    "casos": self.recoverable_cases,
+                    "minutos": self.recoverable_minutes,
+                },
+                "regresiones": {
+                    "casos": self.migration_regressions,
+                    "minutos": self.migration_regression_minutes,
+                },
+                "recuperable_neto": self.net_recovery,
+                "irreducible": self.irreducible_regret,
+                "particion": self.partition_holds,
+            },
             "contra_menor_catalogo": {
                 "mejora": {"casos": self.better_cases,
                             "minutos": self.better_minutes},
@@ -1149,6 +1778,7 @@ def minimax_census(catalogue: tuple[int, ...] | list[int], transition: int,
     ratio_potential = Fraction(1, 1)
     ratio_scarcity = Fraction(1, 1)
     ratio_reserve = Fraction(1, 1)
+    ratio_migration = Fraction(1, 1)
     empty = ((), checked[0], 0, (), 0, 0)
     witness = empty
     witness_first = empty
@@ -1156,10 +1786,11 @@ def minimax_census(catalogue: tuple[int, ...] | list[int], transition: int,
     witness_potential = empty
     witness_scarcity = empty
     witness_reserve = empty
+    witness_migration = empty
     policy_losses = {policy: [0, 0] for policy in
                      ("primero_libre", "menor_catalogo", "potencial_semigrupo",
                       "escasez_semigrupo", "reserva_especialista",
-                      "minimo_peor_caso")}
+                      "reasignacion_minima", "minimo_peor_caso")}
     better_cases = 0
     better_minutes = 0
     worse_cases = 0
@@ -1175,7 +1806,16 @@ def minimax_census(catalogue: tuple[int, ...] | list[int], transition: int,
     served_by_policy = {policy: 0 for policy in
                         ("primero_libre", "menor_catalogo",
                          "potencial_semigrupo", "escasez_semigrupo",
-                         "reserva_especialista", "minimo_peor_caso")}
+                         "reserva_especialista", "reasignacion_minima",
+                         "minimo_peor_caso")}
+    migration_moves = 0
+    migration_minutes = 0
+    migration_violations = 0
+    recoverable_cases = 0
+    recoverable_minutes = 0
+    migration_regressions = 0
+    migration_regression_minutes = 0
+    irreducible_regret = 0
     for window in range(first, last + 1, step):
         for profile in checked:
             game = games[(profile, window)]
@@ -1217,6 +1857,9 @@ def minimax_census(catalogue: tuple[int, ...] | list[int], transition: int,
                     reserve = _online(trips, profile, transition, window,
                                       "reserva_especialista", order,
                                       _earliest_start)
+                    migration = game.migration_play(trips, order)
+                    migration_violations += len(schedule_violations(
+                        trips, profile, transition, window, migration))
                     cases += 1
                     requested_minutes += sum(
                         duration + transition for duration in demand)
@@ -1233,6 +1876,7 @@ def minimax_census(catalogue: tuple[int, ...] | list[int], transition: int,
                             ("potencial_semigrupo", potential),
                             ("escasez_semigrupo", scarcity),
                             ("reserva_especialista", reserve),
+                            ("reasignacion_minima", migration),
                             ("minimo_peor_caso", served)):
                         served_by_policy[policy] += schedule.minutes
                         if schedule.minutes > optimum.minutes:
@@ -1250,6 +1894,7 @@ def minimax_census(catalogue: tuple[int, ...] | list[int], transition: int,
                                 ("potencial_semigrupo", potential),
                                 ("escasez_semigrupo", scarcity),
                                 ("reserva_especialista", reserve),
+                                ("reasignacion_minima", migration),
                                 ("minimo_peor_caso", served)):
                             value = Fraction(schedule.minutes, scheduled)
                             if value > 1:
@@ -1278,6 +1923,11 @@ def minimax_census(catalogue: tuple[int, ...] | list[int], transition: int,
                                 witness_reserve = (trips, profile, window,
                                                    order, schedule.minutes,
                                                    scheduled)
+                            elif policy == "reasignacion_minima" and value < ratio_migration:
+                                ratio_migration = value
+                                witness_migration = (trips, profile, window,
+                                                     order, schedule.minutes,
+                                                     scheduled)
                             elif policy == "minimo_peor_caso" and value < ratio:
                                 ratio = value
                                 witness = (trips, profile, window, order,
@@ -1296,6 +1946,17 @@ def minimax_census(catalogue: tuple[int, ...] | list[int], transition: int,
                     elif potential_improvement < 0:
                         potential_worse_cases += 1
                         potential_worse_minutes += -potential_improvement
+                    migration_moves += migration.migrations
+                    migration_minutes += migration.minutes
+                    regret = optimum.minutes - served.minutes
+                    gain = migration.minutes - served.minutes
+                    if gain > 0:
+                        recoverable_cases += 1
+                        recoverable_minutes += min(regret, gain)
+                    elif gain < 0:
+                        migration_regressions += 1
+                        migration_regression_minutes += -gain
+    irreducible_regret = oracle_minutes - migration_minutes
     return MinimaxCensus(
         known, transition, checked, first, last, step, max_items, window_mode,
         cases, loss_cases, lost_minutes, requested_minutes, ratio_cases, ratio,
@@ -1313,7 +1974,10 @@ def minimax_census(catalogue: tuple[int, ...] | list[int], transition: int,
                 requested_minutes - oracle_minutes,
                 oracle_minutes - served_by_policy[policy], oracle_nodes))
             for policy in served_by_policy),
-        decomposition_violations, oracle_nodes)
+        decomposition_violations, oracle_nodes, ratio_migration,
+        witness_migration, migration_moves, migration_violations,
+        recoverable_cases, recoverable_minutes, migration_regressions,
+        migration_regression_minutes, irreducible_regret, migration_minutes)
 
 
 def minimo_peor_caso(catalogue: tuple[int, ...] | list[int], transition: int,
@@ -1343,3 +2007,33 @@ def minimo_peor_caso(catalogue: tuple[int, ...] | list[int], transition: int,
                  wait)
     schedule, _ = game.play(trips, checked_order)
     return schedule
+
+
+def minimo_peor_caso_migracion(
+        catalogue: tuple[int, ...] | list[int], transition: int,
+        profile: tuple[tuple[int, ...], ...] | list[tuple[int, ...]],
+        window: int, step: int,
+        bookings, order: tuple[int, ...] | list[int] | None = None,
+        window_mode: str = "ajustada") -> OnlineSchedule:
+    """The minimax desk rule with one causal reassignment per blocked arrival.
+
+    This is the H_ELQ_12b policy.  It starts from the exact worst-case rule of
+    :func:`minimo_peor_caso` and adds the minimal move: when an arrival that
+    only one station can serve finds that station full and another station is
+    free at the same mesh instant for a service already placed there, the
+    active service moves and the arrival takes its place.  The schedule it
+    returns carries ``migrations``.
+    """
+    known, checked = _checked(catalogue, transition, (profile,))
+    _check_window(window)
+    _check_positive(step, "step")
+    if window_mode not in ("holgada", "ajustada"):
+        raise ValueError(f"unknown window mode {window_mode!r}")
+    trips = tuple((int(duration), int(a), int(b))
+                  for duration, a, b in bookings)
+    if not trips:
+        raise ValueError("at least one booking is required")
+    checked_order = (tuple(range(len(trips))) if order is None
+                     else _check_order(order, len(trips)))
+    game = _Game(known, transition, checked[0], window, step, window_mode)
+    return game.migration_play(trips, checked_order)

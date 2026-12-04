@@ -53,6 +53,7 @@ from exact_lattice_quantiles.hetero import (capacity_oracle_package,
                                             online_oracle, online_schedule,
                                             online_sweep, optimo_offline,
                                             potential_loss,
+                                            schedule_violations,
                                             verify_hetero_receipt_text,
                                             write_hetero_package)
 from exact_lattice_quantiles.sequence import (autonomous_verifier_text,
@@ -60,7 +61,11 @@ from exact_lattice_quantiles.sequence import (autonomous_verifier_text,
                                               diagnostic_sheet,
                                               write_diagnostic_package)
 from exact_lattice_quantiles.minimax import (H_ELQ_11_GAP, H_ELQ_11_VALUE,
+                                             H_ELQ_12_C_STAR,
+                                             H_ELQ_12_FIRST_BREAK,
                                              H_ELQ_8_FLOOR, MINIMAX_POLICY,
+                                             migration_cost_curve,
+                                             migration_cost_value,
                                              migration_floor, migration_value,
                                              migration_witness, minimax_census,
                                              minimax_value, minimo_peor_caso,
@@ -744,7 +749,7 @@ class DecompositionTest(unittest.TestCase):
         self.assertGreater(census.oracle_nodes, 0)
         totals = {policy: split
                   for policy, split in census.decomposition}
-        self.assertEqual(len(totals), 6)
+        self.assertEqual(len(totals), 7)
         for policy, split in totals.items():
             self.assertTrue(split.holds, policy)
             self.assertEqual(split.requested, 1327120)
@@ -757,10 +762,11 @@ class DecompositionTest(unittest.TestCase):
         self.assertEqual(totals["potencial_semigrupo"].regret, 23165)
         self.assertEqual(totals["escasez_semigrupo"].regret, 18190)
         self.assertEqual(totals["reserva_especialista"].regret, 18190)
+        self.assertEqual(totals["reasignacion_minima"].regret, 17540)
         payload = census.as_dict()
         self.assertEqual(payload["descomposicion_violaciones"], 0)
         self.assertEqual(payload["nodos_oraculo"], census.oracle_nodes)
-        self.assertEqual(len(payload["descomposicion_perdida"]), 6)
+        self.assertEqual(len(payload["descomposicion_perdida"]), 7)
 
     def test_the_cli_reports_the_migration_and_the_split_only_when_asked(self) -> None:
         common = ("agenda-minimax", "--perfiles", "30,45|30,60,90",
@@ -1305,6 +1311,258 @@ class CaseAgendaTest(unittest.TestCase):
             case_from_data(dict(base, llegada=[0, 1, 2]))
         with self.assertRaises(ValueError):
             case_from_data(dict(base, politica="codicioso"))
+
+
+class MigrationCostTest(unittest.TestCase):
+    """H_ELQ_12a: the exact price of a reassignment, break by break."""
+
+    profiles = (((30, 45, 60, 90), (30,)),
+                ((30, 45, 60, 90), (30, 60)),
+                ((30, 45), (30, 60, 90)),
+                ((30, 60), (60,)))
+
+    def curve(self):
+        return migration_cost_curve(CATALOGUE, TRANSITION, self.profiles,
+                                    180, 360, 60, 4)
+
+    def test_the_curve_starts_and_ends_at_the_two_known_values(self) -> None:
+        curve = self.curve()
+        self.assertEqual(curve.initial, H_ELQ_11_VALUE)
+        self.assertEqual(curve.limit, Fraction(4, 9))
+        self.assertEqual(curve.value(0), Fraction(11, 20))
+        self.assertEqual(curve.value(H_ELQ_12_C_STAR), Fraction(4, 9))
+        self.assertEqual(curve.value(10 ** 9), Fraction(4, 9))
+        self.assertEqual(curve.verdict, "CONFIRMADA")
+
+    def test_the_breakpoints_are_exact_and_the_curve_never_rises(self) -> None:
+        curve = self.curve()
+        self.assertEqual(curve.first_departure, H_ELQ_12_FIRST_BREAK)
+        self.assertEqual(curve.first_departure, Fraction(291, 4))
+        self.assertEqual(curve.collapse, H_ELQ_12_C_STAR)
+        self.assertEqual(curve.collapse, Fraction(100))
+        self.assertEqual(curve.value(Fraction(291, 4) - Fraction(1, 100)),
+                         Fraction(11, 20))
+        previous = curve.value(0)
+        for index, point in enumerate(curve.pieces):
+            self.assertEqual(curve.value(point[0]), previous)
+            if index + 1 < len(curve.pieces):
+                following = curve.pieces[index + 1][0]
+                self.assertGreaterEqual(following, point[0])
+                self.assertLessEqual(curve.value(following), previous)
+                previous = curve.value(following)
+
+    def test_one_game_matches_the_family_at_zero_and_at_infinity(self) -> None:
+        profile = ((30, 45), (30, 60, 90))
+        zero = migration_cost_value(CATALOGUE, TRANSITION, profile, 180, 60,
+                                    4, 0)
+        free = migration_cost_value(CATALOGUE, TRANSITION, profile, 180, 60,
+                                    4, 10 ** 9)
+        self.assertEqual(zero, migration_value(CATALOGUE, TRANSITION, profile,
+                                               180, 60, 4).value)
+        self.assertEqual(free, minimax_value(CATALOGUE, TRANSITION, profile,
+                                             180, 60, 4).value)
+        self.assertGreaterEqual(zero, free)
+        with self.assertRaises(ValueError):
+            migration_cost_value(CATALOGUE, TRANSITION, profile, 180, 60, 4,
+                                 Fraction(-1, 2))
+
+    def test_both_endpoints_match_the_earlier_games_in_all_64_cases(self) -> None:
+        for profile in self.profiles:
+            for window in (180, 240, 300, 360):
+                for size in (1, 2, 3, 4):
+                    zero = migration_cost_value(CATALOGUE, TRANSITION, profile,
+                                                window, 60, size, 0)
+                    free = migration_cost_value(CATALOGUE, TRANSITION, profile,
+                                                window, 60, size, 10 ** 9)
+                    self.assertEqual(zero, migration_value(
+                        CATALOGUE, TRANSITION, profile, window, 60,
+                        size).value, (profile, window, size))
+                    self.assertEqual(free, minimax_value(
+                        CATALOGUE, TRANSITION, profile, window, 60,
+                        size).value, (profile, window, size))
+
+    def test_the_cli_prints_the_curve_and_its_critical_prices(self) -> None:
+        common = ("agenda-minimax", "--first", "180", "--last", "360",
+                  "--step", "60", "--max-items", "4")
+        rc, text = run(*(common + ("--migrate-cost", "1/2", "--json")))
+        self.assertEqual(rc, 0, text)
+        payload = json.loads(text)
+        self.assertEqual(payload["valor_inicial"], "11/20")
+        self.assertEqual(payload["valor_limite"], "4/9")
+        self.assertEqual(payload["primer_cambio"], "291/4")
+        self.assertEqual(payload["colapso"], "100/1")
+        self.assertEqual(payload["veredicto"], "CONFIRMADA")
+        rc, text = run(*(common + ("--migrate-cost", "100")))
+        self.assertEqual(rc, 0, text)
+        self.assertIn("4/9", text)
+        self.assertIn("VERDICT H_ELQ_12a", text)
+
+
+class ReassignmentTest(unittest.TestCase):
+    """H_ELQ_12b: moving an active service, and the split it buys."""
+
+    profiles = (((30, 45, 60, 90), (30,)),
+                ((30, 45, 60, 90), (30, 60)),
+                ((30, 45), (30, 60, 90)),
+                ((30, 60), (60,)))
+
+    def test_the_witness_moves_exactly_one_service(self) -> None:
+        profile = ((30, 45, 60, 90), (30, 60))
+        trips = ((30, 0, 50), (30, 0, 50), (45, 0, 35))
+        schedule = online_schedule(CATALOGUE, TRANSITION, profile, 150,
+                                   trips, "reasignacion_minima", (0, 2, 1))
+        self.assertEqual(schedule.minutes, 135)
+        self.assertEqual(schedule.jobs, 3)
+        self.assertEqual(schedule.stations, (1, 1, 0))
+        self.assertEqual(schedule.starts, (0, 40, 0))
+        self.assertEqual(schedule.migrations, 1)
+        self.assertEqual(online_oracle(CATALOGUE, TRANSITION, profile, 150,
+                                       trips, "reasignacion_minima", (0, 2, 1)),
+                         (135, 3))
+        self.assertEqual(schedule_violations(trips, profile, TRANSITION, 150,
+                                             schedule), ())
+
+    def test_homogeneous_stations_never_move_a_service(self) -> None:
+        profile = (CATALOGUE, CATALOGUE)
+        trips = ((30, 0, 50), (30, 0, 50), (45, 0, 35))
+        for order in permutations(range(len(trips))):
+            schedule = online_schedule(CATALOGUE, TRANSITION, profile, 150,
+                                       trips, "reasignacion_minima", order)
+            self.assertEqual(schedule.migrations, 0)
+            self.assertEqual(schedule.policy, "reasignacion_minima")
+
+    def test_the_heterogeneous_package_refuses_what_it_cannot_verify(self) -> None:
+        with self.assertRaises(ValueError):
+            hetero_package(CATALOGUE, TRANSITION,
+                           ((30, 45, 60, 90), (30, 60)), 180,
+                           ((30, 0, 80), (30, 0, 80), (90, 0, 20)), "demo",
+                           policy="reasignacion_minima")
+        with self.assertRaises(ValueError):
+            hetero_autonomous_verifier_text("reasignacion_minima")
+
+    def test_the_regret_splits_into_recoverable_plus_future(self) -> None:
+        census = minimax_census(CATALOGUE, TRANSITION, self.profiles,
+                                180, 360, 60, 4)
+        self.assertEqual(census.cases, 5440)
+        self.assertEqual(census.migration_violations, 0)
+        self.assertEqual(census.migration_moves, 10)
+        self.assertEqual(census.recoverable_cases, 8)
+        self.assertEqual(census.recoverable_minutes, 440)
+        self.assertEqual(census.migration_regressions, 2)
+        self.assertEqual(census.migration_regression_minutes, 60)
+        self.assertEqual(census.net_recovery, 380)
+        self.assertEqual(census.irreducible_regret, 17540)
+        self.assertTrue(census.partition_holds)
+        self.assertEqual(census.lost_minutes,
+                         census.net_recovery + census.irreducible_regret)
+        self.assertEqual(census.lost_minutes,
+                         census.recoverable_minutes
+                         - census.migration_regression_minutes
+                         + census.irreducible_regret)
+        self.assertEqual(census.ratio_migration, Fraction(4, 9))
+        payload = census.as_dict()
+        self.assertEqual(payload["reasignacion_minima"]["particion"], True)
+        self.assertEqual(payload["reasignacion_minima"]["recuperable_neto"],
+                         380)
+        self.assertEqual(payload["reasignacion_minima"]["irreducible"], 17540)
+
+
+class MigrationOraclePackageTest(unittest.TestCase):
+    """H_ELQ_12b: the capacity package registers the reassignment schedule."""
+
+    demand = (30, 30, 45, 90)
+    windows = ((0, 80), (0, 80), (0, 65), (0, 20))
+
+    def package(self, policy: str = "reasignacion_minima") -> dict[str, str]:
+        return capacity_oracle_package(CATALOGUE, TRANSITION, 2, 180,
+                                       self.demand, self.windows, 0,
+                                       (0, 1, 2, 3), "demo", policy)
+
+    def test_the_receipt_registers_the_chosen_schedule(self) -> None:
+        files = self.package()
+        payload = json.loads(files["recibo_capacidad.json"])
+        self.assertEqual(payload["modelo"]["politica"],
+                         "reasignacion_minima")
+        record = payload["modelo"]["reasignacion_minima"]
+        self.assertEqual(record["estaciones"], [0, 0, 1, -1])
+        self.assertEqual(record["inicios"], [0, 40, 0, -1])
+        self.assertEqual(record["migraciones_ejecutadas"], 0)
+        self.assertEqual(payload["en_linea"]["migraciones_ejecutadas"], 0)
+        self.assertEqual(payload["reasignacion_minima"],
+                         {"migraciones_ejecutadas": 0,
+                          "estaciones_homogeneas": True})
+        self.assertIn("Reasignación mínima", files["HOJA_DIAGNOSTICO.md"])
+        for text in files.values():
+            self.assertNotIn("/Users", text)
+            self.assertNotIn("$HOME", text)
+        self.assertEqual(files, self.package())
+
+    def test_the_previous_package_stays_byte_identical(self) -> None:
+        first_free = self.package("primero_libre")
+        payload = json.loads(first_free["recibo_capacidad.json"])
+        self.assertNotIn("reasignacion_minima", payload)
+        self.assertNotIn("migraciones_ejecutadas", payload["en_linea"])
+        self.assertEqual(first_free["verificar_capacidad_autonomo.py"],
+                         capacity_oracle_verifier_text("primero_libre"))
+        self.assertEqual(first_free["verificar_capacidad_autonomo.py"],
+                         capacity_oracle_verifier_text())
+        self.assertNotEqual(first_free["verificar_capacidad_autonomo.py"],
+                            self.package()["verificar_capacidad_autonomo.py"])
+
+    def test_the_verifier_accepts_and_refuses_one_byte(self) -> None:
+        files = self.package()
+        with tempfile.TemporaryDirectory() as directory:
+            write_diagnostic_package(directory, files)
+            receipt = Path(directory) / "recibo_capacidad.json"
+            verifier = Path(directory) / "verificar_capacidad_autonomo.py"
+            accepted = subprocess.run([sys.executable, "-B", str(verifier),
+                                       str(receipt)], capture_output=True,
+                                      text=True)
+            self.assertEqual(accepted.returncode, 0, accepted.stderr)
+            raw = bytearray(receipt.read_bytes())
+            marker = b'"migraciones_ejecutadas":0'
+            index = raw.index(marker) + len(marker) - 1
+            raw[index] = ord("1")
+            receipt.write_bytes(bytes(raw))
+            refused = subprocess.run([sys.executable, "-B", str(verifier),
+                                      str(receipt)], capture_output=True,
+                                     text=True)
+        self.assertEqual(refused.returncode, 1)
+        self.assertIn("FALLA", refused.stdout)
+
+    def test_the_verifier_under_python_39(self) -> None:
+        candidates = [path for path in ("/usr/bin/python3", "python3")
+                      if Path(path).exists() or path == "python3"]
+        files = self.package()
+        checked = False
+        with tempfile.TemporaryDirectory() as directory:
+            write_diagnostic_package(directory, files)
+            receipt = Path(directory) / "recibo_capacidad.json"
+            verifier = Path(directory) / "verificar_capacidad_autonomo.py"
+            pristine = receipt.read_bytes()
+            for python in candidates:
+                version = subprocess.run([python, "-V"], capture_output=True,
+                                         text=True)
+                text = (version.stdout + version.stderr).strip()
+                if "3.9" not in text:
+                    continue
+                checked = True
+                receipt.write_bytes(pristine)
+                accepted = subprocess.run(
+                    [python, "-B", str(verifier), str(receipt)],
+                    capture_output=True)
+                self.assertEqual(accepted.returncode, 0, accepted.stderr)
+                raw = bytearray(receipt.read_bytes())
+                marker = b'"congestion_irreducible":40'
+                index = raw.index(marker) + len(marker) - 1
+                raw[index] = ord("1")
+                receipt.write_bytes(bytes(raw))
+                refused = subprocess.run(
+                    [python, "-B", str(verifier), str(receipt)],
+                    capture_output=True)
+                self.assertEqual(refused.returncode, 1)
+        if not checked:
+            self.skipTest("no Python 3.9 on this machine")
 
 
 if __name__ == "__main__":

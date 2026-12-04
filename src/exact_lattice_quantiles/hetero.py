@@ -811,9 +811,10 @@ class OnlineSchedule:
     mask: int
     stations: tuple[int, ...]
     starts: tuple[int, ...]
+    migrations: int = 0
 
     def as_dict(self) -> dict[str, object]:
-        return {
+        payload = {
             "politica": self.policy,
             "orden": list(self.order),
             "minutos_ciclo": self.minutes,
@@ -822,10 +823,14 @@ class OnlineSchedule:
             "estaciones": list(self.stations),
             "inicios": list(self.starts),
         }
+        if self.policy == "reasignacion_minima":
+            payload["migraciones_ejecutadas"] = self.migrations
+        return payload
 
 
 ONLINE_POLICIES = ("primero_libre", "menor_catalogo", "potencial_semigrupo",
-                   "escasez_semigrupo", "reserva_especialista")
+                   "escasez_semigrupo", "reserva_especialista",
+                   "reasignacion_minima")
 
 
 def _check_policy(policy: str) -> str:
@@ -895,11 +900,101 @@ def potential_loss(offered: tuple[int, ...], transition: int, window: int,
             - max_upto(window - after, pattern))
 
 
+def _span_free(busy: tuple[tuple[int, int], ...], start: int,
+               cycle: int) -> bool:
+    """Whether ``[start, start + cycle)`` misses every busy span."""
+    end = start + cycle
+    return all(end <= left or start >= right for left, right in busy)
+
+
+def schedule_violations(bookings: tuple[tuple[int, int, int], ...],
+                        catalogues: tuple[tuple[int, ...], ...],
+                        transition: int, window: int,
+                        schedule: OnlineSchedule) -> tuple[str, ...]:
+    """Check one online schedule without trusting how it was built.
+
+    The check is independent of every desk rule: it walks the bookings and the
+    stations and reports any placement outside its window or station catalogue,
+    any overlap on a station, any booking listed twice, and any disagreement
+    between the summary numbers and the placements.  Duration conservation is
+    structural -- each kept booking contributes ``duration + transition`` -- and
+    is recomputed here from the bookings, never from the schedule's total.
+    """
+    problems: list[str] = []
+    count = len(bookings)
+    if len(schedule.starts) != count or len(schedule.stations) != count:
+        problems.append("the schedule does not have one row per booking")
+        return tuple(problems)
+    per_station: list[list[tuple[int, int]]] = [[] for _ in catalogues]
+    served = []
+    mask = 0
+    minutes = 0
+    for index, (duration, a, b) in enumerate(bookings):
+        start = schedule.starts[index]
+        station = schedule.stations[index]
+        if start < 0 or station < 0:
+            if start >= 0 or station >= 0:
+                problems.append(f"booking {index} is half placed")
+            continue
+        if station >= len(catalogues):
+            problems.append(f"booking {index} is on unknown station {station}")
+            continue
+        if duration not in catalogues[station]:
+            problems.append(f"booking {index} is on a station without its "
+                            f"duration")
+        cycle = duration + transition
+        if start < a or start > b or start + cycle > window:
+            problems.append(f"booking {index} is outside its window")
+        per_station[station].append((start, start + cycle))
+        served.append(index)
+        mask |= 1 << index
+        minutes += cycle
+    for station, spans in enumerate(per_station):
+        spans.sort()
+        for (left_start, left_end), (right_start, _) in zip(spans, spans[1:]):
+            if left_end > right_start:
+                problems.append(f"station {station} overlaps at {right_start}")
+    if schedule.jobs != len(served):
+        problems.append("the job count does not match the placements")
+    if schedule.minutes != minutes:
+        problems.append("the served minutes do not match the placements")
+    if schedule.mask != mask:
+        problems.append("the served mask does not match the placements")
+    return tuple(problems)
+
+
+def _online_migration(
+        bookings: tuple[tuple[int, int, int], ...],
+        catalogues: tuple[tuple[int, ...], ...], transition: int, window: int,
+        order: tuple[int, ...],
+        find_start) -> OnlineSchedule:
+    """The causal rule that moves one service to free an exclusive station.
+
+    The desk follows the exact minimax rule of ``minimo_peor_caso`` and, when
+    an arrival that only one station can serve finds that station full, moves
+    one service already placed there to a station that offers its duration and
+    is free at the same mesh instant (same start, same cycle).  The moved
+    service is continuous and the arrival keeps its own window.  One move per
+    arrival, and only when the arrival fits afterwards.  The count is exact.
+    """
+    from .minimax import minimo_peor_caso_migracion
+
+    known = tuple(sorted({duration for station in catalogues
+                          for duration in station}
+                         | {duration for duration, _, _ in bookings}))
+    return minimo_peor_caso_migracion(
+        known, transition, catalogues, window, 30, bookings, order,
+        "holgada")
+
+
 def _online(
         bookings: tuple[tuple[int, int, int], ...],
         catalogues: tuple[tuple[int, ...], ...], transition: int, window: int,
         policy: str, order: tuple[int, ...],
         find_start) -> OnlineSchedule:
+    if policy == "reasignacion_minima":
+        return _online_migration(bookings, catalogues, transition, window,
+                                 order, find_start)
     busy: list[list[tuple[int, int]]] = [[] for _ in catalogues]
     patterned = policy in ("potencial_semigrupo", "escasez_semigrupo")
     patterns = ([apery(cycles(offered, transition)) for offered in catalogues]
@@ -2397,6 +2492,11 @@ def hetero_receipt_from_case(catalogue: tuple[int, ...] | list[int],
     arrival_block = None
     if agenda:
         _check_policy(policy)
+        if policy == "reasignacion_minima":
+            raise ValueError(
+                "the heterogeneous package does not register the "
+                "reassignment schedule yet; use the capacity package or the "
+                "agenda census for H_ELQ_12b")
         checked_order = (tuple(range(len(trips))) if order is None
                          else _check_order(order, len(trips)))
         scheduled = _schedule(demand, transition, stations, window, pairs,
@@ -3400,6 +3500,10 @@ def hetero_autonomous_verifier_text(policy: str = "primero_libre") -> str:
         return _escasez_verifier_text()
     if policy == "reserva_especialista":
         return _reserva_verifier_text()
+    if policy == "reasignacion_minima":
+        raise ValueError("the heterogeneous verifier does not check the "
+                         "reassignment schedule; use the capacity verifier "
+                         "for H_ELQ_12b")
     return _HETERO_VERIFIER_TEXT
 
 
@@ -3646,6 +3750,46 @@ def online(trips, stations, capacity, tau, order):
             "estaciones": assigned, "inicios": starts}
 '''
 
+_RECORDED_SCHEDULE = '''def recorded_schedule(trips, stations, capacity, tau, order, record):
+    assigned = [int(value) for value in record["estaciones"]]
+    starts = [int(value) for value in record["inicios"]]
+    migrations = record.get("migraciones_ejecutadas", 0)
+    if (not isinstance(migrations, int) or isinstance(migrations, bool)
+            or migrations < 0):
+        raise ValueError("migraciones_ejecutadas invalido")
+    if migrations != 0:
+        raise ValueError("estaciones homogeneas no admiten migraciones")
+    if len(assigned) != len(trips) or len(starts) != len(trips):
+        raise ValueError("la agenda registrada no cubre las citas")
+    busy = [[] for _ in range(stations)]
+    minutes = 0
+    jobs = 0
+    mask = 0
+    for index in order:
+        duration, a, b = trips[index]
+        cycle = duration + tau
+        station = assigned[index]
+        start = starts[index]
+        if station < 0:
+            if start != -1:
+                raise ValueError("cita descartada con inicio registrado")
+            continue
+        if station >= stations or start < a or start > b:
+            raise ValueError("cita fuera de su ventana o estacion")
+        if start + cycle > capacity:
+            raise ValueError("cita fuera de la ventana de capacidad")
+        for left, right in busy[station]:
+            if not (start + cycle <= left or start >= right):
+                raise ValueError("solapamiento en la agenda registrada")
+        busy[station].append((start, start + cycle))
+        minutes += cycle
+        jobs += 1
+        mask |= 1 << index
+    return {"minutos_ciclo": minutes, "citas": jobs, "mascara": mask,
+            "estaciones": assigned, "inicios": starts,
+            "migraciones_ejecutadas": migrations}
+'''
+
 _ORACLE_AGENDA = '''    if "llegada" not in model:
         raise ValueError("el recibo extendido necesita una llegada")
     order = tuple(int(index) for index in model["llegada"])
@@ -3682,28 +3826,112 @@ _ORACLE_AGENDA = '''    if "llegada" not in model:
     }
 '''
 
+_MIGRATION_AGENDA = '''    if "llegada" not in model:
+        raise ValueError("el recibo extendido necesita una llegada")
+    order = tuple(int(index) for index in model["llegada"])
+    if sorted(order) != list(range(len(trips))):
+        raise ValueError("llegada no es una permutacion de las citas")
+    policy = model.get("politica", "primero_libre")
+    if policy == "primero_libre":
+        real = online(trips, stations, window, tau, order)
+    elif policy == "reasignacion_minima":
+        real = recorded_schedule(trips, stations, window, tau, order,
+                                 model["reasignacion_minima"])
+    else:
+        raise ValueError("politica desconocida")
+    demand_minutes = sum(cycles)
+    congestion = demand_minutes - minutes
+    regret = minutes - real["minutos_ciclo"]
+    if congestion < 0 or regret < 0:
+        raise ValueError("la descomposicion no es telescopica")
+    en_linea = {
+        "politica": policy, "orden": list(order),
+        "minutos_ciclo": real["minutos_ciclo"], "citas": real["citas"],
+        "mascara": real["mascara"], "estaciones": real["estaciones"],
+        "inicios": real["inicios"]}
+    extra = {}
+    if policy == "reasignacion_minima":
+        en_linea["migraciones_ejecutadas"] = real["migraciones_ejecutadas"]
+        extra["reasignacion_minima"] = {
+            "migraciones_ejecutadas": real["migraciones_ejecutadas"],
+            "estaciones_homogeneas": True}
+    agenda = {
+        "oraculo_offline": {
+            "minutos": minutes, "citas": jobs,
+            "nota": "H_ELQ_11b: optimo exacto con ventanas"},
+        "en_linea": en_linea,
+        "descomposicion_perdida": {
+            "demanda": demand_minutes, "optimo": minutes,
+            "servido": real["minutos_ciclo"],
+            "congestion_irreducible": congestion,
+            "arrepentimiento_online": regret,
+            "fraccion_congestion": fraction_text(congestion, demand_minutes),
+            "fraccion_arrepentimiento": fraction_text(regret,
+                                                      demand_minutes),
+            "identidad": (congestion + regret
+                          == demand_minutes - real["minutos_ciclo"])},
+    }
+'''
 
-def capacity_oracle_verifier_text() -> str:
+
+def capacity_oracle_verifier_text(policy: str = "primero_libre") -> str:
     """The capacity verifier with the H_ELQ_11b split grafted in.
 
     Four exact insertions: the first-free ``online`` rule, the arrival block in
     ``build``, the rebuilt model that carries the order, and the three extra
     fields.  The base template is the same one the capacity package ships, so
     every graft is checked to land once and a drifting template fails loudly.
+
+    ``reasignacion_minima`` asks for a fifth insertion: ``recorded_schedule``
+    checks the station-by-station feasibility of the schedule the policy chose,
+    because a homogeneous desk has no exclusive arrival and the move count is
+    fixed at zero.  The text for every earlier policy is returned byte for
+    byte.
     """
+    if policy not in ("primero_libre", "reasignacion_minima"):
+        raise ValueError(f"unknown capacity policy {policy!r}")
+    migration = policy == "reasignacion_minima"
+    functions = _ORACLE_FUNCTIONS + (_RECORDED_SCHEDULE if migration else "")
+    agenda = _MIGRATION_AGENDA if migration else _ORACLE_AGENDA
+    rebuilt = (
+        "    rebuilt = {\"rotulo\": model[\"rotulo\"],\n"
+        "               \"catalogo\": list(catalogue), \"transicion\": tau,\n"
+        "               \"estaciones\": stations, \"ventana\": window,\n"
+        "               \"citas\": [[d, a, b] for d, a, b in trips],\n"
+        "               \"cancelacion_en\": at, \"llegada\": list(order),\n"
+        "               \"politica\": policy}\n")
+    if migration:
+        rebuilt += (
+            "    if policy == \"reasignacion_minima\":\n"
+            "        rebuilt[\"reasignacion_minima\"] = "
+            "model[\"reasignacion_minima\"]\n")
+    rebuilt += (
+        "    return {\n"
+        '        "modelo": rebuilt,\n'
+        '        "solicitado": {"citas": len(trips),\n')
+    fields = (
+        '        "hash_scope": "canonical JSON of this object without the '
+        'sha256 field",\n'
+        '        "oraculo_offline": agenda["oraculo_offline"],\n'
+        '        "en_linea": agenda["en_linea"],\n'
+        '        "descomposicion_perdida": '
+        'agenda["descomposicion_perdida"],\n')
+    if migration:
+        fields += "        **extra,\n"
+    fields += "    }\n"
     text = autonomous_verifier_text()
     text = _replace_once(
         text,
         "    return max([0] + reachable)\n"
         "def pack_feasible(items, stations, capacity):\n",
-        "    return max([0] + reachable)\n" + _ORACLE_FUNCTIONS
+        "    return max([0] + reachable)\n" + functions
         + "def pack_feasible(items, stations, capacity):\n")
     text = _replace_once(
         text,
         "    minutes, jobs = schedule(cycles, windows, stations, window)\n"
         "    horizon = window - at\n",
         "    minutes, jobs = schedule(cycles, windows, stations, window)\n"
-        + _ORACLE_AGENDA
+        + agenda
         + "    horizon = window - at\n")
     text = _replace_once(
         text,
@@ -3716,28 +3944,13 @@ def capacity_oracle_verifier_text() -> str:
         '                   "citas": [[d, a, b] for d, a, b in trips],\n'
         '                   "cancelacion_en": at},\n'
         '        "solicitado": {"citas": len(trips),\n',
-        "    loss = packed - minutes\n"
-        "    rebuilt = {\"rotulo\": model[\"rotulo\"],\n"
-        "               \"catalogo\": list(catalogue), \"transicion\": tau,\n"
-        "               \"estaciones\": stations, \"ventana\": window,\n"
-        "               \"citas\": [[d, a, b] for d, a, b in trips],\n"
-        "               \"cancelacion_en\": at, \"llegada\": list(order),\n"
-        "               \"politica\": policy}\n"
-        "    return {\n"
-        '        "modelo": rebuilt,\n'
-        '        "solicitado": {"citas": len(trips),\n')
+        "    loss = packed - minutes\n" + rebuilt)
     text = _replace_once(
         text,
         '        "hash_scope": "canonical JSON of this object without the '
         'sha256 field",\n'
         "    }\n",
-        '        "hash_scope": "canonical JSON of this object without the '
-        'sha256 field",\n'
-        '        "oraculo_offline": agenda["oraculo_offline"],\n'
-        '        "en_linea": agenda["en_linea"],\n'
-        '        "descomposicion_perdida": '
-        'agenda["descomposicion_perdida"],\n'
-        "    }\n")
+        fields)
     return text
 
 
@@ -3772,6 +3985,21 @@ def capacity_oracle_sheet(payload: dict[str, object]) -> str:
         "futuro; el arrepentimiento es lo que el mostrador pierde por no "
         "verlo. La suma es exacta, en minutos, sin estimaciones.",
     ]
+    if "reasignacion_minima" in payload:
+        move = payload["reasignacion_minima"]
+        lines.extend([
+            "",
+            "## Reasignación mínima (H_ELQ_12b)",
+            "",
+            f"- Migraciones ejecutadas: "
+            f"{move['migraciones_ejecutadas']}.",
+            "- Estaciones homogéneas: ninguna cita es exclusiva de una "
+            "estación, así que la política no tiene una llegada que "
+            "desbloquear y se reduce a la regla minimax exacta.",
+            "- La agenda registrada se verifica estación por estación "
+            "(ventana, no-solapamiento y duración); el recuento de "
+            "migraciones queda fijado en cero por esa misma homogeneidad.",
+        ])
     return text + "\n".join(lines) + "\n"
 
 
@@ -3790,12 +4018,15 @@ def capacity_oracle_package(catalogue: tuple[int, ...] | list[int],
     and three derived fields: the exact offline oracle, the online schedule and
     the split of the loss into irreducible congestion and online regret.  The
     stations are homogeneous, so ``menor_catalogo`` would pick the same station
-    as ``primero_libre``; only the first-free rule is accepted.
+    as ``primero_libre``; only that rule and ``reasignacion_minima`` are
+    accepted.  A homogeneous desk never sees an exclusive arrival, so the
+    reassignment policy is exactly the minimax rule and its move count is
+    ``0``: the registered schedule is still checked station by station.
     """
-    if policy != "primero_libre":
+    if policy not in ("primero_libre", "reasignacion_minima"):
         raise ValueError("the capacity receipt is homogeneous: every station "
                          "offers the same catalogue, so only primero_libre "
-                         "has a distinct meaning")
+                         "and reasignacion_minima have a distinct meaning")
     if len(demand) != len(windows):
         raise ValueError(f"{len(demand)} bookings but {len(windows)} windows")
     bookings = tuple((int(duration), int(a), int(b))
@@ -3827,10 +4058,21 @@ def capacity_oracle_package(catalogue: tuple[int, ...] | list[int],
         raise RuntimeError("the decomposition measures a different demand")
     payload["modelo"]["llegada"] = list(arrival)
     payload["modelo"]["politica"] = policy
+    if policy == "reasignacion_minima":
+        payload["modelo"]["reasignacion_minima"] = {
+            "estaciones": list(served.stations),
+            "inicios": list(served.starts),
+            "migraciones_ejecutadas": served.migrations,
+        }
     payload["oraculo_offline"] = {"minutos": optimum.minutes,
                                   "citas": optimum.jobs,
                                   "nota": _ORACLE_NOTE}
     payload["en_linea"] = served.as_dict()
+    if policy == "reasignacion_minima":
+        payload["reasignacion_minima"] = {
+            "migraciones_ejecutadas": served.migrations,
+            "estaciones_homogeneas": True,
+        }
     payload["descomposicion_perdida"] = {
         "demanda": split.requested,
         "optimo": split.optimum,
@@ -3847,6 +4089,6 @@ def capacity_oracle_package(catalogue: tuple[int, ...] | list[int],
     text = canonical(payload)
     return {
         "recibo_capacidad.json": text + "\n",
-        "verificar_capacidad_autonomo.py": capacity_oracle_verifier_text(),
+        "verificar_capacidad_autonomo.py": capacity_oracle_verifier_text(policy),
         "HOJA_DIAGNOSTICO.md": capacity_oracle_sheet(payload),
     }

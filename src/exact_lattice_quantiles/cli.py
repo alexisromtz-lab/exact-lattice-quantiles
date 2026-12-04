@@ -55,8 +55,8 @@ from .hetero import (capacity_oracle_package, case_from_data, example_case,
                      relocation_sweep, verify_hetero_receipt_text,
                      write_hetero_package)
 from .minimax import (H_ELQ_8_FLOOR, H_ELQ_9_WITNESS_WINDOW,
-                      MINIMAX_POLICY, migration_floor, minimax_census,
-                      wait_floor)
+                      MINIMAX_POLICY, migration_cost_curve, migration_floor,
+                      minimax_census, wait_floor)
 from .lattice import (TABLE_BUDGET, MaskTableTooLarge, carriers, cell_widths,
                       grids, mask_table, median_oracle_census, period_of,
                       universe)
@@ -2260,7 +2260,7 @@ def _print_minimax_sweep(catalogue: tuple[int, ...], transition: int,
     migration = (migration_floor(catalogue, transition, profiles, first, last,
                                  step, max_items, window_mode)
                  if migrate else None)
-    ok = result.verdict == "REFUTADA"
+    ok = result.verdict == "REFUTADA" and result.partition_holds
     if as_json:
         payload = result.as_dict()
         if floor is not None:
@@ -2284,6 +2284,7 @@ def _print_minimax_sweep(catalogue: tuple[int, ...], transition: int,
           f"  potencial_semigrupo {result.ratio_potential}"
           f"  escasez_semigrupo {result.ratio_scarcity}"
           f"  reserva_especialista {result.ratio_reserve}"
+          f"  reasignacion_minima {result.ratio_migration}"
           f"  {MINIMAX_POLICY} {result.ratio}")
     print(f"  H_ELQ_8 floor              {H_ELQ_8_FLOOR}"
           f"  ({'exceeded' if result.beats_bound else 'not exceeded'})")
@@ -2330,6 +2331,18 @@ def _print_minimax_sweep(catalogue: tuple[int, ...], transition: int,
         print(f"  H_ELQ_11b regret           "
               f"{decomposition.regret} min online"
               f"  ({policy}, {decomposition.nodes} oracle nodes)")
+        print(f"  H_ELQ_12b migrations       {result.migration_moves}"
+              f"  served {result.migration_minutes} min"
+              f"  violations {result.migration_violations}")
+        print(f"  H_ELQ_12b recoverable      "
+              f"{result.recoverable_minutes} min in "
+              f"{result.recoverable_cases} cases"
+              f"  regressions {result.migration_regression_minutes} min in "
+              f"{result.migration_regressions} cases")
+        print(f"  H_ELQ_12b partition        net "
+              f"{result.net_recovery} + irreducible "
+              f"{result.irreducible_regret} = {result.lost_minutes} min"
+              f"  ({'holds' if result.partition_holds else 'BROKEN'})")
 
     def demand_text(demand: tuple[tuple[int, int, int], ...]) -> str:
         return "; ".join(f"{d} in [{a}, {b}]" for d, a, b in demand)
@@ -2352,6 +2365,72 @@ def _print_minimax_sweep(catalogue: tuple[int, ...], transition: int,
           f"{result.potential_worse_cases} cases"
           f"  net {result.net_potential} min")
     print(f"  VERDICT                    {result.verdict}")
+    return RC_OK if ok else RC_REFUTED
+
+
+def _print_migration_cost(catalogue: tuple[int, ...], transition: int,
+                          profiles: tuple[tuple[tuple[int, ...], ...], ...],
+                          first: int, last: int, step: int, max_items: int,
+                          window_mode: str, cost: Fraction,
+                          as_json: bool) -> int:
+    """H_ELQ_12a: the exact value curve and its critical prices."""
+    curve = migration_cost_curve(catalogue, transition, profiles, first, last,
+                                 step, max_items, window_mode)
+    value = curve.value(cost)
+    witness = curve.witness(cost)
+    ok = curve.verdict == "CONFIRMADA"
+
+    if as_json:
+        payload = curve.as_dict()
+        payload["costo"] = f"{cost.numerator}/{cost.denominator}"
+        payload["valor_al_costo"] = f"{value.numerator}/{value.denominator}"
+        payload["testigo_al_costo"] = ({
+            "estaciones": [list(station) for station in witness[1]],
+            "ventana": witness[2],
+            "citas": witness[3],
+            "fraccion": f"{witness[0].numerator}/{witness[0].denominator}",
+        } if witness is not None else None)
+        print(canonical(payload))
+        return RC_OK if ok else RC_REFUTED
+
+    def fraction(value: Fraction) -> str:
+        return str(value)
+
+    def profile_text(profile: tuple[tuple[int, ...], ...]) -> str:
+        return "|".join(",".join(str(d) for d in station)
+                        for station in profile)
+
+    print(f"catalogue {','.join(str(d) for d in curve.catalogue)}"
+          f"  transition {transition}"
+          f"  profiles {len(curve.profiles)}"
+          f"  windows {first}..{last} step {step}"
+          f"  up to {max_items} bookings  {window_mode}")
+    print(f"  H_ELQ_12a rho_mig*(0)      {fraction(curve.initial)}"
+          f"  (H_ELQ_11a)")
+    print(f"  H_ELQ_12a rho_mig*(inf)    {fraction(curve.limit)}"
+          f"  (H_ELQ_9a)")
+    departure = curve.first_departure
+    print(f"  H_ELQ_12a first departure  "
+          f"{'none' if departure is None else fraction(departure)}")
+    collapse = curve.collapse
+    print(f"  H_ELQ_12a collapse c*      "
+          f"{'none' if collapse is None else fraction(collapse)}")
+    print("  H_ELQ_12a curve (exact, per reassignment)")
+    for position, (left, base, slope) in enumerate(curve.pieces):
+        if position + 1 < len(curve.pieces):
+            right = fraction(curve.pieces[position + 1][0])
+            interval = f"[{fraction(left)}, {right})"
+        else:
+            interval = f"[{fraction(left)}, inf)"
+        formula = (f"{fraction(base)}" if slope == 0
+                   else f"{fraction(base)} - {fraction(-slope)} c")
+        print(f"    {interval:<24} {formula}")
+    if witness is not None:
+        served, profile, window, size = witness
+        print(f"  cost {fraction(cost):<20} rho {fraction(served)}"
+              f"  witness {profile_text(profile)}"
+              f"  window {window}  size {size}")
+    print(f"  VERDICT H_ELQ_12a          {curve.verdict}")
     return RC_OK if ok else RC_REFUTED
 
 
@@ -2928,6 +3007,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--migrate", action="store_true",
         help="also solve the game with irrevocable acceptance and repacking"
              " (H_ELQ_11a), and print the loss decomposition (H_ELQ_11b)")
+    p_agenda_minimax.add_argument(
+        "--migrate-cost", type=_fraction, default=None, metavar="P/Q",
+        help="price every station reassignment at the exact rational P/Q and"
+             " print the whole value curve with its critical prices (H_ELQ_12a)")
     p_agenda_minimax.add_argument("--json", action="store_true")
 
     p_hetero_verify = sub.add_parser(
@@ -3371,6 +3454,12 @@ def main(argv: list[str] | None = None) -> int:
                 args.max_items, args.oracle_items, args.modo_ventanas,
                 args.json)
         if args.command == "agenda-minimax":
+            if args.migrate_cost is not None:
+                return _print_migration_cost(
+                    _int_list(args.durations), args.transition,
+                    _profile_list(args.perfiles), args.first, args.last,
+                    args.step, args.max_items, args.modo_ventanas,
+                    args.migrate_cost, args.json)
             return _print_minimax_sweep(
                 _int_list(args.durations), args.transition,
                 _profile_list(args.perfiles), args.first, args.last, args.step,

@@ -77,10 +77,12 @@ from .hetero import (HeteroAdjudication, HeteroCensus, HeteroFirstFit,
                      relocation_rescue,
                      relocation_sweep, station_catalogues,
                      verify_hetero_receipt_text, write_hetero_package)
-from .minimax import (H_ELQ_11_GAP, H_ELQ_11_VALUE, H_ELQ_8_FLOOR,
-                      MINIMAX_POLICY, MigrationFloor, MigrationGame,
-                      MigrationPlay, MinimaxCensus, MinimaxGame, WaitFloor,
-                      WaitWitness, migration_floor, migration_value,
+from .minimax import (H_ELQ_11_GAP, H_ELQ_11_VALUE, H_ELQ_12_C_STAR,
+                      H_ELQ_12_FIRST_BREAK, H_ELQ_8_FLOOR, MINIMAX_POLICY,
+                      MigrationCostCase, MigrationCostCurve, MigrationFloor,
+                      MigrationGame, MigrationPlay, MinimaxCensus, MinimaxGame,
+                      WaitFloor, WaitWitness, migration_cost_curve,
+                      migration_cost_value, migration_floor, migration_value,
                       migration_witness, minimax_census, minimax_value,
                       minimo_peor_caso, wait_floor, wait_witness)
 from .ceiling import (Ceiling, InfeasibleAboveInstanceCeiling,
@@ -127,7 +129,7 @@ from .solve import (OK, PROBES_INSUFFICIENT, UNDERCOVERED,
                     InfeasibleWithinBudget, Schedule, ladder,
                     solve_lattice_schedule)
 
-__version__ = "0.38.0"
+__version__ = "0.39.0"
 
 __all__ = [
     "Ceiling",
@@ -340,8 +342,12 @@ __all__ = [
     "write_hetero_package",
     "H_ELQ_11_GAP",
     "H_ELQ_11_VALUE",
+    "H_ELQ_12_C_STAR",
+    "H_ELQ_12_FIRST_BREAK",
     "H_ELQ_8_FLOOR",
     "MINIMAX_POLICY",
+    "MigrationCostCase",
+    "MigrationCostCurve",
     "MigrationFloor",
     "MigrationGame",
     "MigrationPlay",
@@ -349,6 +355,8 @@ __all__ = [
     "MinimaxGame",
     "WaitFloor",
     "WaitWitness",
+    "migration_cost_curve",
+    "migration_cost_value",
     "migration_floor",
     "migration_value",
     "migration_witness",

@@ -2888,6 +2888,64 @@ the oracle with its own exhaustive schedule, replays the first-free rule and
 rebuilds the identity, so it accepts the package under Python 3.9 and returns
 RC 1 for a single changed byte. `demand-receipt --llegada 0,1,2,3` writes it.
 
+## The exact price of a reassignment
+
+H_ELQ_12 asks what happens when moving an active service is not free. H_ELQ_12a
+prices every station reassignment at a rational `c >= 0` and solves the same
+four-profile family of H_ELQ_11 — windows `180..360`, step `60`, up to `4`
+bookings — symbolically: the state remembers the remaining bookings,
+the accepted set, the live layout and the moves already made. When a free
+earliest-fit placement exists the desk must serve; when none exists it may
+refuse or repack what it accepted, and the move costs `c` times the station
+distance between the old layout and the canonical one. The payoff is
+`served - c * moves` over the offline optimum, so the two limits are known in
+advance: `c = 0` is exactly H_ELQ_11 (`11/20`) and `c -> infinity` forbids every
+move and is exactly H_ELQ_9 (`4/9`).
+
+The value is a continuous, non-increasing piecewise-linear function of `c`,
+computed by exact lower envelopes, never by floating bisection:
+
+    c in [0, 291/4]       11/20
+    c in [291/4, 810/11)  12/13 - c/195
+    c in [810/11, 900/11) 6/11
+    c in [900/11, 100)    1 - c/180
+    c in [100, inf)       4/9
+
+So the first departure from `11/20` is at `291/4`, and the value collapses to
+the no-move floor at `c* = 100`: above that price no reassignment can pay for
+itself in the worst case. `agenda-minimax --migrate-cost p/q` prints the whole
+curve, the breakpoints and the witness at the requested price, in text or
+`--json`.
+
+H_ELQ_12b turns the price into a causal rule. `reasignacion_minima` starts from
+the exact minimax rule and adds only the minimal move: when an exclusive arrival
+finds its station busy while another station has room, the active service keeps
+its start and duration and moves to that station, and the arrival is placed in
+the vacated slot only if the exact dynamic value does not get worse (ties go to
+the smallest catalogue, then the smallest destination). On the full 5,440-case
+census the rule executes `10` migrations and an independent oracle — interval
+overlap, continuity of the moved service, duration, window, station catalogue
+and mask — reports `0` violations.
+
+The regret of `minimo_peor_caso` splits exactly into what a move recovers and
+what no causal rule can:
+
+    17,920 = 380 + 17,540
+           = 440 (recuperable bruto) - 60 (regresiones) + 17,540
+
+Eight cases recover `440` minutes, two cases lose `60` minutes to a move that
+looked good at arrival time, and `17,540` are future uncertainty that no
+reassignment removes. The identity holds case by case and in the totals, and
+the worst-case ratio of the new rule is `4/9`, not lower.
+
+The capacity package accepts `reasignacion_minima` too. Because its stations are
+homogeneous it records `migraciones_ejecutadas: 0` — the honest number for that
+model — and the verifier checks the registered schedule station by station
+instead of re-solving the dynamic program. Packages for `primero_libre` keep
+their exact bytes, the extended verifier accepts under Python 3.9, and one
+changed byte returns RC 1. The frontier is explicit: the refinement buys `380`
+minutes, costs `60` in two regressions, and leaves `17,540` untouched.
+
 ## Exactness
 
 Everything the library computes and returns is `int` or
