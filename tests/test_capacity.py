@@ -99,6 +99,23 @@ class EnumerationTest(unittest.TestCase):
         # At ten minutes a slot of six sells six and a slot of seven sells seven.
         self.assertEqual(uniform_max_upto(10, (6, 7)), (7, 7))
 
+    def test_a_fixed_slot_never_loses_more_than_one_cycle_minus_a_minute(self) -> None:
+        for catalogue in ((6, 7), (6, 10), (30, 45), (30, 45, 60, 90),
+                          (12, 20, 30)):
+            cyc = cycles(catalogue, 5)
+            table = apery(cyc)
+            m = cyc[0]
+            for window in range(0, 241):
+                coupled = max_upto(window, table)
+                uniform, _slot = uniform_max_upto(window, cyc)
+                with self.subTest(catalogue=catalogue, window=window):
+                    self.assertGreaterEqual(coupled, window - (m - 1))
+                    self.assertLessEqual(coupled - uniform, m - 1)
+        # And the bound is attained, so it is not slack: cycles {28, 55} at 83.
+        cyc = cycles((18, 45), 10)
+        self.assertEqual(max_upto(83, apery(cyc)) - uniform_max_upto(83, cyc)[0],
+                         min(cyc) - 1)
+
     def test_the_single_grid_never_exceeds_the_semigroup(self) -> None:
         for catalogue in ((6, 7), (30, 45), (30, 45, 60, 90)):
             cyc = cycles(catalogue, 5)

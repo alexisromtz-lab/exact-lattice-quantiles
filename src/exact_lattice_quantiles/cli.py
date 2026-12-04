@@ -1548,6 +1548,9 @@ def _self_test() -> int:
     check("a catalogue that is one lattice cannot improve",
           (tied_to_single_lattice((30, 60)), tied_to_single_lattice((30, 45))),
           (True, False))
+    cyc = cycles((18, 45), 10)
+    check("no window recovers more than one cycle minus a minute",
+          max_upto(83, apery(cyc)) - uniform_max_upto(83, cyc)[0], 27)
     receipt = receipt_text((30, 45), 0, 83)
     check("the receipt reproduces from its own model",
           verify_receipt_text(receipt), 0)

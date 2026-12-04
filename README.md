@@ -2059,6 +2059,15 @@ The best catalogue is `{18, 45}` with ten minutes of turnover at `W = 83`:
 `55 + 28 = 83` exactly, while the best fixed slot sells `56`, so 27 minutes
 appear from nothing but arithmetic.
 
+That gain is bounded by arithmetic rather than by luck. The smallest cycle `m`
+is itself a generator, so the best fixed slot of step `m` reaches the largest
+multiple of `m` at most `W`, which is at least `W - (m - 1)`; the coupled
+lattice can never exceed `W`. Hence a single window can recover at most `m - 1`
+minutes, and `{18, 45}` with ten minutes of turnover attains the bound exactly:
+`27 = 28 - 1`. Dozens of minutes per window are impossible, and `m - 1` is not
+a rounding error either — the sweep totals 5,002,908 recovered minutes over
+2,960,685 windows, an average of under two.
+
 One catalogue, window by window:
 
 ```
@@ -2105,7 +2114,7 @@ located with `Fraction` and confirmed with `int`, floors included.
 ## Verification
 
 ```
-python -m unittest discover -s tests -t .     # 519 tests
+python -m unittest discover -s tests -t .     # 520 tests
 exact-lattice-quantiles --self-test           # 136 checks, RC 0
 exact-lattice-quantiles median-oracle --max-period 6000    # 0 splits, RC 0
 exact-lattice-quantiles carrier-law --max-divisor 3000     # 245 gaps of 2999, RC 0

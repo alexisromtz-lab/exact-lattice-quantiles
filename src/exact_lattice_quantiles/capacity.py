@@ -198,6 +198,14 @@ def uniform_max_upto(window: int, cycle_lengths: tuple[int, ...]) -> tuple[int, 
     at ``W = 10`` with cycles ``{6, 7}`` the slot ``6`` sells ``6`` and the slot
     ``7`` sells ``7``, so the policy has to be maximised over the catalogue
     rather than read off ``min``.
+
+    The loss is bounded by arithmetic, not by luck: ``m`` is a generator, so the
+    semigroup reaches the largest multiple of ``m`` at most ``window``, which is
+    at least ``window - (m - 1)``.  Hence the fixed slot can never lose more than
+    ``m - 1`` minutes to the coupled lattice -- and the bound is attained, at
+    ``window = 83`` for cycles ``{28, 55}`` where 83 is reachable and 56 is the
+    best multiple of 28.  A gain of dozens of minutes per window is impossible;
+    a gain of ``m - 1`` is not a rounding error either.
     """
     if window < 0:
         raise ValueError(f"window must be non-negative, got {window}")
