@@ -46,6 +46,12 @@ from .parallel import (ParallelAdjudication, StationCensus, coupled_capacity,
                        parallel_receipt_text, parallel_sweep, profile_count,
                        profile_max, reachable_profiles,
                        verify_parallel_receipt_text)
+from .demand import (DemandAdjudication, DemandCensus, bin_pack_feasible,
+                     bin_pack_optimum, demand_adjudicate, demand_census,
+                     demand_receipt_from_demand, demand_receipt_text,
+                     demand_sweep, divisible_totals, grid_optimum,
+                     shared_turnover_feasible, shared_turnover_optimum,
+                     verify_demand_receipt_text)
 from .ceiling import (Ceiling, InfeasibleAboveInstanceCeiling,
                       OddPeriodUnsupported, ceiling_by_product,
                       ceiling_by_scan, ceiling_census, instance_ceiling)
@@ -90,7 +96,7 @@ from .solve import (OK, PROBES_INSUFFICIENT, UNDERCOVERED,
                     InfeasibleWithinBudget, Schedule, ladder,
                     solve_lattice_schedule)
 
-__version__ = "0.30.0"
+__version__ = "0.31.0"
 
 __all__ = [
     "Ceiling",
@@ -238,4 +244,18 @@ __all__ = [
     "profile_max",
     "reachable_profiles",
     "verify_parallel_receipt_text",
+    "DemandAdjudication",
+    "DemandCensus",
+    "bin_pack_feasible",
+    "bin_pack_optimum",
+    "demand_adjudicate",
+    "demand_census",
+    "demand_receipt_from_demand",
+    "demand_receipt_text",
+    "demand_sweep",
+    "divisible_totals",
+    "grid_optimum",
+    "shared_turnover_feasible",
+    "shared_turnover_optimum",
+    "verify_demand_receipt_text",
 ]

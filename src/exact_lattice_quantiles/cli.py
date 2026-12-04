@@ -42,6 +42,8 @@ from .capacity import (AmbiguousReceipt, adjudicate, apery, belongs, canonical,
 from .parallel import (first_strict_window, parallel_adjudicate,
                        parallel_receipt_from_catalogue, parallel_receipt_text,
                        parallel_sweep, verify_parallel_receipt_text)
+from .demand import (bin_pack_optimum, demand_census, demand_receipt_text,
+                     demand_sweep, verify_demand_receipt_text)
 from .lattice import (TABLE_BUDGET, MaskTableTooLarge, carriers, cell_widths,
                       grids, mask_table, median_oracle_census, period_of,
                       universe)
@@ -1574,6 +1576,34 @@ def _self_test() -> int:
     check("the multi-station receipt reproduces from its own model",
           verify_parallel_receipt_text(
               parallel_receipt_text((30, 45, 60, 90), 10, 2, 475)), 0)
+    gap = demand_census((30, 45, 60, 90), 10, 2, 250, (90, 90, 90, 90, 90))
+    check("indivisible demand loses 100 minutes the product law promises",
+          (gap.divisible, gap.coupled, gap.indivisible_gap), (True, 400, 100))
+    check("the pure gap is a packing optimum, not a rounding",
+          bin_pack_optimum((100, 100, 100, 100, 100), 2, 250), (400, 4))
+    shared = demand_census((30, 45, 60, 90), 10, 2, 300, (90,) * 6)
+    check("one shared crew turns six bookings into five",
+          (shared.coupled, shared.shared, shared.shared_penalty),
+          (600, 500, 100))
+    check("without turnover there is nothing to share",
+          demand_census((30, 45, 60, 90), 0, 2, 300, (90,) * 6).shared_penalty,
+          0)
+    check("two bookings on two stations with room to spare need no crew",
+          demand_census((30, 45, 60, 90), 10, 2, 300,
+                        (90, 90)).shared_penalty, 0)
+    check("one booking per station can still queue a cleaning",
+          demand_census((30, 45, 60, 90), 10, 3, 100,
+                        (90, 90, 90)).shared_penalty, 200)
+    check("the per-demand receipt reproduces from its own model",
+          verify_demand_receipt_text(
+              demand_receipt_text((30, 45, 60, 90), 10, 2, 300,
+                                  (90,) * 6, "catalogo-real")), 0)
+    demand_census_all = demand_sweep((30, 45, 60, 90), 10, (2,), 240, 300,
+                                     30, 6, 4)
+    check("the demand census separates both mechanisms",
+          (demand_census_all.pure_gap_cases > 0,
+           demand_census_all.shared_cases > 0,
+           demand_census_all.discrepancies), (True, True, 0))
     return RC_OK if ok else RC_ABOVE_CEILING
 
 
@@ -1789,6 +1819,127 @@ class _Parser(argparse.ArgumentParser):
 
     def error(self, message: str) -> None:  # type: ignore[override]
         raise ValueError(message)
+
+
+def _print_demand(catalogue: tuple[int, ...], transition: int,
+                  stations: tuple[int, ...], window: int,
+                  demand: tuple[int, ...], as_json: bool) -> int:
+    """One fixed multiset of bookings, over every station count asked for."""
+    censuses = [demand_census(catalogue, transition, m, window, demand)
+                for m in stations]
+    bad = sum(c.discrepancies for c in censuses)
+    if as_json:
+        print(canonical({"catalogo": sorted(set(catalogue)),
+                         "transicion": transition,
+                         "ventana": window,
+                         "demanda": sorted(demand),
+                         "censos": [c.as_dict() for c in censuses]}))
+        return RC_OK if not bad else RC_REFUTED
+    print(f"catalogue {','.join(str(d) for d in sorted(set(catalogue)))}"
+          f"  transition {transition}"
+          f"  window {window}"
+          f"  demand {','.join(str(d) for d in sorted(demand))}")
+    for census in censuses:
+        print(f"  --- {census.stations} stations")
+        print(f"  requested               {census.request_cycles} min"
+              f"  ({len(census.demand)} bookings)")
+        print(f"  divisible (H_ELQ_3)     "
+              f"{'a product total' if census.divisible else 'not a product total'}")
+        print(f"  coupled packing         {census.coupled} min"
+              f"  ({census.coupled_jobs} bookings)")
+        print(f"  fixed grids             {census.grids} min"
+              f"  ({census.grids_jobs} bookings)")
+        print(f"  shared crew             {census.shared} min"
+              f"  ({census.shared_jobs} bookings)")
+        print(f"  indivisible gap         {census.indivisible_gap} min"
+              f"  ({census.gap_fraction})")
+        print(f"  rescued over grids      {census.rescued} min")
+        print(f"  shared penalty          {census.shared_penalty} min"
+              f"  ({census.penalty_fraction})")
+        if census.oracle:
+            print(f"  packing oracle          {census.discrepancies}"
+                  "  disagreements")
+        else:
+            print("  packing oracle          not run above six bookings")
+        print(f"  mechanism               {census.mechanism}")
+    return RC_OK if not bad else RC_REFUTED
+
+
+def _print_demand_sweep(catalogue: tuple[int, ...], transition: int,
+                        stations: tuple[int, ...], first: int, last: int,
+                        step: int, max_items: int, oracle_items: int,
+                        as_json: bool) -> int:
+    """Every multiset of the catalogue, both mechanisms, adjudicated."""
+    result = demand_sweep(catalogue, transition, stations, first, last, step,
+                          max_items, oracle_items)
+    if as_json:
+        print(canonical(result.as_dict()))
+        return RC_OK if result.verdict == "CONFIRMADA" else RC_REFUTED
+    print(f"catalogue {','.join(str(d) for d in sorted(set(catalogue)))}"
+          f"  transition {transition}"
+          f"  stations {','.join(str(m) for m in stations)}"
+          f"  windows {first}..{last} step {step}"
+          f"  up to {max_items} bookings")
+    print(f"  cases                      {result.cases}")
+    print(f"  fully served               {result.fully_served}")
+    payload = result.as_dict()
+    print(f"  pure indivisibility gap    {result.pure_gap_cases}"
+          f"  ({result.indivisible_minutes} min,"
+          f" {payload['fraccion_brecha_global']})")
+    print(f"  rescued over fixed grids   {result.rescued_cases}"
+          f"  ({result.rescued_minutes} min,"
+          f" {payload['fraccion_rescate_global']})")
+    print(f"  shared-crew penalty        {result.shared_cases}"
+          f"  ({result.shared_minutes} min,"
+          f" {payload['fraccion_penalizacion_global']})")
+    print(f"  cases against the oracle   {result.oracle_cases}")
+    print(f"  oracle disagreements       {result.discrepancies}")
+    print(f"  best gap                   "
+          f"{','.join(str(d) for d in result.best_gap[0])}"
+          f"  stations {result.best_gap[1]}"
+          f"  window {result.best_gap[2]}"
+          f"  {result.best_gap[3]} min")
+    print(f"  best shared penalty        "
+          f"{','.join(str(d) for d in result.best_penalty[0])}"
+          f"  stations {result.best_penalty[1]}"
+          f"  window {result.best_penalty[2]}"
+          f"  {result.best_penalty[3]} min")
+    print(f"  best rescue over grids     "
+          f"{','.join(str(d) for d in result.best_rescue[0])}"
+          f"  stations {result.best_rescue[1]}"
+          f"  window {result.best_rescue[2]}"
+          f"  {result.best_rescue[3]} min")
+    print(f"  VERDICT                    {result.verdict}")
+    return RC_OK if result.verdict == "CONFIRMADA" else RC_REFUTED
+
+
+def _print_demand_receipt(catalogue: tuple[int, ...], transition: int,
+                          stations: int, window: int,
+                          demand: tuple[int, ...], name: str) -> int:
+    """The one-line per-demand receipt, with its digest."""
+    print(demand_receipt_text(catalogue, transition, stations, window, demand,
+                              name))
+    return RC_OK
+
+
+def _print_demand_verify(path: str) -> int:
+    """Recompute a per-demand receipt from its own model."""
+    if path == "-":
+        text = sys.stdin.read()
+    else:
+        try:
+            with open(path, "r", encoding="utf-8") as handle:
+                text = handle.read()
+        except OSError as exc:
+            print(f"NO_MEDIDO: {exc}")
+            return RC_NO_MEDIDO
+    try:
+        verify_demand_receipt_text(text.strip())
+    except AmbiguousReceipt as exc:
+        print(f"FALLA  el recibo no reproduce: {exc}")
+        return RC_REFUTED
+    print("ok     el recibo de demanda reproduce su modelo y su sha256")
+    return RC_OK
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -2098,6 +2249,58 @@ def build_parser() -> argparse.ArgumentParser:
              " it reproduces field by field and by digest")
     p_stations_verify.add_argument("receipt",
                                    help="path to the receipt, or - for stdin")
+
+    p_demand = sub.add_parser(
+        "demand",
+        help="a fixed multiset of bookings: exact packing, fixed grids, the"
+             " divisible ideal and a shared turnover crew, all at one window")
+    p_demand.add_argument("--durations", required=True,
+                          help="comma separated service durations, e.g. 30,45,60,90")
+    p_demand.add_argument("--transition", type=int, default=0,
+                          help="turnover after each service; the cycle is d + tau")
+    p_demand.add_argument("--stations", default="2,3",
+                          help="comma separated station counts, e.g. 2,3")
+    p_demand.add_argument("--window", type=int, required=True)
+    p_demand.add_argument("--demanda", required=True,
+                          help="comma separated service durations of the actual"
+                               " bookings, e.g. 90,90,90,90,90")
+    p_demand.add_argument("--json", action="store_true")
+
+    p_demand_sweep = sub.add_parser(
+        "demand-sweep",
+        help="every multiset of the catalogue up to a size, over a range of"
+             " windows, against an exact packing oracle")
+    p_demand_sweep.add_argument("--durations", required=True)
+    p_demand_sweep.add_argument("--transition", type=int, default=10)
+    p_demand_sweep.add_argument("--stations", default="2,3")
+    p_demand_sweep.add_argument("--first", type=int, default=240)
+    p_demand_sweep.add_argument("--last", type=int, default=600)
+    p_demand_sweep.add_argument("--step", type=int, default=1)
+    p_demand_sweep.add_argument("--max-items", type=int, default=6,
+                                help="largest demand size, in bookings")
+    p_demand_sweep.add_argument(
+        "--oracle-items", type=int, default=4,
+        help="largest demand the assignment oracle enumerates; 0 skips it")
+    p_demand_sweep.add_argument("--json", action="store_true")
+
+    p_demand_receipt = sub.add_parser(
+        "demand-receipt",
+        help="one line: the per-demand diagnostic receipt, with its sha256")
+    p_demand_receipt.add_argument("--durations", required=True)
+    p_demand_receipt.add_argument("--transition", type=int, default=0)
+    p_demand_receipt.add_argument("--stations", default="2")
+    p_demand_receipt.add_argument("--window", type=int, required=True)
+    p_demand_receipt.add_argument("--demanda", required=True)
+    p_demand_receipt.add_argument("--nombre", default="diagnostico",
+                                  help="free label carried by the receipt and"
+                                       " pinned by its digest")
+
+    p_demand_verify = sub.add_parser(
+        "demand-verify",
+        help="recompute a per-demand receipt from its own model; rc 0 iff it"
+             " reproduces field by field and by digest")
+    p_demand_verify.add_argument("receipt",
+                                 help="path to the receipt, or - for stdin")
     return parser
 
 
@@ -2448,6 +2651,26 @@ def main(argv: list[str] | None = None) -> int:
                                            args.window)
         if args.command == "stations-verify":
             return _print_stations_verify(args.receipt)
+        if args.command == "demand":
+            return _print_demand(_int_list(args.durations), args.transition,
+                                 _int_list(args.stations), args.window,
+                                 _int_list(args.demanda), args.json)
+        if args.command == "demand-sweep":
+            return _print_demand_sweep(_int_list(args.durations),
+                                       args.transition,
+                                       _int_list(args.stations), args.first,
+                                       args.last, args.step, args.max_items,
+                                       args.oracle_items, args.json)
+        if args.command == "demand-receipt":
+            chosen = _int_list(args.stations)
+            if len(chosen) != 1:
+                raise ValueError("a receipt names exactly one station count")
+            return _print_demand_receipt(_int_list(args.durations),
+                                         args.transition, chosen[0],
+                                         args.window, _int_list(args.demanda),
+                                         args.nombre)
+        if args.command == "demand-verify":
+            return _print_demand_verify(args.receipt)
     except MaskTableTooLarge as exc:
         print(f"BEYOND_TABLE_BUDGET: {exc}", file=sys.stderr)
         return RC_BEYOND_TABLE_BUDGET

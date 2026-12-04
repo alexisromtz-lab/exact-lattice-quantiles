@@ -2196,6 +2196,96 @@ Two stations sell 950 of 950 minutes at `W = 475` while two fixed grids leave
 re-hashing the result is still refused, and a one-byte change to the digest is
 refused too.
 
+## When demand is indivisible, or the crew is shared
+
+The product law is an upper bound, and it rests on two grants a calendar does
+not always give: that a booking may be split across stations, and that every
+station owns its turnover minutes. Drop the grants one at a time and the bound
+stops being attained, in exact minutes.
+
+**Indivisible demand.** A booking cannot be sawed in half. Take five
+90-minute bookings with ten minutes of turnover, so every cycle is 100, on two
+stations of 250 minutes. The divisible ideal sells all 500 minutes:
+`500 = 250 + 250`, and 250 is in the one-station semigroup
+`S = <40, 55, 70, 100>`. The calendar cannot: two bins of 250 hold four cycles
+of 100, and the fifth has no bin. The packing optimum is 400 and the loss is
+
+```
+gap = requested - packed = 500 - 400 = 100 = 1/5 of the demand
+```
+
+That 100 is a bin-packing optimum, not a rounding and not a semigroup hole: the
+divisible baseline explicitly places the total the calendar refuses. The gap is
+counted only when the baseline is reachable. At `W = 240` the same demand has
+`500 > 2 * 240`, so the product already refuses it; the loss is real but it is
+not a *pure* indivisibility gap, and the two are kept apart.
+
+**A shared crew.** If one person performs every turnover, the cleanings are
+mutually exclusive even though the stations run in parallel. Six 90-minute
+bookings on two stations of 300 minutes fit independently -- three cycles of 100
+per station -- and only five fit with one crew, because the sixth cleaning would
+end after the window. The penalty is
+
+```
+penalty = independent - shared = 600 - 500 = 100 = 1/6 of the demand
+```
+
+With `tau = 0` there is nothing to share and the penalty is exactly zero. One
+booking per station is not enough to make it zero either, because the cleanings
+themselves must still be serialized: three 90-minute services on three stations
+of 100 minutes fit independently and only one fits with one crew, a penalty of
+200 minutes. The census measures each calendar rather than assuming the penalty
+away.
+
+The two losses are separate counters, never one residual. A census over every
+multiset of the catalogue up to six bookings, at `m` in `{2, 3}` and every
+window from 240 to 600, runs an exact packing oracle on 49,818 of the cases:
+
+```
+$ PYTHONPATH=src python -m exact_lattice_quantiles.cli demand-sweep \
+    --durations 30,45,60,90 --transition 10 --stations 2,3 \
+    --first 240 --last 600 --step 1 --max-items 6 --oracle-items 4
+catalogue 30,45,60,90  transition 10  stations 2,3  windows 240..600 step 1  up to 6 bookings
+  cases                      150898
+  fully served               150358
+  pure indivisibility gap    235  (19075 min, 109/679)
+  rescued over fixed grids   43895  (2871820 min, 143591/801639)
+  shared-crew penalty        60  (3750 min, 25/206)
+  cases against the oracle   49818
+  oracle disagreements       0
+  best gap                   90,90,90,90,90  stations 2  window 250  100 min
+  best shared penalty        90,90,90,90,90,90  stations 2  window 300  100 min
+  best rescue over grids     45,45,60,90,90,90  stations 2  window 255  170 min
+  VERDICT                    CONFIRMADA
+```
+
+The oracle is an independent enumeration: every subset of the demand against
+every assignment of bookings to stations, with no symmetry break. It agrees on
+all 49,818 cases, so the depth-first solver is not grading itself. The three
+numbers answer three different questions: how much a demand loses when it
+cannot be split, how much mixing cycles rescues over `m` fixed grids, and how
+much one shared crew removes. None of them creates capacity.
+
+The per-demand receipt carries the two mechanisms side by side and the exact
+fraction of each:
+
+```
+$ PYTHONPATH=src python -m exact_lattice_quantiles.cli demand-receipt \
+    --durations 30,45,60,90 --transition 10 --stations 2 --window 250 \
+    --demanda 90,90,90,90,90
+{"acoplado":{"citas_servidas":4,"minutos_ciclo":400,...},
+ "brecha_indivisibilidad":{"fraccion":"1/5","minutos":100}, ...,
+ "penalizacion_compartida":{"fraccion":"0/1","minutos":0}, ...,
+ "veredicto":"INDIVISIBILIDAD", ...}
+$ PYTHONPATH=src python -m exact_lattice_quantiles.cli demand-verify receipt.json
+ok     el recibo de demanda reproduce su modelo y su sha256
+```
+
+`demand-verify` recomputes the receipt from `catalogo`, `transicion`,
+`estaciones`, `ventana` and `demanda`; editing a computed field and re-hashing
+it is still refused, and the arithmetic carries no float. The free label
+`--nombre` is pinned by the digest but never enters a calculation.
+
 ## Exactness
 
 Everything the library computes and returns is `int` or
@@ -2210,8 +2300,8 @@ located with `Fraction` and confirmed with `int`, floors included.
 ## Verification
 
 ```
-python -m unittest discover -s tests -t .     # 545 tests
-exact-lattice-quantiles --self-test           # 149 checks, RC 0
+python -m unittest discover -s tests -t .     # 583 tests
+exact-lattice-quantiles --self-test           # 157 checks, RC 0
 exact-lattice-quantiles median-oracle --max-period 6000    # 0 splits, RC 0
 exact-lattice-quantiles carrier-law --max-divisor 3000     # 245 gaps of 2999, RC 0
 exact-lattice-quantiles carrier-law --max-divisor 6000     # rungs 1..6, 2 names on the top, RC 0
