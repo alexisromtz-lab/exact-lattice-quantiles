@@ -71,6 +71,7 @@ from exact_lattice_quantiles.minimax import (H_ELQ_11_GAP, H_ELQ_11_VALUE,
                                              dual_certificate,
                                              dual_minimax_certificate,
                                              information_split,
+                                             ladder_certificate,
                                              migration_cost_curve,
                                              migration_cost_value,
                                              migration_floor, migration_value,
@@ -85,6 +86,7 @@ from exact_lattice_quantiles.minimax import (H_ELQ_11_GAP, H_ELQ_11_VALUE,
                                              verify_bisimulation_certificate,
                                              verify_bounded_window_certificate,
                                              verify_dual_minimax_certificate,
+                                             verify_ladder_certificate,
                                              verify_quotient_certificate,
                                              wait_floor, wait_witness)
 
@@ -2551,6 +2553,193 @@ class DualMinimaxTest(unittest.TestCase):
             write_hetero_package(directory, files)
             certificate = Path(directory) / "CERTIFICADO_DUAL_MINIMAX.json"
             verifier = Path(directory) / "verificar_dual_minimax_autonomo.py"
+            pristine = certificate.read_bytes()
+            for python in candidates:
+                version = subprocess.run([python, "-V"],
+                                         capture_output=True, text=True)
+                text = (version.stdout + version.stderr).strip()
+                if "3.9" not in text:
+                    continue
+                checked = True
+                certificate.write_bytes(pristine)
+                accepted = subprocess.run(
+                    [python, "-B", str(verifier), str(certificate)],
+                    capture_output=True)
+                self.assertEqual(accepted.returncode, 0, accepted.stderr)
+                raw = bytearray(pristine)
+                raw[len(raw) // 2] ^= 1
+                certificate.write_bytes(bytes(raw))
+                refused = subprocess.run(
+                    [python, "-B", str(verifier), str(certificate)],
+                    capture_output=True)
+                self.assertEqual(refused.returncode, 1)
+            certificate.write_bytes(pristine)
+        if not checked:
+            self.skipTest("no Python 3.9 on this machine")
+
+
+class LadderTest(unittest.TestCase):
+    """H_ELQ_18: the antitone ladder, its falls and the oscillating quotient."""
+
+    profile = ((30, 45), (30, 60, 90))
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.table = ladder_certificate()
+        cls.data = cls.table.as_dict()
+
+    def test_the_nested_windows_are_antitone_on_211_candidates(self) -> None:
+        self.assertEqual(len(self.table.candidates), 211)
+        self.assertEqual(self.table.denominators, (10, 20, 70, 75, 80))
+        self.assertEqual(self.table.candidates[0], Fraction(0, 1))
+        self.assertEqual(self.table.candidates[-1], Fraction(1, 1))
+        self.assertEqual(self.table.nesting_steps, 210)
+        self.assertEqual(self.table.nesting_violations, 0)
+        self.assertEqual(self.table.monotone_steps, 210)
+        self.assertEqual(self.table.monotone_violations, 0)
+        points = self.table.points
+        for index in range(1, len(points)):
+            self.assertLessEqual(points[index].value, points[index - 1].value)
+            for (_, a, b), (_, a2, b2) in zip(points[index - 1].windows,
+                                              points[index].windows):
+                self.assertGreaterEqual(a2, a)
+                self.assertLessEqual(b2, b)
+        self.assertEqual(self.data["escalera"]["anidamiento"],
+                         {"pasos": 210, "violaciones": 0, "anidado": True})
+        self.assertEqual(self.data["escalera"]["monotonia"],
+                         {"pasos": 210, "violaciones": 0, "monotona": True})
+
+    def test_the_value_has_four_plateaus(self) -> None:
+        expected = [
+            (Fraction(0, 1), Fraction(27, 70), Fraction(14, 17), 81),
+            (Fraction(27, 70), Fraction(9, 20), Fraction(19, 30), 13),
+            (Fraction(9, 20), Fraction(23, 35), Fraction(11, 21), 44),
+            (Fraction(23, 35), None, Fraction(7, 17), 73),
+        ]
+        self.assertEqual(
+            [(item.start, item.following, item.value, item.points)
+             for item in self.table.plateaus], expected)
+        self.assertEqual(self.data["escalera"]["mesetas"][0],
+                         {"inicio": "0/1", "siguiente": "27/70",
+                          "valor": "14/17", "puntos": 81})
+
+    def test_the_three_falls_telescope_to_seven_seventeenths(self) -> None:
+        expected = [
+            (Fraction(3, 8), Fraction(27, 70),
+             Fraction(14, 17), Fraction(19, 30), Fraction(97, 510)),
+            (Fraction(31, 70), Fraction(9, 20),
+             Fraction(19, 30), Fraction(11, 21), Fraction(23, 210)),
+            (Fraction(49, 75), Fraction(23, 35),
+             Fraction(11, 21), Fraction(7, 17), Fraction(40, 357)),
+        ]
+        self.assertEqual(
+            [(fall.previous, fall.current, fall.previous_value,
+              fall.current_value, fall.loss) for fall in self.table.falls],
+            expected)
+        self.assertEqual(sum(fall.loss for fall in self.table.falls),
+                         Fraction(7, 17))
+        self.assertEqual(self.table.telescoping_sum, Fraction(7, 17))
+        self.assertEqual(self.table.telescoping_difference,
+                         self.table.points[0].value - self.table.points[-1].value)
+        self.assertTrue(self.data["escalera"]["telescopica"]["cierra"])
+
+    def test_each_fall_carries_a_valid_witness(self) -> None:
+        expected = [
+            ([60, 60, 90],
+             [(1, 110), (1, 7), (None, None)], 140, [0, 0, 2, 1], 170,
+             Fraction(14, 17), (0, 110, 3, 109)),
+            ([30, 45, 45],
+             [(0, 104), (0, 8), (None, None)], 95, [1, 2, 0, 0], 150,
+             Fraction(19, 30), (1, 8, 9, 91)),
+            ([30, 60, 90],
+             [(0, 6), (1, 76), (None, None)], 110, [1, 0, 1, 1], 210,
+             Fraction(11, 21), (1, 76, 13, 75)),
+        ]
+        for fall, row in zip(self.table.falls, expected):
+            sequence, moves, served, counts, offline, value, violation = row
+            witness = fall.witness
+            self.assertEqual(list(witness.sequence), sequence)
+            self.assertEqual([(move.station, move.start)
+                              for move in witness.moves], moves)
+            self.assertEqual(witness.served, served)
+            self.assertEqual(list(witness.counts), counts)
+            self.assertEqual(witness.offline, offline)
+            self.assertEqual(witness.value, value)
+            self.assertEqual(witness.value, fall.previous_value)
+            self.assertEqual((witness.violation_position,
+                              witness.violation_start,
+                              witness.violation_a,
+                              witness.violation_b), violation)
+            self.assertFalse(witness.violation_a <= witness.violation_start
+                             <= witness.violation_b)
+            self.assertEqual(
+                [move.duration for move in witness.moves], sequence)
+
+    def test_the_class_profile_oscillates(self) -> None:
+        self.assertEqual(self.table.distinct_classes, 33)
+        self.assertEqual(self.table.minimum_classes, 54)
+        self.assertEqual(self.table.maximum_classes, 118)
+        self.assertEqual(len(self.table.class_values), 33)
+        self.assertEqual(self.table.class_values[0], 54)
+        self.assertEqual(self.table.class_values[-1], 118)
+        self.assertEqual(
+            [(item.kind, item.previous, item.current,
+              item.previous_classes, item.current_classes,
+              item.previous_value, item.current_value)
+             for item in self.table.counterexamples],
+            [("clases_bajan_sin_valor", Fraction(1, 80), Fraction(1, 10),
+              55, 54, Fraction(14, 17), Fraction(14, 17)),
+             ("clases_y_valor_caen", Fraction(3, 8), Fraction(27, 70),
+              79, 72, Fraction(14, 17), Fraction(19, 30))])
+        self.assertEqual(verify_ladder_certificate(
+            self.data, CATALOGUE, TRANSITION, self.profile, 180, 30,
+            "holgada"), 0)
+
+    def test_the_verifier_refuses_a_changed_witness(self) -> None:
+        arguments = (CATALOGUE, TRANSITION, self.profile, 180, 30, "holgada")
+        tampered = json.loads(json.dumps(self.data))
+        tampered["escalera"]["caidas"][0]["testigo"]["jugadas"][0]["inicio"] = 111
+        with self.assertRaises(ValueError):
+            verify_ladder_certificate(tampered, *arguments)
+
+    def test_the_package_adds_the_ladder_only_on_request(self) -> None:
+        trips = ((30, 10, 60), (45, 20, 50), (60, 0, 40))
+        plain = hetero_package(
+            CATALOGUE, TRANSITION, self.profile, 180, trips, "demo",
+            order=(0, 1, 2), policy="migracion_minimo_peor_caso",
+            certificate=True)
+        self.assertNotIn("CERTIFICADO_ESCALERA.json", plain)
+        extended = hetero_package(
+            CATALOGUE, TRANSITION, self.profile, 180, trips, "demo",
+            order=(0, 1, 2), policy="migracion_minimo_peor_caso",
+            certificate=True, ladder=True)
+        self.assertIn("CERTIFICADO_ESCALERA.json", extended)
+        self.assertIn("verificar_escalera_autonomo.py", extended)
+        self.assertIn("Escalera parametrica (H_ELQ_18)",
+                      extended["HOJA_HETEROGENEA.md"])
+        self.assertEqual(plain["recibo_heterogeneo.json"],
+                         extended["recibo_heterogeneo.json"])
+        self.assertEqual(plain["verificar_heterogeneo_autonomo.py"],
+                         extended["verificar_heterogeneo_autonomo.py"])
+        with self.assertRaises(ValueError):
+            hetero_package(
+                CATALOGUE, TRANSITION, self.profile, 180, trips, "demo",
+                order=(0, 1, 2), policy="migracion_minimo_peor_caso",
+                certificate=False, ladder=True)
+
+    def test_the_standalone_verifier_under_python_39(self) -> None:
+        trips = ((30, 10, 60), (45, 20, 50), (60, 0, 40))
+        files = hetero_package(
+            CATALOGUE, TRANSITION, self.profile, 180, trips, "demo",
+            order=(0, 1, 2), policy="migracion_minimo_peor_caso",
+            certificate=True, ladder=True)
+        candidates = [path for path in ("/usr/bin/python3", "python3")
+                      if Path(path).exists() or path == "python3"]
+        checked = False
+        with tempfile.TemporaryDirectory() as directory:
+            write_hetero_package(directory, files)
+            certificate = Path(directory) / "CERTIFICADO_ESCALERA.json"
+            verifier = Path(directory) / "verificar_escalera_autonomo.py"
             pristine = certificate.read_bytes()
             for python in candidates:
                 version = subprocess.run([python, "-V"],

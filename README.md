@@ -3243,6 +3243,68 @@ to the certified quotient, not to every possible projection.  The fork is
 located on this family, this window and these `211` candidates, not on an
 arbitrary interpolation.
 
+## A staircase on the family
+
+H_ELQ_18 sweeps the same rational family and reads the static comparative
+result off the sweep instead of assuming it.  The certificate is
+`CERTIFICADO_ESCALERA.json`; `--certificado-escalera` emits it with its own
+standalone verifier, needs `--desde-json` and `--paquete-diagnostico`, and
+implies `--certificado-bellman`.  It adds only files.
+
+**18a, the nested lattice.**  As `lambda` grows, every window shrinks:
+
+    a_i(lambda_k) <= a_i(lambda_{k+1}),   b_i(lambda_k) >= b_i(lambda_{k+1}).
+
+The certificate checks the exact inequalities on all `210` consecutive pairs
+of the `211` candidates: `0` violations.  It also checks the consequence on
+the value, `V*(lambda_k) >= V*(lambda_{k+1})`, with `0` violations.  Nesting is
+verified from the windows themselves, so the monotonicity proof does not lean
+on the dynamic program that computes the value.
+
+**18b, four plateaus and three falls.**  The value is constant on four
+intervals and drops at exactly three boundaries:
+
+| interval | value | fall | loss |
+| --- | --- | --- | --- |
+| `[0, 27/70)` | `14/17` | `3/8 -> 27/70` | `97/510` |
+| `[27/70, 9/20)` | `19/30` | `31/70 -> 9/20` | `23/210` |
+| `[9/20, 23/35)` | `11/21` | `49/75 -> 23/35` | `40/357` |
+| `[23/35, 1]` | `7/17` | — | — |
+
+The losses telescope to the total drop:
+
+    97/510 + 23/210 + 40/357 = 7/17 = V*(0) - V*(1).
+
+Each fall carries an explicit witness: the sequence of arrivals, a valid
+placement (station and start) for the arrivals it serves, and an honest
+discard for the one the tight window no longer seats.  At the loose value the
+play attains the high value exactly; at the tight value the same placement
+starts outside the new window, and the certificate names the position and the
+interval that reject it.  For example, `(60, 60, 90)` serves `140/170 = 14/17`
+at `3/8`, but its first arrival starts at minute `110`, outside `[3, 109]` at
+`27/70`.  The witness does not invent a third placement: the third arrival is
+discarded, and the certificate says so.
+
+**18c, the quotient is not monotone.**  The bisimulation classes take `33`
+distinct values in `[54, 118]` across the sweep, and neither direction is a
+law.  The certificate declares two counterexamples:
+
+- `1/80 -> 1/10`: classes fall `55 -> 54` while the value stays `14/17`.
+- `3/8 -> 27/70`: classes fall `79 -> 72` and the value falls `14/17 -> 19/30`.
+
+So a monotone quotient theorem is false on this family.  The verifier rebuilds
+the whole sweep -- all `211` values, states, canonical classes, bisimulation
+classes and `0` discrepancies, then the plateaus, the falls and their
+witnesses, the telescoping identity and the two counterexamples -- and refuses
+any changed field.  Under Python 3.9 it returns `0` on the pristine certificate
+and `1` on a changed byte.
+
+The frontier is the same as H_ELQ_17's: this is the declared family, this
+window and these `211` candidates, and the witness is a valid play of the
+bounded game, not a claim about every possible arrival order.  The two
+counterexamples refute monotonicity; they do not classify the class counts
+away from this sweep.
+
 ## Exactness
 
 Everything the library computes and returns is `int` or
@@ -3257,8 +3319,8 @@ located with `Fraction` and confirmed with `int`, floors included.
 ## Verification
 
 ```
-python -m unittest discover -s tests -t .     # 792 tests, 2,490 subtests
-exact-lattice-quantiles --self-test           # 179 checks, RC 0
+python -m unittest discover -s tests -t .     # 800 tests, 2,490 subtests
+exact-lattice-quantiles --self-test           # 182 checks, RC 0
 exact-lattice-quantiles median-oracle --max-period 6000    # 0 splits, RC 0
 exact-lattice-quantiles agenda-minimax --migrate --first 180 --last 360
 # no migration 4/9, rho_mig* 11/20, delta_irrev 19/180, congestion 351405, RC 0

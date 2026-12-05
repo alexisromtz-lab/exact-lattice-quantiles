@@ -5155,3 +5155,457 @@ def verify_dual_minimax_certificate(certificate: dict, catalogue,
     if payload != expected:
         raise ValueError("the certificate does not match the rebuilt model")
     return 0
+
+
+# ---------------------------------------------------------------------------
+# H_ELQ_18: the ladder theorem, the exact staircase and the oscillating
+# quotient.  The family of H_ELQ_17c is swept on all of its rational
+# candidates; the value is antitone on the nested-window lattice, while the
+# number of bisimulation classes is not monotone.
+# ---------------------------------------------------------------------------
+
+H_ELQ_18_COUNTEREXAMPLE_KINDS = (
+    "clases_bajan_sin_valor",
+    "clases_y_valor_caen",
+)
+
+
+@dataclass(frozen=True)
+class LadderPoint:
+    """One rational candidate of the H_ELQ_18 ladder and its quotient data."""
+
+    lam: Fraction
+    windows: tuple[tuple[int, int, int], ...]
+    value: Fraction
+    states: int
+    canonical_classes: int
+    classes: int
+    discrepancies: int
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "lambda": _json_fraction(self.lam),
+            "valor": _json_fraction(self.value),
+            "clases": int(self.classes),
+            "clases_canonicas": int(self.canonical_classes),
+            "estados": int(self.states),
+            "discrepancias": int(self.discrepancies),
+        }
+
+
+@dataclass(frozen=True)
+class LadderPlateau:
+    """A maximal block of consecutive candidates with the same value."""
+
+    start: Fraction
+    following: Fraction | None
+    value: Fraction
+    points: int
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "inicio": _json_fraction(self.start),
+            "siguiente": (None if self.following is None
+                          else _json_fraction(self.following)),
+            "valor": _json_fraction(self.value),
+            "puntos": int(self.points),
+        }
+
+
+@dataclass(frozen=True)
+class LadderMove:
+    """One arrival of a drop witness: a placement or an honest discard."""
+
+    position: int
+    duration: int
+    station: int | None
+    start: int | None
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "posicion": int(self.position),
+            "duracion": int(self.duration),
+            "estacion": (None if self.station is None else int(self.station)),
+            "inicio": (None if self.start is None else int(self.start)),
+        }
+
+
+@dataclass(frozen=True)
+class LadderWitness:
+    """A play that reaches the high value at ``lambda-`` and breaks at ``lambda+``."""
+
+    sequence: tuple[int, ...]
+    moves: tuple[LadderMove, ...]
+    served: int
+    counts: tuple[int, ...]
+    offline: int
+    value: Fraction
+    violation_position: int
+    violation_start: int
+    violation_a: int
+    violation_b: int
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "secuencia": [int(duration) for duration in self.sequence],
+            "jugadas": [move.as_dict() for move in self.moves],
+            "servidos": int(self.served),
+            "cuentas": [int(count) for count in self.counts],
+            "offline": int(self.offline),
+            "valor": _json_fraction(self.value),
+            "violacion": {
+                "posicion": int(self.violation_position),
+                "inicio": int(self.violation_start),
+                "a": int(self.violation_a),
+                "b": int(self.violation_b),
+            },
+        }
+
+
+@dataclass(frozen=True)
+class LadderFall:
+    """One strict drop of the value, with the play that stops fitting."""
+
+    previous: Fraction
+    current: Fraction
+    previous_value: Fraction
+    current_value: Fraction
+    loss: Fraction
+    witness: LadderWitness
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "desde": _json_fraction(self.previous),
+            "hacia": _json_fraction(self.current),
+            "valor_desde": _json_fraction(self.previous_value),
+            "valor_hacia": _json_fraction(self.current_value),
+            "perdida": _json_fraction(self.loss),
+            "testigo": self.witness.as_dict(),
+        }
+
+
+@dataclass(frozen=True)
+class LadderCounterexample:
+    """A declared non-monotone pair of the bisimulation-class profile."""
+
+    kind: str
+    previous: Fraction
+    current: Fraction
+    previous_classes: int
+    current_classes: int
+    previous_value: Fraction
+    current_value: Fraction
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "tipo": self.kind,
+            "desde": _json_fraction(self.previous),
+            "hacia": _json_fraction(self.current),
+            "clases_desde": int(self.previous_classes),
+            "clases_hacia": int(self.current_classes),
+            "valor_desde": _json_fraction(self.previous_value),
+            "valor_hacia": _json_fraction(self.current_value),
+        }
+
+
+@dataclass(frozen=True)
+class LadderCertificate:
+    """H_ELQ_18: nesting, monotonicity, plateaus, falls and the class profile."""
+
+    catalogue: tuple[int, ...]
+    profile: tuple[tuple[int, ...], ...]
+    window: int
+    step: int
+    transition: int
+    window_mode: str
+    trips: tuple[tuple[int, int, int], ...]
+    bounds: tuple[int, ...]
+    denominators: tuple[int, ...]
+    candidates: tuple[Fraction, ...]
+    points: tuple[LadderPoint, ...]
+    nesting_steps: int
+    nesting_violations: int
+    monotone_steps: int
+    monotone_violations: int
+    plateaus: tuple[LadderPlateau, ...]
+    falls: tuple[LadderFall, ...]
+    telescoping_sum: Fraction
+    telescoping_difference: Fraction
+    distinct_classes: int
+    minimum_classes: int
+    maximum_classes: int
+    class_values: tuple[int, ...]
+    counterexamples: tuple[LadderCounterexample, ...]
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "politica": MINIMAX_POLICY,
+            "catalogo": list(self.catalogue),
+            "perfil": [list(station) for station in self.profile],
+            "ventana": int(self.window),
+            "paso": int(self.step),
+            "transicion": int(self.transition),
+            "modo_ventanas": self.window_mode,
+            "escalera": {
+                "familia": {
+                    "citas": [[int(duration), int(a), int(b)]
+                              for duration, a, b in self.trips],
+                    "cotas": [int(bound) for bound in self.bounds],
+                    "definicion": "a_i(lambda)=floor(lambda*a_i); "
+                                  "b_i(lambda)=floor((1-lambda)*B_i+lambda*b_i), "
+                                  "lambda in Q cap [0,1]",
+                },
+                "denominadores": [int(den) for den in self.denominators],
+                "candidatos": len(self.candidates),
+                "barrido": [point.as_dict() for point in self.points],
+                "anidamiento": {
+                    "pasos": int(self.nesting_steps),
+                    "violaciones": int(self.nesting_violations),
+                    "anidado": self.nesting_violations == 0,
+                },
+                "monotonia": {
+                    "pasos": int(self.monotone_steps),
+                    "violaciones": int(self.monotone_violations),
+                    "monotona": self.monotone_violations == 0,
+                },
+                "mesetas": [plateau.as_dict() for plateau in self.plateaus],
+                "caidas": [fall.as_dict() for fall in self.falls],
+                "telescopica": {
+                    "suma": _json_fraction(self.telescoping_sum),
+                    "valor_inicial": _json_fraction(self.points[0].value),
+                    "valor_final": _json_fraction(self.points[-1].value),
+                    "diferencia": _json_fraction(self.telescoping_difference),
+                    "cierra": self.telescoping_sum == self.telescoping_difference,
+                },
+                "clases": {
+                    "distintas": int(self.distinct_classes),
+                    "minimo": int(self.minimum_classes),
+                    "maximo": int(self.maximum_classes),
+                    "valores": [int(value) for value in self.class_values],
+                },
+                "contraejemplos": [item.as_dict()
+                                   for item in self.counterexamples],
+            },
+            "hash_scope": "canonical JSON of this object without the sha256 field",
+        }
+
+
+def _ladder_play(game, sequence, force, target):
+    """A deterministic play of ``sequence`` that reaches ``target`` exactly.
+
+    ``force`` is ``(position, start)``: the play must place that arrival at
+    that minute, which is the minute the tighter window removes.  The search
+    memoises failed states, so it is exhaustive but not exponential in
+    practice on the three-arrival witness.
+    """
+    size = len(sequence)
+    memo: dict[tuple, tuple | None] = {}
+
+    def rec(state, index):
+        key = (state, index)
+        if key in memo:
+            return memo[key]
+        if index == size:
+            denominator = game.game.offline(state[3])
+            value = (Fraction(state[2], denominator) if denominator
+                     else Fraction(1, 1))
+            result = (((), state) if value == target else None)
+            memo[key] = result
+            return result
+        duration = sequence[index]
+        children = game.placements(state, duration)
+        if not children:
+            rest = rec(game.drop(state, duration), index + 1)
+            result = (None if rest is None else
+                      (((index, duration, None, None),) + rest[0], rest[1]))
+            memo[key] = result
+            return result
+        for child in children:
+            station, start = _placed_span(state, child)
+            if force is not None and index == force[0] and start != force[1]:
+                continue
+            rest = rec(child, index + 1)
+            if rest is not None:
+                result = (((index, duration, station, start),) + rest[0],
+                          rest[1])
+                memo[key] = result
+                return result
+        memo[key] = None
+        return None
+
+    return rec(game.root, 0)
+
+
+def _ladder_forced_starts(previous_windows, current_windows):
+    """The minutes that the tighter window removes, in position order."""
+    forced = []
+    for position, (before, after) in enumerate(zip(previous_windows,
+                                                   current_windows)):
+        if after[1] > before[1]:
+            forced.append((position, before[1]))
+        if after[2] < before[2]:
+            forced.append((position, before[2]))
+    return tuple(forced)
+
+
+def _ladder_witness(catalogue, transition, profile, window: int, step: int,
+                    window_mode: str, trips, bounds,
+                    previous: Fraction, current: Fraction,
+                    target: Fraction) -> LadderWitness:
+    """A play that attains ``target`` at ``previous`` and breaks at ``current``.
+
+    The play is a full sequence of arrivals, with a placement (station and
+    start) or an honest discard per arrival.  It is valid at ``previous`` and
+    at least one placement uses a minute that ``current`` removes.  The
+    witness is not assumed: the builder replays every candidate play through
+    the same bounded game and returns the first one that reaches the target.
+    """
+    previous_windows = _family_windows(trips, bounds, previous)
+    current_windows = _family_windows(trips, bounds, current)
+    forced = _ladder_forced_starts(previous_windows, current_windows)
+    if not forced:
+        raise ValueError("a strict fall must tighten at least one window")
+    game = _family_game(catalogue, transition, profile, window, step,
+                        window_mode, trips, bounds, previous)
+    for sequence in product(catalogue, repeat=len(trips)):
+        if any(game.game.bounds[duration] < 0 for duration in sequence):
+            continue
+        for force in forced:
+            found = _ladder_play(game, sequence, force, target)
+            if found is None:
+                continue
+            moves, state = found
+            denominator = game.game.offline(state[3])
+            value = (Fraction(state[2], denominator) if denominator
+                     else Fraction(1, 1))
+            if value != target:
+                continue
+            violation = None
+            for position, duration, station, start in moves:
+                if station is None:
+                    continue
+                a, b = current_windows[position][1], current_windows[position][2]
+                if not (a <= start <= b):
+                    violation = (position, start, a, b)
+                    break
+            if violation is None:
+                continue
+            built = tuple(LadderMove(position, duration, station, start)
+                          for position, duration, station, start in moves)
+            return LadderWitness(
+                tuple(sequence), built, state[2], state[3], denominator,
+                value, violation[0], violation[1], violation[2], violation[3])
+    raise ValueError("no witness attains the high value with a removed minute")
+
+
+def ladder_certificate(catalogue=(30, 45, 60, 90), transition: int = 10,
+                       profile=((30, 45), (30, 60, 90)),
+                       window: int = 180, step: int = 30,
+                       window_mode: str = "holgada") -> LadderCertificate:
+    """Sweep the H_ELQ_17c family and certify the H_ELQ_18 ladder."""
+    known, checked = _checked(catalogue, transition, (profile,))
+    if len(known) < 3:
+        raise ValueError("the ladder certificate needs at least three "
+                         "durations")
+    trips, bounds = _family_trips(known, transition, window)
+    candidates, denominators = _family_candidates(trips, bounds)
+    points = []
+    for lam in candidates:
+        certificate, quotient = _family_quotient(
+            known, transition, checked[0], window, step, window_mode,
+            trips, bounds, lam)
+        points.append(LadderPoint(
+            lam, _family_windows(trips, bounds, lam),
+            certificate.bounded_value, quotient.total_states,
+            quotient.canonical_classes, quotient.classes,
+            quotient.discrepancies))
+    nesting_violations = 0
+    for index in range(1, len(points)):
+        before = points[index - 1].windows
+        after = points[index].windows
+        for (_, a, b), (_, a2, b2) in zip(before, after):
+            if a2 < a or b2 > b:
+                nesting_violations += 1
+    monotone_violations = sum(
+        1 for index in range(1, len(points))
+        if points[index].value > points[index - 1].value)
+    plateaus = []
+    start = 0
+    for index in range(1, len(points)):
+        if points[index].value != points[index - 1].value:
+            plateaus.append(LadderPlateau(
+                points[start].lam, points[index].lam,
+                points[start].value, index - start))
+            start = index
+    plateaus.append(LadderPlateau(
+        points[start].lam, None, points[start].value, len(points) - start))
+    falls = []
+    for index in range(1, len(points)):
+        if points[index].value < points[index - 1].value:
+            witness = _ladder_witness(
+                known, transition, checked[0], window, step, window_mode,
+                trips, bounds, points[index - 1].lam, points[index].lam,
+                points[index - 1].value)
+            falls.append(LadderFall(
+                points[index - 1].lam, points[index].lam,
+                points[index - 1].value, points[index].value,
+                points[index - 1].value - points[index].value, witness))
+    telescoping_sum = sum((fall.loss for fall in falls), Fraction(0, 1))
+    telescoping_difference = points[0].value - points[-1].value
+    if telescoping_sum != telescoping_difference:
+        raise ValueError("the ladder falls do not telescope to the total drop")
+    class_values = tuple(sorted({point.classes for point in points}))
+    base_classes = points[0].classes
+    first_change = next(
+        index for index in range(1, len(points))
+        if points[index].classes != base_classes)
+    return_index = next(
+        index for index in range(first_change + 1, len(points))
+        if points[index].classes == base_classes)
+    if not falls:
+        raise ValueError("the ladder never falls")
+    first_fall = next(
+        index for index in range(1, len(points))
+        if points[index].value < points[index - 1].value)
+    counterexamples = (
+        LadderCounterexample(
+            H_ELQ_18_COUNTEREXAMPLE_KINDS[0],
+            points[first_change].lam, points[return_index].lam,
+            points[first_change].classes, points[return_index].classes,
+            points[first_change].value, points[return_index].value),
+        LadderCounterexample(
+            H_ELQ_18_COUNTEREXAMPLE_KINDS[1],
+            points[first_fall - 1].lam, points[first_fall].lam,
+            points[first_fall - 1].classes, points[first_fall].classes,
+            points[first_fall - 1].value, points[first_fall].value),
+    )
+    return LadderCertificate(
+        known, checked[0], window, step, transition, window_mode,
+        trips, bounds, denominators, candidates, tuple(points),
+        len(points) - 1, nesting_violations,
+        len(points) - 1, monotone_violations,
+        tuple(plateaus), tuple(falls), telescoping_sum, telescoping_difference,
+        len(class_values), class_values[0], class_values[-1], class_values,
+        counterexamples)
+
+
+def verify_ladder_certificate(certificate: dict, catalogue,
+                              transition: int, profile, window: int,
+                              step: int, window_mode: str) -> int:
+    """Rebuild H_ELQ_18 and require the declared ladder field by field.
+
+    The reader does not trust the payload: it rebuilds the nested windows,
+    every value of the sweep, the plateaus, the falls and their witnesses.
+    Any changed fraction, class count or witness is refused.
+    """
+    if not isinstance(certificate, dict):
+        raise ValueError("the certificate is not an object")
+    payload = dict(certificate)
+    payload.pop("sha256", None)
+    if payload.get("politica") != MINIMAX_POLICY:
+        raise ValueError("the certificate is not a minimax certificate")
+    expected = ladder_certificate(
+        catalogue, transition, profile, window, step, window_mode).as_dict()
+    if payload != expected:
+        raise ValueError("the certificate does not match the rebuilt ladder")
+    return 0

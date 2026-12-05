@@ -56,8 +56,9 @@ from .hetero import (capacity_oracle_package, case_from_data, example_case,
                      write_hetero_package)
 from .minimax import (H_ELQ_8_FLOOR, H_ELQ_9_WITNESS_WINDOW,
                       MINIMAX_POLICY, dual_minimax_certificate,
-                      migration_cost_curve, migration_floor,
-                      minimax_census, optimal_causal_ladder, wait_floor)
+                      ladder_certificate, migration_cost_curve,
+                      migration_floor, minimax_census,
+                      optimal_causal_ladder, wait_floor)
 from .lattice import (TABLE_BUDGET, MaskTableTooLarge, carriers, cell_widths,
                       grids, mask_table, median_oracle_census, period_of,
                       universe)
@@ -1742,6 +1743,28 @@ def _self_test() -> int:
            dual.bifurcation.previous_value, dual.bifurcation.new_value),
           (Fraction(1, 80), Fraction(27, 70), Fraction(14, 17),
            Fraction(19, 30)))
+    stairs = ladder_certificate()
+    check("the nested-window ladder is antitone on all 211 candidates",
+          (len(stairs.candidates), stairs.nesting_violations,
+           stairs.monotone_violations,
+           [plateau.value for plateau in stairs.plateaus]),
+          (211, 0, 0,
+           [Fraction(14, 17), Fraction(19, 30), Fraction(11, 21),
+            Fraction(7, 17)]))
+    check("the three falls telescope to V*(0) - V*(1) = 7/17",
+          (len(stairs.falls),
+           [fall.loss for fall in stairs.falls],
+           stairs.telescoping_sum, stairs.telescoping_difference),
+          (3, [Fraction(97, 510), Fraction(23, 210), Fraction(40, 357)],
+           Fraction(7, 17), Fraction(7, 17)))
+    check("the bisimulation quotient oscillates between 54 and 118 classes",
+          (stairs.distinct_classes, stairs.minimum_classes,
+           stairs.maximum_classes,
+           [(item.kind, item.previous_classes, item.current_classes)
+            for item in stairs.counterexamples]),
+          (33, 54, 118,
+           [("clases_bajan_sin_valor", 55, 54),
+            ("clases_y_valor_caen", 79, 72)]))
     return RC_OK if ok else RC_ABOVE_CEILING
 
 
@@ -2103,7 +2126,8 @@ def _print_hetero_receipt(data: dict[str, object], name: str | None,
                          orbit: bool = False,
                          window_certificate: bool = False,
                          bisimulation: bool = False,
-                         dual_minimax: bool = False) -> int:
+                         dual_minimax: bool = False,
+                         ladder: bool = False) -> int:
     """The heterogeneous receipt from a JSON case, or its three-file package."""
     case = case_from_data(data)
     label = name if name is not None else case["rotulo"]
@@ -2135,6 +2159,9 @@ def _print_hetero_receipt(data: dict[str, object], name: str | None,
         if dual_minimax:
             raise ValueError("--certificado-dual-minimax needs "
                              "--paquete-diagnostico")
+        if ladder:
+            raise ValueError("--certificado-escalera needs "
+                             "--paquete-diagnostico")
         print(hetero_receipt_text(case["catalogo"], case["transicion"],
                                   case["catalogos"], case["ventana"], bookings,
                                   label, cancelled, case["cancelacion_en"]))
@@ -2143,7 +2170,7 @@ def _print_hetero_receipt(data: dict[str, object], name: str | None,
         raise ValueError("--desde-json with --paquete-diagnostico needs "
                          "--salida-dir")
     certificate = (certificate or orbit or window_certificate or bisimulation
-                   or dual_minimax)
+                   or dual_minimax or ladder)
     files = hetero_package(case["catalogo"], case["transicion"],
                            case["catalogos"], case["ventana"], bookings, label,
                            cancelled, case["cancelacion_en"],
@@ -2151,7 +2178,8 @@ def _print_hetero_receipt(data: dict[str, object], name: str | None,
                            certificate=certificate, orbit=orbit,
                            window_certificate=window_certificate,
                            bisimulation=bisimulation,
-                           dual_minimax=dual_minimax)
+                           dual_minimax=dual_minimax,
+                           ladder=ladder)
     for path in write_hetero_package(output_dir, files):
         print(path)
     return RC_OK
@@ -3051,6 +3079,13 @@ def build_parser() -> argparse.ArgumentParser:
              " H_ELQ_17 dual chain, the information split and the parametric"
              " fork, with one standalone verifier; implies"
              " --certificado-bellman")
+    p_demand_receipt.add_argument(
+        "--certificado-escalera", action="store_true",
+        help="with --paquete-diagnostico and a migration policy, add the"
+             " H_ELQ_18 ladder: nested windows, plateaus, falls with a"
+             " witness, the telescoping identity and the non-monotone class"
+             " profile, with one standalone verifier; implies"
+             " --certificado-bellman")
 
     p_demand_verify = sub.add_parser(
         "demand-verify",
@@ -3558,7 +3593,8 @@ def main(argv: list[str] | None = None) -> int:
                                              args.certificado_bellman_orbita,
                                              args.certificado_bellman_ventana,
                                              args.certificado_bisimulacion,
-                                             args.certificado_dual_minimax)
+                                             args.certificado_dual_minimax,
+                                             args.certificado_escalera)
             if args.certificado_bellman_orbita:
                 raise ValueError("--certificado-bellman-orbita needs "
                                  "--desde-json and --paquete-diagnostico")
@@ -3570,6 +3606,9 @@ def main(argv: list[str] | None = None) -> int:
                                  "--desde-json and --paquete-diagnostico")
             if args.certificado_dual_minimax:
                 raise ValueError("--certificado-dual-minimax needs "
+                                 "--desde-json and --paquete-diagnostico")
+            if args.certificado_escalera:
+                raise ValueError("--certificado-escalera needs "
                                  "--desde-json and --paquete-diagnostico")
             if (args.durations is None or args.window is None
                     or args.demanda is None):
