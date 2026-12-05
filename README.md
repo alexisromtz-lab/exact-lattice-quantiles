@@ -3567,6 +3567,97 @@ against every conceivable projection; the value of information is read only
 inside the widest plateau at constant `V*`; and the fibre anatomy is a
 per-fall census, not a continuous measure.
 
+## Compressed automaton, causal tie-break and the survival of scenarios
+
+H_ELQ_22 asks whether the desk can decide on the sufficient quotient instead
+of on the states, where the rest of a plateau's regret goes, and which
+duration scenarios stay alive as `lambda` grows.  The certificate is
+`CERTIFICADO_COMPRESION_TIEBREAK.json`; `--certificado-compresion-tiebreak`
+emits it with its own standalone verifier, sits under `--paquete-diagnostico`
+with `--desde-json`, and implies `--certificado-bellman`.  It adds only files.
+
+**22a, the compressed automaton.**  `pi*_suf` maps every class of `Im(phi_suf)`
+and every announced duration to the class of the optimal child.  The table is
+deterministic: when the set of optimal children has more than one class it
+chooses the least class, and the certificate counts the ties.  Bellman is
+solved only on the classes, not on the states:
+
+| citas | estados | clases | transiciones | empates | opciones max | fibras compuestas | multiplicidad max |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `3` | `496` | `84` | `160` | `17` | `3` | `16` | `2` |
+| `4` | `2158` | `263` | `624` | `33` | `3` | `74` | `5` |
+| `5` | `6416` | `737` | `1996` | `103` | `2` | `172` | `4` |
+
+No sufficient fibre is split by bisimulation (`0` splits in the three rows),
+and the compressed value is exact: `7/17`, `7/17` and `11/32`, the same as the
+state Bellman and the canonical projection.  The table is then *replayed* on
+the `catalogue^n` sequences: `64`, `256` and `1024` of them.  The realized
+ratio coincides with the optimal replay of the same sequence on `61`, `209`
+and `866` sequences, and differs on `3`, `47` and `158`.  What the certificate
+guarantees is the min-max value, not sequence-by-sequence optimality: the
+worst realized ratio over the sequences is `7/17`, `7/17` and `11/32`, equal to
+`V*` and to the worst ratio of the optimal replay.  The `3/47/158` differences
+are sequence-level, not a loss of the guarantee.
+
+**22b, the causal tie-break.**  Inside `ArgMax_a Q*_[0,B](s,a)` the rule
+`pi*_tie` chooses the action that maximizes the full potential
+`Q*_[a(lambda),b(lambda)](s,a)`, with the same deterministic key as the desk.
+On the `211` candidates,
+
+```
+Delta_causal = Delta_tie-break + Delta_irreducible,
+V^{pi*_aj} <= V^{pi*_tie} <= V*.
+```
+
+The tie-break is positive on `12` candidates, the irreducible term on `8`, and
+the causal term on `20`.  The totals are `349/315 + 32/51 = 9293/5355`; the
+identity holds on all `211` and there are `0` violations of the chain.  The
+witness is `lambda = 33/80`, duration `60`: `V* = 19/30`, `V^{pi*_aj} = 11/21`,
+`V^{pi*_tie} = 19/30`, so the tie-break recovers `23/210`.  It is the same
+hedging decision as H_ELQ_21: the chosen span `(1, 107)` has adjusted `11/21`
+and full `14/17`; the alternative `(1, 4)` has adjusted `14/17` and the same
+full `14/17`; the bill is `107/357`.  At this candidate the entire causal
+regret is tie-break; the irreducible term is zero.
+
+**22c, the survival atlas.**  For every sequence `sigma` of durations the
+certificate counts the complete feasible calendars,
+
+```
+A_sigma(lambda) = Omega_sigma(lambda),
+```
+
+a `211 x 64` matrix in integers.  `N_act` counts the scenarios with
+`A_sigma > 0`, `N_pleno` those that also reach ratio `1`, and `N_intacto`
+those with `A_sigma(lambda) = A_sigma(0)`.  In this family `N_act = N_pleno`
+in every row: every scenario that survives is served in full.  Active
+scenarios run from `31` to `50`; intact ones from `0` to `50`.  The matrix is
+non-increasing in all `210` consecutive steps (`0` violations), and the row
+sums reproduce the H_ELQ_20 volume exactly.  `14` sequences are dead from the
+start and `14` are never intact.
+
+The activity plateaus are `0 -> 3/8` (`81` points, `50` active), `27/70 ->
+7/8` (`104` points, `49` active) and `22/25 -> 1` (`26` points, `31` active).
+The intact plateau starts at `50` for `0 -> 0`, falls to `37` on `1/80 ->
+1/10`, then `19`, `16`, `15`, `6`, and reaches `0` on `49/80 -> 1`.  Read
+against the value plateaus, the atlas records `253`, `61`, `224` and `451`
+per-step drops and `18` extinctions, all of them in the last plateau
+`23/35 -> 1`; the first three plateaus lose volume without losing a scenario.
+
+**22d, the verifier.**
+`verificar_compresion_tiebreak_autonomo.py` rebuilds the family from the
+header, the `3/4/5` compressed table, the `211` tie-break values with their
+split, the witness with its hedging bill, and the whole `211 x 64` atlas with
+its survival thresholds and plateaus.  It imports no package, runs under
+Python 3.9, returns `0` on the pristine certificate and `1` on a changed byte
+or on any changed field with a recomputed `sha256`.
+
+The frontier is local: this family, the `holgada` window, `3/4/5`
+appointments, `211` candidates and calendars that place every appointment
+without cancellation.  The compressed value is the min-max guarantee, not a
+per-sequence optimum; `pi*_tie` is one deterministic refinement of
+`pi*_aj`, not the only possible one; and the atlas is a per-scenario integer
+census, not a continuous survival law.
+
 ## Exactness
 
 Everything the library computes and returns is `int` or
@@ -3581,8 +3672,8 @@ located with `Fraction` and confirmed with `int`, floors included.
 ## Verification
 
 ```
-python -m unittest discover -s tests -t .     # 834 tests, 2,490 subtests
-exact-lattice-quantiles --self-test           # 197 checks, RC 0
+python -m unittest discover -s tests -t .     # 844 tests, 2,490 subtests
+exact-lattice-quantiles --self-test           # 204 checks, RC 0
 exact-lattice-quantiles median-oracle --max-period 6000    # 0 splits, RC 0
 exact-lattice-quantiles agenda-minimax --migrate --first 180 --last 360
 # no migration 4/9, rho_mig* 11/20, delta_irrev 19/180, congestion 351405, RC 0
@@ -3596,6 +3687,8 @@ python3 verificar_reticulo_observacion_autonomo.py CERTIFICADO_RETICULO_OBSERVAC
 # chain 63/100/126 at 3, split 0 violations, 64 prunes, 3 falls: RC 0
 python3 verificar_suficiencia_voi_autonomo.py CERTIFICADO_SUFICIENCIA_Y_VOI.json
 # sufficient 84/263/737, 0 conflicts, plateau 27/70 -> 31/70, 3 falls: RC 0
+python3 verificar_compresion_tiebreak_autonomo.py CERTIFICADO_COMPRESION_TIEBREAK.json
+# compressed 84/263/737, 349/315 + 32/51, 211 x 64 atlas, 0 violations: RC 0
 ```
 
 The suite anchors each number quoted above to the function that produces it,

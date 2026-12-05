@@ -55,7 +55,8 @@ from .hetero import (capacity_oracle_package, case_from_data, example_case,
                      relocation_sweep, verify_hetero_receipt_text,
                      write_hetero_package)
 from .minimax import (H_ELQ_8_FLOOR, H_ELQ_9_WITNESS_WINDOW,
-                      MINIMAX_POLICY, dual_minimax_certificate,
+                      MINIMAX_POLICY, compresion_tiebreak_certificate,
+                      dual_minimax_certificate,
                       ladder_certificate, migration_cost_curve,
                       migration_floor, minimax_census,
                       optimal_causal_ladder, phase_certificate,
@@ -1862,6 +1863,71 @@ def _self_test() -> int:
            sum(fall.loss for fall in suf.fibers)),
           (["mixta", "holgura", "holgura"], [True, True, False],
            Fraction(7, 17)))
+    comp = compresion_tiebreak_certificate()
+    check("the compressed automaton keeps the exact value on 84/263/737 "
+          "classes",
+          [(row.size, row.states, row.suf_classes, row.bisim_classes,
+            row.canonical_classes, row.value, row.suf_value,
+            row.canonical_value)
+           for row in comp.compression],
+          [(3, 496, 84, 100, 126, Fraction(7, 17), Fraction(7, 17),
+            Fraction(7, 17)),
+           (4, 2158, 263, 379, 603, Fraction(7, 17), Fraction(7, 17),
+            Fraction(7, 17)),
+           (5, 6416, 737, 991, 2396, Fraction(11, 32), Fraction(11, 32),
+            Fraction(11, 32))])
+    check("the compressed policy is deterministic on 160/624/1996 "
+          "transitions and splits no bisimulation class",
+          [(row.transitions, row.ties, row.max_options, row.composite,
+            row.max_multiplicity, row.bisim_split)
+           for row in comp.compression],
+          [(160, 17, 3, 16, 2, 0), (624, 33, 3, 74, 5, 0),
+           (1996, 103, 2, 172, 4, 0)])
+    check("the compressed replay matches the optimum on 61/64, 209/256 and "
+          "866/1024 sequences, and the guaranteed value is V*",
+          [(row.sequence_equal, row.sequence_diff, row.guaranteed,
+            row.guaranteed_canonical) for row in comp.compression],
+          [(61, 3, Fraction(7, 17), Fraction(7, 17)),
+           (209, 47, Fraction(7, 17), Fraction(7, 17)),
+           (866, 158, Fraction(11, 32), Fraction(11, 32))])
+    check("the causal regret splits into tie-break 349/315 and irreducible "
+          "32/51 on all 211 candidates",
+          (sum(1 for row in comp.tie_rows if row.delta_tie > 0),
+           sum(1 for row in comp.tie_rows if row.delta_irreducible > 0),
+           sum(1 for row in comp.tie_rows if row.delta_causal > 0),
+           sum((row.delta_tie for row in comp.tie_rows), Fraction(0, 1)),
+           sum((row.delta_irreducible for row in comp.tie_rows),
+               Fraction(0, 1)),
+           all(row.delta_causal == row.delta_tie + row.delta_irreducible
+               for row in comp.tie_rows),
+           all(row.adjusted <= row.tie_value <= row.value
+               for row in comp.tie_rows)),
+          (12, 8, 20, Fraction(349, 315), Fraction(32, 51), True, True))
+    check("the tie-break witness at 33/80 recovers 23/210 with the same "
+          "107/357 hedging bill",
+          (comp.tie_witness["lambda"], comp.tie_witness["duracion"],
+           comp.tie_witness["ganancia"],
+           comp.tie_witness["hedging"]["perdida"]),
+          ("33/80", 60, "23/210", "107/357"))
+    check("the survival atlas is 211 x 64, monotone in 210 steps and keeps "
+          "the volume identity",
+          (len(comp.atlas_rows), len(comp.sequences),
+           len(comp.candidates) - 1,
+           all(comp.matrix[index][position]
+               >= comp.matrix[index + 1][position]
+               for index in range(len(comp.candidates) - 1)
+               for position in range(len(comp.sequences))),
+           all(sum(row) == atlas.volume
+               for row, atlas in zip(comp.matrix, comp.atlas_rows)),
+           sum(1 for row in comp.survival if row.omega_zero == 0),
+           sum(1 for row in comp.survival if row.intact is None)),
+          (211, 64, 210, True, True, 14, 14))
+    check("the value plateaus drive 253/61/224/451 atlas drops and 18 "
+          "extinctions",
+          [(run.value, run.drops, run.extinctions)
+           for run in comp.value_atlas],
+          [(Fraction(14, 17), 253, 0), (Fraction(19, 30), 61, 0),
+           (Fraction(11, 21), 224, 0), (Fraction(7, 17), 451, 18)])
     return RC_OK if ok else RC_ABOVE_CEILING
 
 
@@ -2227,7 +2293,8 @@ def _print_hetero_receipt(data: dict[str, object], name: str | None,
                          ladder: bool = False,
                          phase_causal: bool = False,
                          reticle: bool = False,
-                         sufficiency: bool = False) -> int:
+                         sufficiency: bool = False,
+                         compression: bool = False) -> int:
     """The heterogeneous receipt from a JSON case, or its three-file package."""
     case = case_from_data(data)
     label = name if name is not None else case["rotulo"]
@@ -2271,6 +2338,9 @@ def _print_hetero_receipt(data: dict[str, object], name: str | None,
         if sufficiency:
             raise ValueError("--certificado-suficiencia-voi needs "
                              "--paquete-diagnostico")
+        if compression:
+            raise ValueError("--certificado-compresion-tiebreak needs "
+                             "--paquete-diagnostico")
         print(hetero_receipt_text(case["catalogo"], case["transicion"],
                                   case["catalogos"], case["ventana"], bookings,
                                   label, cancelled, case["cancelacion_en"]))
@@ -2280,7 +2350,7 @@ def _print_hetero_receipt(data: dict[str, object], name: str | None,
                          "--salida-dir")
     certificate = (certificate or orbit or window_certificate or bisimulation
                    or dual_minimax or ladder or phase_causal or reticle
-                   or sufficiency)
+                   or sufficiency or compression)
     files = hetero_package(case["catalogo"], case["transicion"],
                            case["catalogos"], case["ventana"], bookings, label,
                            cancelled, case["cancelacion_en"],
@@ -2292,7 +2362,8 @@ def _print_hetero_receipt(data: dict[str, object], name: str | None,
                            ladder=ladder,
                            phase_causal=phase_causal,
                            reticle=reticle,
-                           sufficiency=sufficiency)
+                           sufficiency=sufficiency,
+                           compression=compression)
     for path in write_hetero_package(output_dir, files):
         print(path)
     return RC_OK
@@ -3222,6 +3293,13 @@ def build_parser() -> argparse.ArgumentParser:
              " information inside the widest value plateau and the fibre"
              " anatomy of the six-order calendar volume, with one standalone"
              " verifier; implies --certificado-bellman")
+    p_demand_receipt.add_argument(
+        "--certificado-compresion-tiebreak", action="store_true",
+        help="with --paquete-diagnostico and a migration policy, add the"
+             " H_ELQ_22 compressed automaton on Im(phi_suf), the exact split"
+             " of the causal regret into a tie-break and an irreducible term,"
+             " and the 211 x 64 survival atlas of the duration scenarios, with"
+             " one standalone verifier; implies --certificado-bellman")
 
     p_demand_verify = sub.add_parser(
         "demand-verify",
@@ -3733,7 +3811,8 @@ def main(argv: list[str] | None = None) -> int:
                                              args.certificado_escalera,
                                              args.certificado_fase_causal,
                                              args.certificado_reticulo_observacion,
-                                             args.certificado_suficiencia_voi)
+                                             args.certificado_suficiencia_voi,
+                                             args.certificado_compresion_tiebreak)
             if args.certificado_bellman_orbita:
                 raise ValueError("--certificado-bellman-orbita needs "
                                  "--desde-json and --paquete-diagnostico")
@@ -3757,6 +3836,9 @@ def main(argv: list[str] | None = None) -> int:
                                  "--desde-json and --paquete-diagnostico")
             if args.certificado_suficiencia_voi:
                 raise ValueError("--certificado-suficiencia-voi needs "
+                                 "--desde-json and --paquete-diagnostico")
+            if args.certificado_compresion_tiebreak:
+                raise ValueError("--certificado-compresion-tiebreak needs "
                                  "--desde-json and --paquete-diagnostico")
             if (args.durations is None or args.window is None
                     or args.demanda is None):

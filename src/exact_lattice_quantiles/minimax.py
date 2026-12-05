@@ -7779,3 +7779,881 @@ def verify_suficiencia_voi_certificate(certificate: dict, catalogue,
     if payload != expected:
         raise ValueError("the certificate does not match the rebuilt model")
     return 0
+
+
+# ---------------------------------------------------------------------------
+# H_ELQ_22: the compressed automaton of ``phi_suf``, the causal tie-break that
+# pays the hedging bill and the survival atlas of the 64 duration scenarios.
+#
+# H_ELQ_21 closed the observed chain with a fourth projection, ``phi_suf``, and
+# measured the value of the position information inside a plateau of ``V*``.
+# H_ELQ_22 turns that quotient into an executable automaton: the signature of
+# ``phi_suf`` stores, for every duration, the *set* of optimal child classes,
+# so the optimal-child sets agree across a class and the desk can play on
+# classes alone.  The compressed Bellman equation is then solved on 84, 263 and
+# 737 rows instead of 496, 2158 and 6416 states, and its value is exactly the
+# canonical value.  The causal regret is next split in two: the part that a
+# deterministic tie-break can recover (choose, among the actions that maximise
+# the full-window potential, the one that maximises the adjusted potential) and
+# the part that no causal policy can recover.  Finally the discrete volume is
+# opened into its 64 duration scenarios: ``A_sigma(lambda)`` is the number of
+# complete calendars of the sequence ``sigma`` on the six orders of the three
+# appointments, and the atlas records when each scenario dies and when its
+# fibre stops being intact.
+# ---------------------------------------------------------------------------
+
+H_ELQ_22_COMPRESSION = (
+    "pi*_suf: Im(phi_suf) x A -> Im(phi_suf) elige, para cada clase y cada "
+    "duracion anunciada, la clase del hijo optimo; el automata comprimido "
+    "resuelve la ecuacion de Bellman sobre 84/263/737 clases en lugar de "
+    "496/2158/6416 estados y conserva el valor exacto")
+H_ELQ_22_TIEBREAK = (
+    "pi*_tie desempata dentro de ArgMax_a Q*_[0,B](s,a) la accion que "
+    "maximiza Q*_[a(lambda),b(lambda)](s,a); "
+    "Delta_causal = Delta_tie-break + Delta_irreducible, con "
+    "V^pi*_aj <= V^pi*_tie <= V*")
+H_ELQ_22_ATLAS = (
+    "A_sigma(lambda) = Omega_sigma(lambda) es la matriz 211 x 64 del volumen "
+    "por secuencia de duraciones; N_act(lambda)=#{sigma: A_sigma>0}, "
+    "N_pleno(lambda)=#{sigma: A_sigma>0 y el calendario sirve el ratio 1}, "
+    "N_intacto(lambda)=#{sigma: A_sigma(lambda)=A_sigma(0)}")
+H_ELQ_22_SURVIVAL = (
+    "tau_sigma es el ultimo lambda con A_sigma(lambda)>0 y sigma_sigma el "
+    "ultimo lambda con la fibra intacta, A_sigma(lambda)=A_sigma(0); la "
+    "matriz es no creciente en los 210 pasos consecutivos")
+
+
+@dataclass(frozen=True)
+class CompressedRow:
+    """One 3/4/5 instance played on the 84/263/737 classes of ``phi_suf``."""
+
+    size: int
+    bookings: tuple[tuple[int, int, int], ...]
+    order: tuple[int, ...]
+    states: int
+    suf_classes: int
+    bisim_classes: int
+    canonical_classes: int
+    value: Fraction
+    suf_value: Fraction
+    canonical_value: Fraction
+    transitions: int
+    ties: int
+    max_options: int
+    composite: int
+    max_multiplicity: int
+    bisim_split: int
+    sequences: int
+    sequence_equal: int
+    guaranteed: Fraction
+    guaranteed_canonical: Fraction
+
+    @property
+    def sequence_diff(self) -> int:
+        return self.sequences - self.sequence_equal
+
+    @property
+    def bisim_extra(self) -> int:
+        return self.bisim_classes - self.suf_classes
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "citas": int(self.size),
+            "ventanas": [[int(duration), int(a), int(b)]
+                         for duration, a, b in self.bookings],
+            "orden": [int(index) for index in self.order],
+            "estados": int(self.states),
+            "clases": {
+                "suficiencia": int(self.suf_classes),
+                "bisimulacion": int(self.bisim_classes),
+                "canonica": int(self.canonical_classes),
+            },
+            "valores": {
+                "exacto": _json_fraction(self.value),
+                "suficiencia": _json_fraction(self.suf_value),
+                "canonica": _json_fraction(self.canonical_value),
+            },
+            "automata": {
+                "transiciones": int(self.transitions),
+                "empates": int(self.ties),
+                "opciones_max": int(self.max_options),
+                "determinista": True,
+            },
+            "fusion": {
+                "fibras_compuestas": int(self.composite),
+                "multiplicidad_max": int(self.max_multiplicity),
+                "bisim_partidas": int(self.bisim_split),
+                "extra_bisim": int(self.bisim_extra),
+            },
+            "secuencias": {
+                "total": int(self.sequences),
+                "coinciden": int(self.sequence_equal),
+                "difieren": int(self.sequence_diff),
+                "valor_garantizado": _json_fraction(self.guaranteed),
+                "valor_garantizado_optimo": _json_fraction(
+                    self.guaranteed_canonical),
+            },
+        }
+
+
+def _compression_policy(game, ids: dict, value: dict,
+                        members: dict) -> tuple[dict, int, int, int]:
+    """The deterministic compressed transition ``pi*_suf(K, d)``.
+
+    ``phi_suf`` stores the *set* of optimal child classes, so the set is the
+    same for every member of a class.  When a duration has more than one
+    optimal child class, ``min`` fixes one canonically; the count of those
+    ties is reported.  Every feasible ``(class, duration)`` pair contributes
+    exactly one edge, which is what makes the table deterministic.
+    """
+    policy: dict[tuple[int, int], int] = {}
+    ties = 0
+    max_options = 0
+    transitions = 0
+    for class_id in sorted(members):
+        group = members[class_id]
+        if group[0][0] == 0:
+            continue
+        for duration in game.catalogue:
+            if game.game.bounds[duration] < 0:
+                continue
+            options = set()
+            for state in group:
+                children = game.placements(state, duration)
+                if children:
+                    best = max(value[child] for child in children)
+                    options.add(frozenset(ids[child] for child in children
+                                          if value[child] == best))
+                else:
+                    options.add(frozenset(
+                        (ids[game.drop(state, duration)],)))
+            if len(options) != 1:
+                raise ValueError("a sufficient class reports an optimal "
+                                 "conflict")
+            target = next(iter(options))
+            if not target:
+                raise ValueError("an optimal child set is empty")
+            if len(target) > 1:
+                ties += 1
+            max_options = max(max_options, len(target))
+            policy[(int(class_id), int(duration))] = min(target)
+            transitions += 1
+    return policy, ties, max_options, transitions
+
+
+def _compression_class_value(game, members: dict, policy: dict,
+                             value: dict) -> dict:
+    """Solve the Bellman equation on the classes alone.
+
+    The value of a terminal class is the value of any of its members (the
+    sufficient cut has no value conflict).  A live class takes the worst
+    duration and follows the deterministic compressed edge.
+    """
+    table: dict[int, Fraction] = {}
+    for class_id in sorted(members, key=lambda item: (members[item][0][0],
+                                                      item)):
+        group = members[class_id]
+        if group[0][0] == 0:
+            table[class_id] = value[group[0]]
+            continue
+        worst = None
+        for duration in game.catalogue:
+            if game.game.bounds[duration] < 0:
+                continue
+            current = table[policy[(int(class_id), int(duration))]]
+            if worst is None or current < worst:
+                worst = current
+        table[class_id] = Fraction(1, 1) if worst is None else worst
+    return table
+
+
+def _compression_replay(game, ids: dict, policy: dict, value: dict,
+                        sequence) -> Fraction:
+    """Play one duration sequence with the compressed policy only."""
+    state = game.root
+    for duration in sequence:
+        if duration not in game.catalogue:
+            raise ValueError("a sequence duration is outside the catalogue")
+        if game.game.bounds[duration] < 0:
+            state = game.drop(state, duration)
+            continue
+        children = game.placements(state, duration)
+        if not children:
+            state = game.drop(state, duration)
+            continue
+        target = policy[(ids[state], int(duration))]
+        matches = [child for child in children if ids[child] == target]
+        if not matches:
+            raise ValueError("the compressed class has no concrete child")
+        state = max(matches, key=lambda child: (value[child],
+                                                _state_key(child)))
+    remaining, busy, served, counts = state
+    if remaining != 0:
+        raise ValueError("the compressed replay did not consume the arrivals")
+    offline = game.game.offline(counts)
+    return Fraction(served, offline) if offline else Fraction(1, 1)
+
+
+def _fusion_spectrum(ids: dict, bisim_of: dict,
+                     states) -> tuple[int, int, int]:
+    """How the bisimulation refines the sufficient quotient.
+
+    ``composite`` counts the sufficient classes that contain more than one
+    bisimulation class; ``max_multiplicity`` is the largest such block; and
+    ``split`` counts the bisimulation classes spread over several sufficient
+    classes, which must stay at zero.
+    """
+    per_suf: dict[int, set] = {}
+    per_bisim: dict[int, set] = {}
+    for state in states:
+        per_suf.setdefault(ids[state], set()).add(bisim_of[state])
+        per_bisim.setdefault(bisim_of[state], set()).add(ids[state])
+    composite = sum(1 for group in per_suf.values() if len(group) > 1)
+    max_multiplicity = max((len(group) for group in per_suf.values()),
+                           default=0)
+    split = sum(1 for group in per_bisim.values() if len(group) > 1)
+    return composite, max_multiplicity, split
+
+
+def _compression_rows(known, transition: int, profile, window: int,
+                      step: int, window_mode: str) -> tuple[CompressedRow, ...]:
+    rows = []
+    for size in (3, 4, 5):
+        windows = H_ELQ_16_CAUSAL_WINDOWS[:size]
+        bookings = tuple((known[0], a, b) for a, b in windows)
+        order = tuple(range(size))
+        game = _BoundedGame(known, transition, profile, window, step,
+                            window_mode, bookings, order)
+        table = bisimulation_from_bounded(bounded_window_certificate(
+            known, transition, profile, window, step, bookings, order,
+            window_mode))
+        bisim_of = dict(table.projection)
+        partition = _suficiencia_partition(game)
+        ids = partition.ids
+        value = partition.value
+        states = sorted(game.closure(), key=lambda state: (state[0], state))
+        members: dict[int, list[tuple]] = {}
+        for state in states:
+            members.setdefault(ids[state], []).append(state)
+        policy, ties, max_options, transitions = _compression_policy(
+            game, ids, value, members)
+        class_value = _compression_class_value(game, members, policy, value)
+        suf_value = class_value[ids[game.root]]
+        canonical_value, canonical_classes, _, canonical_vc, canonical_ac = \
+            _phase_projection(
+                game, lambda state: canonical_state(state, game.profile))
+        if canonical_classes != table.canonical_classes:
+            raise ValueError("the canonical classes are not the table's")
+        if canonical_vc or canonical_ac:
+            raise ValueError("the canonical projection reports a conflict")
+        if suf_value != game.value:
+            raise ValueError("the compressed automaton loses memory")
+        if canonical_value != game.value:
+            raise ValueError("the canonical projection loses memory")
+        if table.classes != _phase_projection(
+                game, lambda state: (state[0], bisim_of[state]))[1]:
+            raise ValueError("the bisimulation classes are not the table's")
+        composite, max_multiplicity, split = _fusion_spectrum(
+            ids, bisim_of, states)
+        if split:
+            raise ValueError("a bisimulation class is split by the "
+                             "sufficient cut")
+        sequences = tuple(product(known, repeat=size))
+        equal = 0
+        guaranteed = None
+        guaranteed_canonical = None
+        for sequence in sequences:
+            realized = _compression_replay(game, ids, policy, value, sequence)
+            optimal = game.replay("optima", sequence)[2]
+            if realized == optimal:
+                equal += 1
+            if guaranteed is None or realized < guaranteed:
+                guaranteed = realized
+            if guaranteed_canonical is None or optimal < guaranteed_canonical:
+                guaranteed_canonical = optimal
+        if guaranteed != game.value:
+            raise ValueError("the compressed policy does not attain the "
+                             "exact value on every sequence")
+        if guaranteed_canonical != game.value:
+            raise ValueError("the canonical policy does not attain the exact "
+                             "value on every sequence")
+        rows.append(CompressedRow(
+            size, bookings, order, len(states), partition.classes,
+            table.classes, canonical_classes, game.value, suf_value,
+            canonical_value, transitions, ties, max_options, composite,
+            max_multiplicity, split, len(sequences), equal, guaranteed,
+            guaranteed_canonical))
+    return tuple(rows)
+
+
+# ---------------------------------------------------------------------------
+# H_ELQ_22b: the causal tie-break and the exact split of the causal regret.
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class TieRow:
+    """One candidate: the exact value, the adjusted rule and the tie-break."""
+
+    lam: Fraction
+    value: Fraction
+    adjusted: Fraction
+    tie_value: Fraction
+
+    @property
+    def delta_causal(self) -> Fraction:
+        return self.value - self.adjusted
+
+    @property
+    def delta_tie(self) -> Fraction:
+        return self.tie_value - self.adjusted
+
+    @property
+    def delta_irreducible(self) -> Fraction:
+        return self.value - self.tie_value
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "lambda": _json_fraction(self.lam),
+            "valor": _json_fraction(self.value),
+            "ajustado": _json_fraction(self.adjusted),
+            "desempate": _json_fraction(self.tie_value),
+            "delta_causal": _json_fraction(self.delta_causal),
+            "delta_desempate": _json_fraction(self.delta_tie),
+            "delta_irreducible": _json_fraction(self.delta_irreducible),
+        }
+
+
+@dataclass(frozen=True)
+class TieRun:
+    """A maximal run of constant ``V*`` with its regret ledger."""
+
+    start: Fraction
+    finish: Fraction
+    points: int
+    value: Fraction
+    tie: Fraction
+    irreducible: Fraction
+    causal: Fraction
+    tie_positive: int
+    irreducible_positive: int
+    causal_positive: int
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "desde": _json_fraction(self.start),
+            "hacia": _json_fraction(self.finish),
+            "puntos": int(self.points),
+            "valor": _json_fraction(self.value),
+            "desempate": _json_fraction(self.tie),
+            "irreducible": _json_fraction(self.irreducible),
+            "causal": _json_fraction(self.causal),
+            "positivos": {
+                "desempate": int(self.tie_positive),
+                "irreducible": int(self.irreducible_positive),
+                "causal": int(self.causal_positive),
+            },
+        }
+
+
+def _tiebreak_choice(game, state: tuple, duration: int) -> tuple:
+    """``pi*_tie``: the adjusted-best child among the full-best children."""
+    children = game.placements(state, duration)
+    if not children:
+        return game.drop(state, duration)
+    full_best = max(game.game._dp(*child) for child in children)
+    best = [child for child in children
+            if game.game._dp(*child) == full_best]
+    return max(best, key=lambda child: (game._dp(child), _state_key(child)))
+
+
+def _tiebreak_value(game) -> Fraction:
+    """The exact value of ``pi*_tie`` under the adversarial durations."""
+
+    @lru_cache(maxsize=None)
+    def walk(state: tuple) -> Fraction:
+        if state[0] == 0:
+            return game._dp(state)
+        worst = None
+        for duration in game.catalogue:
+            if game.game.bounds[duration] < 0:
+                continue
+            children = game.placements(state, duration)
+            if children:
+                current = walk(_tiebreak_choice(game, state, duration))
+            else:
+                current = walk(game.drop(state, duration))
+            if worst is None or current < worst:
+                worst = current
+        return Fraction(1, 1) if worst is None else worst
+
+    return walk(game.root)
+
+
+def _tiebreak_runs(rows) -> tuple[TieRun, ...]:
+    """Split the sweep into the maximal runs of constant ``V*``."""
+    runs = []
+    start = 0
+    for index in range(1, len(rows) + 1):
+        if index < len(rows) and rows[index].value == rows[start].value:
+            continue
+        block = rows[start:index]
+        runs.append(TieRun(
+            block[0].lam, block[-1].lam, len(block), block[0].value,
+            sum((row.delta_tie for row in block), Fraction(0, 1)),
+            sum((row.delta_irreducible for row in block), Fraction(0, 1)),
+            sum((row.delta_causal for row in block), Fraction(0, 1)),
+            sum(1 for row in block if row.delta_tie > 0),
+            sum(1 for row in block if row.delta_irreducible > 0),
+            sum(1 for row in block if row.delta_causal > 0)))
+        start = index
+    return tuple(runs)
+
+
+def _tiebreak_rows(known, transition: int, profile, window: int, step: int,
+                   window_mode: str, trips, bounds, candidates
+                   ) -> tuple[TieRow, ...]:
+    rows = []
+    for lam in candidates:
+        game = _family_game(known, transition, profile, window, step,
+                            window_mode, trips, bounds, lam)
+        tie_value = _tiebreak_value(game)
+        if not (game.policy_value <= tie_value <= game.value):
+            raise ValueError("the tie-break breaks the value chain")
+        rows.append(TieRow(lam, game.value, game.policy_value, tie_value))
+    return tuple(rows)
+
+
+def _tiebreak_witness(known, transition: int, profile, window: int, step: int,
+                      window_mode: str, trips, bounds, candidates, rows) -> dict:
+    """The candidate where the tie-break recovers the most value.
+
+    The root-level hedging alternative of H_ELQ_21 is rebuilt at that
+    candidate on the duration whose qualitative policy just moved, so the
+    aggregate gain and the single-decision bill can be read side by side.
+    """
+    best = max(rows, key=lambda row: row.delta_tie)
+    if best.delta_tie <= 0:
+        raise ValueError("the tie-break recovers nothing")
+    index = candidates.index(best.lam)
+    if index == 0:
+        raise ValueError("the tie-break witness has no previous candidate")
+    previous = candidates[index - 1]
+    before = _family_game(known, transition, profile, window, step,
+                          window_mode, trips, bounds, previous)
+    after = _family_game(known, transition, profile, window, step,
+                         window_mode, trips, bounds, best.lam)
+    moved = [left[0] for left, right in zip(_phase_policy_type(before),
+                                            _phase_policy_type(after))
+             if left != right]
+    if len(moved) != 1:
+        raise ValueError("the tie-break witness moves one duration")
+    hedging = _suficiencia_hedging(after, best.lam, moved[0])
+    return {
+        "lambda": _json_fraction(best.lam),
+        "duracion": int(moved[0]),
+        "valor": _json_fraction(best.value),
+        "ajustado": _json_fraction(best.adjusted),
+        "desempate": _json_fraction(best.tie_value),
+        "ganancia": _json_fraction(best.delta_tie),
+        "hedging": hedging.as_dict(),
+    }
+
+
+# ---------------------------------------------------------------------------
+# H_ELQ_22c: the 211 x 64 survival atlas of the duration scenarios.
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class AtlasRow:
+    """One candidate of the survival atlas."""
+
+    lam: Fraction
+    volume: int
+    active: int
+    full: int
+    intact: int
+    minimum: int
+    minimum_active: int
+    maximum: int
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "lambda": _json_fraction(self.lam),
+            "volumen": int(self.volume),
+            "activos": int(self.active),
+            "plenos": int(self.full),
+            "intactos": int(self.intact),
+            "minimo": int(self.minimum),
+            "minimo_activo": int(self.minimum_active),
+            "maximo": int(self.maximum),
+        }
+
+
+@dataclass(frozen=True)
+class SurvivalRow:
+    """The survival threshold of one duration scenario."""
+
+    sigma: tuple[int, ...]
+    omega_zero: int
+    tau: Fraction | None
+    intact: Fraction | None
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "sigma": [int(count) for count in self.sigma],
+            "omega_cero": int(self.omega_zero),
+            "tau": None if self.tau is None else _json_fraction(self.tau),
+            "intacto": (None if self.intact is None
+                        else _json_fraction(self.intact)),
+        }
+
+
+@dataclass(frozen=True)
+class AtlasRun:
+    """A maximal run of constant activity or intactness."""
+
+    start: Fraction
+    finish: Fraction
+    points: int
+    active: int
+    full: int
+    intact: int
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "desde": _json_fraction(self.start),
+            "hacia": _json_fraction(self.finish),
+            "puntos": int(self.points),
+            "activos": int(self.active),
+            "plenos": int(self.full),
+            "intactos": int(self.intact),
+        }
+
+
+@dataclass(frozen=True)
+class ValueRun:
+    """A maximal run of constant ``V*`` read against the atlas."""
+
+    start: Fraction
+    finish: Fraction
+    points: int
+    value: Fraction
+    drops: int
+    extinctions: int
+    active_start: int
+    active_finish: int
+    intact_start: int
+    intact_finish: int
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "desde": _json_fraction(self.start),
+            "hacia": _json_fraction(self.finish),
+            "puntos": int(self.points),
+            "valor": _json_fraction(self.value),
+            "caidas": int(self.drops),
+            "extinciones": int(self.extinctions),
+            "activos_desde": int(self.active_start),
+            "activos_hacia": int(self.active_finish),
+            "intactos_desde": int(self.intact_start),
+            "intactos_hacia": int(self.intact_finish),
+        }
+
+
+def _atlas_matrix(known, transition: int, profile, window: int, step: int,
+                  window_mode: str, trips, bounds, candidates
+                  ) -> tuple[tuple[tuple[int, ...], ...], tuple[tuple[int, ...], ...]]:
+    """The 211 x 64 matrix ``A_sigma(lambda)`` over every sequence."""
+    sequences = tuple(product(known, repeat=len(trips)))
+    slack = step if window_mode == "ajustada" else 0
+    caps = {duration: window - duration - transition - slack
+            for duration in known}
+    matrix = []
+    for lam in candidates:
+        windows = _family_windows(trips, bounds, lam)
+        row = {sequence: 0 for sequence in sequences}
+        for order in permutations(range(len(trips))):
+            assigned = tuple((windows[index][1], windows[index][2])
+                             for index in order)
+            for sequence, number in _count_calendar_fibers(
+                    known, profile, window, transition, caps,
+                    assigned).items():
+                row[sequence] += number
+        matrix.append(tuple(row[sequence] for sequence in sequences))
+    return tuple(matrix), sequences
+
+
+def _ratio_census(known, transition: int, profile, window: int, step: int,
+                  window_mode: str, sequences) -> tuple[bool, ...]:
+    """Whether each scenario is served in full once it is feasible.
+
+    A calendar counted by the volume places every arrival, so its served
+    minutes are the whole demand of the sequence; the clairvoyant bound can
+    never exceed that, hence a surviving scenario always reaches ratio one.
+    """
+    game = _Game(known, transition, profile, window, step, window_mode, True)
+    census = []
+    for sequence in sequences:
+        counts = tuple(sequence.count(duration) for duration in known)
+        offline = game.offline(counts)
+        total = sum((duration + transition) * count
+                    for duration, count in zip(known, counts))
+        census.append(offline == total)
+    return tuple(census)
+
+
+def _atlas_rows(known, transition: int, profile, window: int, step: int,
+                window_mode: str, trips, bounds, candidates, matrix,
+                sequences, ratios, value_runs
+                ) -> tuple[tuple[AtlasRow, ...], tuple[SurvivalRow, ...],
+                           tuple[AtlasRun, ...], tuple[AtlasRun, ...],
+                           tuple[ValueRun, ...]]:
+    omega_zero = matrix[0]
+    rows = []
+    for index, lam in enumerate(candidates):
+        row = matrix[index]
+        active = sum(1 for value in row if value > 0)
+        full = sum(1 for value, ratio in zip(row, ratios)
+                   if value > 0 and ratio)
+        intact = sum(1 for value, base in zip(row, omega_zero)
+                     if base > 0 and value == base)
+        if full != active:
+            raise ValueError("a surviving scenario is not served in full")
+        rows.append(AtlasRow(
+            lam, sum(row), active, full, intact, min(row),
+            min(value for value in row if value > 0), max(row)))
+    survival = []
+    for position, sequence in enumerate(sequences):
+        alive = [index for index in range(len(candidates))
+                 if matrix[index][position] > 0]
+        intact = [index for index in range(len(candidates))
+                  if omega_zero[position] > 0
+                  and matrix[index][position] == omega_zero[position]]
+        survival.append(SurvivalRow(
+            sequence, omega_zero[position],
+            candidates[alive[-1]] if alive else None,
+            candidates[intact[-1]] if intact else None))
+    activity_runs = []
+    start = 0
+    for index in range(1, len(rows) + 1):
+        if (index < len(rows)
+                and (rows[index].active, rows[index].full)
+                == (rows[start].active, rows[start].full)):
+            continue
+        block = rows[start:index]
+        activity_runs.append(AtlasRun(
+            block[0].lam, block[-1].lam, len(block), block[0].active,
+            block[0].full, block[0].intact))
+        start = index
+    intact_runs = []
+    start = 0
+    for index in range(1, len(rows) + 1):
+        if index < len(rows) and rows[index].intact == rows[start].intact:
+            continue
+        block = rows[start:index]
+        intact_runs.append(AtlasRun(
+            block[0].lam, block[-1].lam, len(block), block[0].active,
+            block[0].full, block[0].intact))
+        start = index
+    value_atlas = []
+    for start, finish, value in value_runs:
+        drops = 0
+        extinctions = 0
+        for index in range(start + 1, finish + 1):
+            for before, after in zip(matrix[index - 1], matrix[index]):
+                if after < before:
+                    drops += 1
+                if after == 0 and before > 0:
+                    extinctions += 1
+        value_atlas.append(ValueRun(
+            candidates[start], candidates[finish], finish - start + 1, value,
+            drops, extinctions, rows[start].active, rows[finish].active,
+            rows[start].intact, rows[finish].intact))
+    return (tuple(rows), tuple(survival), tuple(activity_runs),
+            tuple(intact_runs), tuple(value_atlas))
+
+
+@dataclass(frozen=True)
+class CompresionTiebreakCertificate:
+    """H_ELQ_22: compressed automaton, causal tie-break and survival atlas."""
+
+    catalogue: tuple[int, ...]
+    profile: tuple[tuple[int, ...], ...]
+    window: int
+    step: int
+    transition: int
+    window_mode: str
+    trips: tuple[tuple[int, int, int], ...]
+    bounds: tuple[int, ...]
+    denominators: tuple[int, ...]
+    candidates: tuple[Fraction, ...]
+    compression: tuple[CompressedRow, ...]
+    tie_rows: tuple[TieRow, ...]
+    tie_runs: tuple[TieRun, ...]
+    tie_witness: dict
+    atlas_rows: tuple[AtlasRow, ...]
+    survival: tuple[SurvivalRow, ...]
+    matrix: tuple[tuple[int, ...], ...]
+    sequences: tuple[tuple[int, ...], ...]
+    activity_runs: tuple[AtlasRun, ...]
+    intact_runs: tuple[AtlasRun, ...]
+    value_atlas: tuple[ValueRun, ...]
+
+    def as_dict(self) -> dict[str, object]:
+        tie = [row.delta_tie for row in self.tie_rows]
+        irreducible = [row.delta_irreducible for row in self.tie_rows]
+        causal = [row.delta_causal for row in self.tie_rows]
+        violations = sum(1 for row in self.tie_rows
+                         if not (row.adjusted <= row.tie_value <= row.value))
+        identity = all(row.delta_causal
+                       == row.delta_tie + row.delta_irreducible
+                       for row in self.tie_rows)
+        steps = len(self.candidates) - 1
+        monotone = all(
+            self.matrix[index][position] >= self.matrix[index + 1][position]
+            for index in range(steps)
+            for position in range(len(self.sequences)))
+        return {
+            "politica": MINIMAX_POLICY,
+            "catalogo": [int(duration) for duration in self.catalogue],
+            "perfil": [list(station) for station in self.profile],
+            "ventana": int(self.window),
+            "paso": int(self.step),
+            "transicion": int(self.transition),
+            "modo_ventanas": self.window_mode,
+            "familia": {
+                "citas": [[int(duration), int(a), int(b)]
+                          for duration, a, b in self.trips],
+                "cotas": [int(bound) for bound in self.bounds],
+                "definicion": H_ELQ_20_FAMILY,
+            },
+            "automata_comprimido": {
+                "definicion": H_ELQ_22_COMPRESSION,
+                "filas": [row.as_dict() for row in self.compression],
+            },
+            "desempate_causal": {
+                "definicion": H_ELQ_22_TIEBREAK,
+                "candidatos": [row.as_dict() for row in self.tie_rows],
+                "mesetas": [run.as_dict() for run in self.tie_runs],
+                "positivos": {
+                    "desempate": sum(1 for value in tie if value > 0),
+                    "irreducible": sum(1 for value in irreducible
+                                       if value > 0),
+                    "causal": sum(1 for value in causal if value > 0),
+                    "total_desempate": _json_fraction(
+                        sum(tie, Fraction(0, 1))),
+                    "total_irreducible": _json_fraction(
+                        sum(irreducible, Fraction(0, 1))),
+                    "total_causal": _json_fraction(sum(causal,
+                                                       Fraction(0, 1))),
+                    "identidad": bool(identity),
+                    "violaciones_cadena": int(violations),
+                },
+                "testigo": self.tie_witness,
+            },
+            "atlas_escenarios": {
+                "definicion": H_ELQ_22_ATLAS,
+                "supervivencia_definicion": H_ELQ_22_SURVIVAL,
+                "forma": [len(self.candidates), len(self.sequences)],
+                "secuencias": [[int(duration) for duration in sequence]
+                               for sequence in self.sequences],
+                "matriz": [[int(value) for value in row]
+                           for row in self.matrix],
+                "filas": [row.as_dict() for row in self.atlas_rows],
+                "supervivencia": [row.as_dict() for row in self.survival],
+                "mesetas_actividad": [run.as_dict()
+                                      for run in self.activity_runs],
+                "mesetas_intactas": [run.as_dict()
+                                     for run in self.intact_runs],
+                "mesetas_valor": [run.as_dict()
+                                  for run in self.value_atlas],
+                "monotonia": {
+                    "pasos": int(steps),
+                    "violaciones": 0 if monotone else 1,
+                    "identidad_volumen": all(
+                        sum(row) == atlas.volume
+                        for row, atlas in zip(self.matrix, self.atlas_rows)),
+                },
+            },
+            "hash_scope": "canonical JSON of this object without the sha256 "
+                          "field",
+        }
+
+
+def compresion_tiebreak_certificate(catalogue=(30, 45, 60, 90),
+                                    transition: int = 10,
+                                    profile=((30, 45), (30, 60, 90)),
+                                    window: int = 180, step: int = 30,
+                                    window_mode: str = "holgada"
+                                    ) -> CompresionTiebreakCertificate:
+    """Build the H_ELQ_22 compression, tie-break and atlas certificate."""
+    known, checked = _checked(catalogue, transition, (profile,))
+    return _compresion_tiebreak_certificate(known, transition, checked[0],
+                                            window, step, window_mode)
+
+
+@lru_cache(maxsize=None)
+def _compresion_tiebreak_certificate(known, transition: int, profile,
+                                     window: int, step: int, window_mode: str
+                                     ) -> CompresionTiebreakCertificate:
+    known, checked = _checked(known, transition, (profile,))
+    if len(known) < 3:
+        raise ValueError("the compression certificate needs three durations")
+    _check_window(window)
+    _check_positive(step, "step")
+    if window_mode not in ("holgada", "ajustada"):
+        raise ValueError(f"unknown window mode {window_mode!r}")
+    if window_mode == "holgada" and step != 30:
+        raise ValueError("the slack window ignores the step; the compression "
+                         "certificate fixes it at 30")
+    trips, bounds = _family_trips(known, transition, window)
+    candidates, denominators = _family_candidates(trips, bounds)
+    compression = _compression_rows(known, transition, checked[0], window,
+                                    step, window_mode)
+    tie_rows = _tiebreak_rows(known, transition, checked[0], window, step,
+                              window_mode, trips, bounds, candidates)
+    tie_runs = _tiebreak_runs(tie_rows)
+    witness = _tiebreak_witness(known, transition, checked[0], window, step,
+                                window_mode, trips, bounds, candidates,
+                                tie_rows)
+    matrix, sequences = _atlas_matrix(known, transition, checked[0], window,
+                                      step, window_mode, trips, bounds,
+                                      candidates)
+    ratios = _ratio_census(known, transition, checked[0], window, step,
+                           window_mode, sequences)
+    value_runs = []
+    start = 0
+    for index in range(1, len(tie_rows) + 1):
+        if index < len(tie_rows) and tie_rows[index].value == tie_rows[start].value:
+            continue
+        value_runs.append((start, index - 1, tie_rows[start].value))
+        start = index
+    atlas_rows, survival, activity_runs, intact_runs, value_atlas = \
+        _atlas_rows(known, transition, checked[0], window, step, window_mode,
+                    trips, bounds, candidates, matrix, sequences, ratios,
+                    value_runs)
+    return CompresionTiebreakCertificate(
+        known, checked[0], window, step, transition, window_mode, trips,
+        bounds, denominators, candidates, compression, tie_rows, tie_runs,
+        witness, atlas_rows, survival, matrix, sequences, activity_runs,
+        intact_runs, value_atlas)
+
+
+def verify_compresion_tiebreak_certificate(certificate: dict, catalogue,
+                                           transition: int, profile,
+                                           window: int, step: int,
+                                           window_mode: str) -> int:
+    """Rebuild H_ELQ_22 and require the declared object field by field."""
+    if not isinstance(certificate, dict):
+        raise ValueError("the certificate is not an object")
+    payload = dict(certificate)
+    payload.pop("sha256", None)
+    if payload.get("politica") != MINIMAX_POLICY:
+        raise ValueError("the certificate is not a minimax certificate")
+    expected = compresion_tiebreak_certificate(
+        catalogue, transition, profile, window, step, window_mode).as_dict()
+    if payload != expected:
+        raise ValueError("the certificate does not match the rebuilt model")
+    return 0

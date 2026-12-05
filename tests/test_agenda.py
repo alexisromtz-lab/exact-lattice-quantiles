@@ -69,6 +69,7 @@ from exact_lattice_quantiles.minimax import (H_ELQ_11_GAP, H_ELQ_11_VALUE,
                                              bisimulation_table,
                                              bounded_window_certificate,
                                              canonical_state,
+                                             compresion_tiebreak_certificate,
                                              dual_certificate,
                                              dual_minimax_certificate,
                                              information_split,
@@ -89,6 +90,7 @@ from exact_lattice_quantiles.minimax import (H_ELQ_11_GAP, H_ELQ_11_VALUE,
                                              verify_bellman_certificate,
                                              verify_bisimulation_certificate,
                                              verify_bounded_window_certificate,
+                                             verify_compresion_tiebreak_certificate,
                                              verify_dual_minimax_certificate,
                                              verify_ladder_certificate,
                                              verify_phase_certificate,
@@ -3547,6 +3549,275 @@ class SufficiencyTest(unittest.TestCase):
                 self.assertEqual(accepted.returncode, 0, accepted.stderr)
                 tampered = json.loads(pristine)
                 tampered["fibras_volumen"]["caidas"][0]["clase"] = "soporte"
+                tampered["sha256"] = digest(tampered)
+                certificate.write_text(
+                    canonical(tampered) + "\n", encoding="utf-8")
+                refused = subprocess.run(
+                    [python, "-B", str(verifier), str(certificate)],
+                    capture_output=True)
+                self.assertEqual(refused.returncode, 1)
+                raw = bytearray(pristine)
+                raw[len(raw) // 2] ^= 1
+                certificate.write_bytes(bytes(raw))
+                corrupted = subprocess.run(
+                    [python, "-B", str(verifier), str(certificate)],
+                    capture_output=True)
+                self.assertEqual(corrupted.returncode, 1)
+            certificate.write_bytes(pristine)
+        if not checked:
+            self.skipTest("no Python 3.9 on this machine")
+
+
+class CompressionTest(unittest.TestCase):
+    """H_ELQ_22: compressed automaton, causal tie-break, survival atlas."""
+
+    profile = ((30, 45), (30, 60, 90))
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.table = compresion_tiebreak_certificate()
+        cls.data = cls.table.as_dict()
+
+    def test_the_compressed_automaton_keeps_the_value(self) -> None:
+        rows = self.table.compression
+        self.assertEqual([row.size for row in rows], [3, 4, 5])
+        self.assertEqual([row.states for row in rows], [496, 2158, 6416])
+        self.assertEqual(
+            [(row.suf_classes, row.bisim_classes, row.canonical_classes)
+             for row in rows],
+            [(84, 100, 126), (263, 379, 603), (737, 991, 2396)])
+        self.assertEqual([row.value for row in rows],
+                         [Fraction(7, 17), Fraction(7, 17), Fraction(11, 32)])
+        self.assertEqual([row.suf_value for row in rows],
+                         [row.value for row in rows])
+        self.assertEqual([row.canonical_value for row in rows],
+                         [row.value for row in rows])
+        self.assertEqual([row.transitions for row in rows], [160, 624, 1996])
+        self.assertEqual([row.ties for row in rows], [17, 33, 103])
+        self.assertEqual([row.max_options for row in rows], [3, 3, 2])
+        self.assertEqual([row.composite for row in rows], [16, 74, 172])
+        self.assertEqual([row.max_multiplicity for row in rows], [2, 5, 4])
+        self.assertEqual([row.bisim_split for row in rows], [0, 0, 0])
+
+    def test_the_compressed_replay_guarantees_the_value(self) -> None:
+        rows = self.table.compression
+        self.assertEqual([row.sequences for row in rows], [64, 256, 1024])
+        self.assertEqual([row.sequence_equal for row in rows], [61, 209, 866])
+        self.assertEqual([row.sequence_diff for row in rows], [3, 47, 158])
+        self.assertEqual([row.guaranteed for row in rows],
+                         [row.value for row in rows])
+        self.assertEqual([row.guaranteed_canonical for row in rows],
+                         [row.value for row in rows])
+
+    def test_the_causal_regret_splits_exactly(self) -> None:
+        tie = [row.delta_tie for row in self.table.tie_rows]
+        irreducible = [row.delta_irreducible for row in self.table.tie_rows]
+        causal = [row.delta_causal for row in self.table.tie_rows]
+        self.assertEqual(len(self.table.tie_rows), 211)
+        self.assertEqual(
+            (sum(1 for value in tie if value > 0),
+             sum(1 for value in irreducible if value > 0),
+             sum(1 for value in causal if value > 0)),
+            (12, 8, 20))
+        self.assertEqual(sum(tie, Fraction(0, 1)), Fraction(349, 315))
+        self.assertEqual(sum(irreducible, Fraction(0, 1)), Fraction(32, 51))
+        self.assertEqual(sum(causal, Fraction(0, 1)), Fraction(9293, 5355))
+        for row in self.table.tie_rows:
+            self.assertEqual(row.delta_causal,
+                             row.delta_tie + row.delta_irreducible)
+            self.assertLessEqual(row.adjusted, row.tie_value)
+            self.assertLessEqual(row.tie_value, row.value)
+        self.assertTrue(
+            self.data["desempate_causal"]["positivos"]["identidad"])
+        self.assertEqual(
+            self.data["desempate_causal"]["positivos"]
+            ["violaciones_cadena"], 0)
+
+    def test_the_tiebreak_witness_rebuilds_the_hedging_bill(self) -> None:
+        witness = self.table.tie_witness
+        hedge = witness["hedging"]
+        self.assertEqual((witness["lambda"], witness["duracion"]),
+                         ("33/80", 60))
+        self.assertEqual((witness["valor"], witness["ajustado"],
+                          witness["desempate"], witness["ganancia"]),
+                         ("19/30", "11/21", "19/30", "23/210"))
+        self.assertEqual(hedge["elegido"]["tramo"], [1, 107])
+        self.assertEqual(hedge["elegido"]["ajustado"], "11/21")
+        self.assertEqual(hedge["elegido"]["pleno"], "14/17")
+        self.assertEqual(hedge["alternativa"]["ajustado"], "14/17")
+        self.assertEqual(hedge["perdida"], "107/357")
+        self.assertTrue(hedge["pleno_empata"])
+
+    def test_the_survival_atlas_is_monotone(self) -> None:
+        rows = self.table.atlas_rows
+        self.assertEqual((len(rows), len(self.table.sequences)), (211, 64))
+        self.assertEqual(len(self.table.survival), 64)
+        self.assertEqual((min(row.active for row in rows),
+                          max(row.active for row in rows)), (31, 50))
+        self.assertEqual((min(row.full for row in rows),
+                          max(row.full for row in rows)), (31, 50))
+        self.assertEqual((min(row.intact for row in rows),
+                          max(row.intact for row in rows)), (0, 50))
+        for index in range(len(rows) - 1):
+            for before, after in zip(self.table.matrix[index],
+                                     self.table.matrix[index + 1]):
+                self.assertGreaterEqual(before, after)
+        for row, atlas in zip(self.table.matrix, rows):
+            self.assertEqual(sum(row), atlas.volume)
+        self.assertEqual(
+            sum(1 for row in self.table.survival if row.omega_zero == 0), 14)
+        self.assertEqual(
+            sum(1 for row in self.table.survival if row.intact is None), 14)
+        self.assertEqual(
+            [(run.start, run.finish, run.active)
+             for run in self.table.activity_runs],
+            [(Fraction(0, 1), Fraction(3, 8), 50),
+             (Fraction(27, 70), Fraction(7, 8), 49),
+             (Fraction(22, 25), Fraction(1, 1), 31)])
+        self.assertTrue(
+            self.data["atlas_escenarios"]["monotonia"]
+            ["identidad_volumen"])
+
+    def test_the_value_plateaus_read_the_atlas(self) -> None:
+        self.assertEqual(
+            [(run.start, run.finish, run.value, run.drops, run.extinctions)
+             for run in self.table.value_atlas],
+            [(Fraction(0, 1), Fraction(3, 8), Fraction(14, 17), 253, 0),
+             (Fraction(27, 70), Fraction(31, 70), Fraction(19, 30), 61, 0),
+             (Fraction(9, 20), Fraction(49, 75), Fraction(11, 21), 224, 0),
+             (Fraction(23, 35), Fraction(1, 1), Fraction(7, 17), 451, 18)])
+        self.assertEqual(
+            [(run.start, run.finish, run.intact)
+             for run in self.table.intact_runs],
+            [(Fraction(0, 1), Fraction(0, 1), 50),
+             (Fraction(1, 80), Fraction(1, 10), 37),
+             (Fraction(8, 75), Fraction(11, 70), 19),
+             (Fraction(4, 25), Fraction(23, 70), 16),
+             (Fraction(1, 3), Fraction(31, 70), 15),
+             (Fraction(9, 20), Fraction(3, 5), 6),
+             (Fraction(49, 80), Fraction(1, 1), 0)])
+
+    def test_the_verifier_refuses_a_changed_field(self) -> None:
+        arguments = (CATALOGUE, TRANSITION, self.profile, 180, 30, "holgada")
+        self.assertEqual(verify_compresion_tiebreak_certificate(
+            self.data, *arguments), 0)
+        for path in (("desempate_causal", "candidatos", 0,
+                      "delta_desempate"),
+                     ("automata_comprimido", "filas", 2, "clases",
+                      "suficiencia"),
+                     ("atlas_escenarios", "supervivencia", 7, "tau"),
+                     ("atlas_escenarios", "monotonia", "pasos")):
+            tampered = json.loads(json.dumps(self.data))
+            cursor = tampered
+            for step in path[:-1]:
+                cursor = cursor[step]
+            leaf = cursor[path[-1]]
+            if isinstance(leaf, bool):
+                cursor[path[-1]] = not leaf
+            elif isinstance(leaf, int):
+                cursor[path[-1]] = leaf + 1
+            elif leaf is None:
+                cursor[path[-1]] = "0/1"
+            else:
+                cursor[path[-1]] = str(leaf) + "x"
+            with self.assertRaises(ValueError, msg="field %r" % (path,)):
+                verify_compresion_tiebreak_certificate(tampered, *arguments)
+
+    def test_the_flag_is_guarded_and_emits_five_files(self) -> None:
+        case = {
+            "rotulo": "demo_compresion",
+            "catalogo": [30, 45, 60, 90],
+            "transicion": 10,
+            "ventana": 180,
+            "estaciones": [{"nombre": "a", "catalogo": [30, 45]},
+                           {"nombre": "b", "catalogo": [30, 60, 90]}],
+            "citas": [[30, 10, 60], [45, 20, 50], [60, 0, 40]],
+            "llegada": [0, 1, 2],
+            "politica": "migracion_minimo_peor_caso",
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            case_path = Path(directory) / "caso.json"
+            case_path.write_text(json.dumps(case), encoding="utf-8")
+            output = Path(directory) / "paquete"
+            rc, text = run("demand-receipt", "--desde-json", str(case_path),
+                           "--certificado-compresion-tiebreak",
+                           "--salida-dir", str(output))
+            self.assertEqual(rc, 3)
+            self.assertIn("paquete-diagnostico", text)
+            rc, text = run("demand-receipt", "--desde-json", str(case_path),
+                           "--paquete-diagnostico",
+                           "--certificado-compresion-tiebreak",
+                           "--salida-dir", str(output))
+            self.assertEqual(rc, 0, text)
+            self.assertEqual(
+                sorted(path.name for path in output.iterdir()),
+                ["CERTIFICADO_COMPRESION_TIEBREAK.json",
+                 "HOJA_HETEROGENEA.md", "recibo_heterogeneo.json",
+                 "verificar_compresion_tiebreak_autonomo.py",
+                 "verificar_heterogeneo_autonomo.py"])
+            sheet = (output / "HOJA_HETEROGENEA.md").read_text(
+                encoding="utf-8")
+            self.assertIn("Autómata comprimido", sheet)
+            self.assertIn("Atlas de escenarios", sheet)
+            self.assertNotIn("/Users/", sheet)
+
+    def test_the_package_adds_the_compression_only_on_request(self) -> None:
+        trips = ((30, 10, 60), (45, 20, 50), (60, 0, 40))
+        plain = hetero_package(
+            CATALOGUE, TRANSITION, self.profile, 180, trips, "demo",
+            order=(0, 1, 2), policy="migracion_minimo_peor_caso",
+            certificate=True)
+        self.assertNotIn("CERTIFICADO_COMPRESION_TIEBREAK.json", plain)
+        extended = hetero_package(
+            CATALOGUE, TRANSITION, self.profile, 180, trips, "demo",
+            order=(0, 1, 2), policy="migracion_minimo_peor_caso",
+            certificate=True, compression=True)
+        self.assertIn("CERTIFICADO_COMPRESION_TIEBREAK.json", extended)
+        self.assertIn("verificar_compresion_tiebreak_autonomo.py", extended)
+        self.assertIn("Autómata comprimido",
+                      extended["HOJA_HETEROGENEA.md"])
+        self.assertNotIn("/Users/", extended["HOJA_HETEROGENEA.md"])
+        self.assertEqual(plain["recibo_heterogeneo.json"],
+                         extended["recibo_heterogeneo.json"])
+        self.assertEqual(plain["verificar_heterogeneo_autonomo.py"],
+                         extended["verificar_heterogeneo_autonomo.py"])
+        with self.assertRaises(ValueError):
+            hetero_package(
+                CATALOGUE, TRANSITION, self.profile, 180, trips, "demo",
+                order=(0, 1, 2), policy="migracion_minimo_peor_caso",
+                certificate=False, compression=True)
+
+    def test_the_standalone_verifier_under_python_39(self) -> None:
+        trips = ((30, 10, 60), (45, 20, 50), (60, 0, 40))
+        files = hetero_package(
+            CATALOGUE, TRANSITION, self.profile, 180, trips, "demo",
+            order=(0, 1, 2), policy="migracion_minimo_peor_caso",
+            certificate=True, compression=True)
+        candidates = [path for path in ("/usr/bin/python3", "python3")
+                      if Path(path).exists() or path == "python3"]
+        checked = False
+        with tempfile.TemporaryDirectory() as directory:
+            write_hetero_package(directory, files)
+            certificate = (Path(directory)
+                           / "CERTIFICADO_COMPRESION_TIEBREAK.json")
+            verifier = (Path(directory)
+                        / "verificar_compresion_tiebreak_autonomo.py")
+            pristine = certificate.read_bytes()
+            for python in candidates:
+                version = subprocess.run([python, "-V"],
+                                         capture_output=True, text=True)
+                text = (version.stdout + version.stderr).strip()
+                if "3.9" not in text:
+                    continue
+                checked = True
+                certificate.write_bytes(pristine)
+                accepted = subprocess.run(
+                    [python, "-B", str(verifier), str(certificate)],
+                    capture_output=True)
+                self.assertEqual(accepted.returncode, 0, accepted.stderr)
+                tampered = json.loads(pristine)
+                tampered["desempate_causal"]["candidatos"][0][
+                    "delta_desempate"] = "1/2"
                 tampered["sha256"] = digest(tampered)
                 certificate.write_text(
                     canonical(tampered) + "\n", encoding="utf-8")
