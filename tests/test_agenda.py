@@ -72,6 +72,7 @@ from exact_lattice_quantiles.minimax import (H_ELQ_11_GAP, H_ELQ_11_VALUE,
                                              compresion_tiebreak_certificate,
                                              dual_certificate,
                                              dual_minimax_certificate,
+                                             espectro_escenarios_certificate,
                                              information_split,
                                              ladder_certificate,
                                              migration_cost_curve,
@@ -92,6 +93,7 @@ from exact_lattice_quantiles.minimax import (H_ELQ_11_GAP, H_ELQ_11_VALUE,
                                              verify_bounded_window_certificate,
                                              verify_compresion_tiebreak_certificate,
                                              verify_dual_minimax_certificate,
+                                             verify_espectro_escenarios_certificate,
                                              verify_ladder_certificate,
                                              verify_phase_certificate,
                                              verify_quotient_certificate,
@@ -3818,6 +3820,243 @@ class CompressionTest(unittest.TestCase):
                 tampered = json.loads(pristine)
                 tampered["desempate_causal"]["candidatos"][0][
                     "delta_desempate"] = "1/2"
+                tampered["sha256"] = digest(tampered)
+                certificate.write_text(
+                    canonical(tampered) + "\n", encoding="utf-8")
+                refused = subprocess.run(
+                    [python, "-B", str(verifier), str(certificate)],
+                    capture_output=True)
+                self.assertEqual(refused.returncode, 1)
+                raw = bytearray(pristine)
+                raw[len(raw) // 2] ^= 1
+                certificate.write_bytes(bytes(raw))
+                corrupted = subprocess.run(
+                    [python, "-B", str(verifier), str(certificate)],
+                    capture_output=True)
+                self.assertEqual(corrupted.returncode, 1)
+            certificate.write_bytes(pristine)
+        if not checked:
+            self.skipTest("no Python 3.9 on this machine")
+
+
+class SpectrumTest(unittest.TestCase):
+    """H_ELQ_23: minimum quotient, scenario horizons, regret integral."""
+
+    profile = ((30, 45), (30, 60, 90))
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.table = espectro_escenarios_certificate()
+        cls.data = cls.table.as_dict()
+
+    def test_the_minimum_quotient_sits_inside_the_chain(self) -> None:
+        rows = self.table.minimum
+        self.assertEqual(
+            [(row.olvida_classes, row.minimum_classes, row.suf_classes,
+              row.bisim_classes, row.canonical_classes) for row in rows],
+            [(63, 68, 84, 100, 126), (170, 221, 263, 379, 603),
+             (408, 631, 737, 991, 2396)])
+        self.assertEqual([row.states for row in rows], [496, 2158, 6416])
+        self.assertEqual([row.suf_gap for row in rows], [16, 42, 106])
+        self.assertTrue(
+            self.data["minimalidad_global"]["cadena"]["estricta"])
+
+    def test_the_minimum_quotient_keeps_the_value(self) -> None:
+        rows = self.table.minimum
+        self.assertEqual([row.value for row in rows],
+                         [Fraction(7, 17), Fraction(7, 17), Fraction(11, 32)])
+        self.assertEqual([row.minimum_value for row in rows],
+                         [row.value for row in rows])
+        self.assertEqual([row.delta_memory for row in rows],
+                         [Fraction(0, 1)] * 3)
+        self.assertEqual([row.refuted for row in rows],
+                         [2278, 24310, 198765])
+        self.assertEqual([row.pairs for row in rows],
+                         [row.refuted for row in rows])
+        self.assertEqual([row.mixed for row in rows], [4, 22, 75])
+        self.assertTrue(all(row.suf_refines for row in rows))
+        self.assertEqual([row.transitions for row in rows],
+                         [160, 612, 1916])
+        self.assertEqual([row.ties for row in rows], [17, 33, 103])
+        self.assertEqual([row.max_options for row in rows], [3, 3, 2])
+
+    def test_the_scenario_horizons_stratify(self) -> None:
+        self.assertEqual(len(self.table.horizons), 64)
+        self.assertEqual(
+            [(row.critico, row.pleno, row.count) for row in self.table.strata],
+            [(Fraction(3, 8), Fraction(3, 8), 1),
+             (Fraction(7, 8), Fraction(7, 8), 18),
+             (Fraction(1, 1), Fraction(1, 1), 31), (None, None, 14)])
+        self.assertEqual(
+            sum(row.count for row in self.table.strata), 64)
+        invariants = self.table.invariants
+        self.assertEqual((invariants["muertos"], invariants["intactos"],
+                          invariants["pleno_igual_critico"]),
+                         (14, 0, True))
+        self.assertEqual(invariants["mejor_contraccion"], "3/8")
+        self.assertEqual(invariants["mejor_sigma"], [30, 30, 30])
+        self.assertEqual(invariants["umbrales"], ["3/8", "7/8", "1/1"])
+        for row in self.table.horizons:
+            if row.omega_zero == 0:
+                self.assertIsNone(row.critico)
+                self.assertIsNone(row.contraccion)
+            else:
+                self.assertEqual(row.contraccion,
+                                 Fraction(row.omega_one, row.omega_zero))
+                self.assertGreaterEqual(row.contraccion, Fraction(0, 1))
+                self.assertLessEqual(row.contraccion, Fraction(1, 1))
+
+    def test_the_regret_integral_splits(self) -> None:
+        table = self.table
+        self.assertEqual(table.integral_points, 211)
+        self.assertEqual(table.integral_sums,
+                         (Fraction(349, 315), Fraction(32, 51),
+                          Fraction(9293, 5355)))
+        self.assertTrue(table.integral_identity)
+        self.assertEqual(table.integral_violations, 0)
+        self.assertEqual(table.integral_eta, Fraction(5933, 9293))
+        self.assertEqual(
+            [(run.start, run.finish, run.points, run.tie, run.irreducible,
+              run.eta) for run in table.integral_runs],
+            [(Fraction(0, 1), Fraction(3, 8), 81, Fraction(0, 1),
+              Fraction(0, 1), Fraction(0, 1)),
+             (Fraction(27, 70), Fraction(31, 70), 13, Fraction(349, 315),
+              Fraction(0, 1), Fraction(1, 1)),
+             (Fraction(9, 20), Fraction(49, 75), 44, Fraction(0, 1),
+              Fraction(0, 1), Fraction(0, 1)),
+             (Fraction(23, 35), Fraction(1, 1), 73, Fraction(0, 1),
+              Fraction(32, 51), Fraction(0, 1))])
+        self.assertEqual(sum(run.points for run in table.integral_runs), 211)
+
+    def test_the_verifier_refuses_a_changed_field(self) -> None:
+        arguments = (CATALOGUE, TRANSITION, self.profile, 180, 30, "holgada")
+        self.assertEqual(verify_espectro_escenarios_certificate(
+            self.data, *arguments), 0)
+        for path in (("minimalidad_global", "filas", 0, "clases",
+                      "min_global"),
+                     ("minimalidad_global", "filas", 2, "estabilidad",
+                      "refutados"),
+                     ("minimalidad_global", "cadena", "estricta"),
+                     ("horizontes_escenarios", "filas", 5, "critico"),
+                     ("horizontes_escenarios", "estratos", 1, "cuenta"),
+                     ("horizontes_escenarios", "invariantes",
+                      "mejor_contraccion"),
+                     ("integral_arrepentimiento", "eta_desempate"),
+                     ("integral_arrepentimiento", "mesetas", 3,
+                      "irreducible")):
+            tampered = json.loads(json.dumps(self.data))
+            cursor = tampered
+            for step in path[:-1]:
+                cursor = cursor[step]
+            leaf = cursor[path[-1]]
+            if isinstance(leaf, bool):
+                cursor[path[-1]] = not leaf
+            elif isinstance(leaf, int):
+                cursor[path[-1]] = leaf + 1
+            elif leaf is None:
+                cursor[path[-1]] = "0/1"
+            else:
+                cursor[path[-1]] = str(leaf) + "x"
+            with self.assertRaises(ValueError, msg="field %r" % (path,)):
+                verify_espectro_escenarios_certificate(tampered, *arguments)
+
+    def test_the_flag_is_guarded_and_emits_five_files(self) -> None:
+        case = {
+            "rotulo": "demo_espectro",
+            "catalogo": [30, 45, 60, 90],
+            "transicion": 10,
+            "ventana": 180,
+            "estaciones": [{"nombre": "a", "catalogo": [30, 45]},
+                           {"nombre": "b", "catalogo": [30, 60, 90]}],
+            "citas": [[30, 10, 60], [45, 20, 50], [60, 0, 40]],
+            "llegada": [0, 1, 2],
+            "politica": "migracion_minimo_peor_caso",
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            case_path = Path(directory) / "caso.json"
+            case_path.write_text(json.dumps(case), encoding="utf-8")
+            output = Path(directory) / "paquete"
+            rc, text = run("demand-receipt", "--desde-json", str(case_path),
+                           "--certificado-espectro-escenarios",
+                           "--salida-dir", str(output))
+            self.assertEqual(rc, 3)
+            self.assertIn("paquete-diagnostico", text)
+            rc, text = run("demand-receipt", "--desde-json", str(case_path),
+                           "--paquete-diagnostico",
+                           "--certificado-espectro-escenarios",
+                           "--salida-dir", str(output))
+            self.assertEqual(rc, 0, text)
+            self.assertEqual(
+                sorted(path.name for path in output.iterdir()),
+                ["CERTIFICADO_ESPECTRO_ESCENARIOS.json",
+                 "HOJA_HETEROGENEA.md", "recibo_heterogeneo.json",
+                 "verificar_espectro_escenarios_autonomo.py",
+                 "verificar_heterogeneo_autonomo.py"])
+            sheet = (output / "HOJA_HETEROGENEA.md").read_text(
+                encoding="utf-8")
+            self.assertIn("Cociente mínimo global", sheet)
+            self.assertIn("Horizontes de escenario", sheet)
+            self.assertIn("Integral de arrepentimiento", sheet)
+            self.assertNotIn("/Users/", sheet)
+            self.assertNotIn("$HOME", sheet)
+
+    def test_the_package_adds_the_spectrum_only_on_request(self) -> None:
+        trips = ((30, 10, 60), (45, 20, 50), (60, 0, 40))
+        plain = hetero_package(
+            CATALOGUE, TRANSITION, self.profile, 180, trips, "demo",
+            order=(0, 1, 2), policy="migracion_minimo_peor_caso",
+            certificate=True)
+        self.assertNotIn("CERTIFICADO_ESPECTRO_ESCENARIOS.json", plain)
+        extended = hetero_package(
+            CATALOGUE, TRANSITION, self.profile, 180, trips, "demo",
+            order=(0, 1, 2), policy="migracion_minimo_peor_caso",
+            certificate=True, spectrum=True)
+        self.assertIn("CERTIFICADO_ESPECTRO_ESCENARIOS.json", extended)
+        self.assertIn("verificar_espectro_escenarios_autonomo.py", extended)
+        self.assertIn("Cociente mínimo global",
+                      extended["HOJA_HETEROGENEA.md"])
+        self.assertNotIn("/Users/", extended["HOJA_HETEROGENEA.md"])
+        self.assertEqual(plain["recibo_heterogeneo.json"],
+                         extended["recibo_heterogeneo.json"])
+        self.assertEqual(plain["verificar_heterogeneo_autonomo.py"],
+                         extended["verificar_heterogeneo_autonomo.py"])
+        with self.assertRaises(ValueError):
+            hetero_package(
+                CATALOGUE, TRANSITION, self.profile, 180, trips, "demo",
+                order=(0, 1, 2), policy="migracion_minimo_peor_caso",
+                certificate=False, spectrum=True)
+
+    def test_the_standalone_verifier_under_python_39(self) -> None:
+        trips = ((30, 10, 60), (45, 20, 50), (60, 0, 40))
+        files = hetero_package(
+            CATALOGUE, TRANSITION, self.profile, 180, trips, "demo",
+            order=(0, 1, 2), policy="migracion_minimo_peor_caso",
+            certificate=True, spectrum=True)
+        candidates = [path for path in ("/usr/bin/python3", "python3")
+                      if Path(path).exists() or path == "python3"]
+        checked = False
+        with tempfile.TemporaryDirectory() as directory:
+            write_hetero_package(directory, files)
+            certificate = (Path(directory)
+                           / "CERTIFICADO_ESPECTRO_ESCENARIOS.json")
+            verifier = (Path(directory)
+                        / "verificar_espectro_escenarios_autonomo.py")
+            pristine = certificate.read_bytes()
+            for python in candidates:
+                version = subprocess.run([python, "-V"],
+                                         capture_output=True, text=True)
+                text = (version.stdout + version.stderr).strip()
+                if "3.9" not in text:
+                    continue
+                checked = True
+                certificate.write_bytes(pristine)
+                accepted = subprocess.run(
+                    [python, "-B", str(verifier), str(certificate)],
+                    capture_output=True)
+                self.assertEqual(accepted.returncode, 0, accepted.stderr)
+                tampered = json.loads(pristine)
+                tampered["horizontes_escenarios"]["invariantes"][
+                    "mejor_contraccion"] = "1/2"
                 tampered["sha256"] = digest(tampered)
                 certificate.write_text(
                     canonical(tampered) + "\n", encoding="utf-8")

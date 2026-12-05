@@ -3658,6 +3658,95 @@ per-sequence optimum; `pi*_tie` is one deterministic refinement of
 `pi*_aj`, not the only possible one; and the atlas is a per-scenario integer
 census, not a continuous survival law.
 
+## Global minimum quotient, scenario horizons and the regret integral
+
+H_ELQ_23 asks how coarse the control quotient can be while keeping the exact
+value, at which `lambda` each duration scenario stops being served, and what
+share of the whole causal regret is tie-break.  The certificate is
+`CERTIFICADO_ESPECTRO_ESCENARIOS.json`; `--certificado-espectro-escenarios`
+emits it with its own standalone verifier, sits under `--paquete-diagnostico`
+with `--desde-json`, and implies `--certificado-bellman`.  It adds only files.
+
+**23a, the global minimum quotient.**  `phi_min-global` keeps, in every class,
+the remaining appointments and the pair (V*, the set of optimal child classes
+for each duration).  It does **not** keep the position memory of `phi_suf`:
+the partition is built bottom-up from the horizon, one depth at a time, so two
+classes at different depths never meet.  The observed chain becomes
+
+| citas | estados | olvida | cota | min-global | suficiencia | bisimulacion | canonica | pares refutados |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `3` | `496` | `63` | `48` | `68` | `84` | `100` | `126` | `2278/2278` |
+| `4` | `2158` | `170` | `132` | `221` | `263` | `379` | `603` | `24310/24310` |
+| `5` | `6416` | `408` | `297` | `631` | `737` | `991` | `2396` | `198765/198765` |
+
+so `63 < 68 <= 84 < 100 < 126`, `170 < 221 <= 263 < 379 < 603` and
+`408 < 631 <= 737 < 991 < 2396`; the sufficient gap is `16`, `42` and `106`
+classes.  The value is exact: `7/17`, `7/17` and `11/32`, with
+`Delta_memoria = 0` in the three rows, and `phi_suf` refines `phi_min-global`.
+Stability is checked pair by pair: every pair of distinct classes has a
+refutation witness (a depth, a value or one duration), `2278`, `24310` and
+`198765` pairs with no exception.  `4`, `22` and `75` minimum classes mix
+position memory, which is why the quotient is strictly below `phi_suf`.  The
+automaton is deterministic over `160`, `612` and `1916` transitions, with
+`17`, `33` and `103` ties and at most `3`, `3` and `2` optimal options.
+
+The bound is honest in both directions: the value alone forces only
+`48/132/297` classes, so `phi_min-global` sits between that bound and
+`phi_suf`; and the weakest relaxation, merging two blocks whenever their
+optimal-child sets intersect, is not decided here.  The claim is the coarsest
+stable partition **of this signature**, not the coarsest value-compatible
+projection.
+
+**23b, the horizons of the scenarios.**  For each of the `64` duration
+sequences `sigma`, `lambda_crit(sigma)` is the last candidate with positive
+volume and `lambda_pleno(sigma)` the last one served at ratio `1`; the
+contraction is `Omega_sigma(1)/Omega_sigma(0)`.  The `64` scenarios fall into
+four strata:
+
+| `lambda_crit` | `lambda_pleno` | escenarios |
+| --- | --- | --- |
+| `3/8` | `3/8` | `1` |
+| `7/8` | `7/8` | `18` |
+| `1` | `1` | `31` |
+| none | none | `14` |
+
+Every full horizon equals its critical horizon: every scenario that survives
+is served in full.  `14` sequences are dead from the start, `0` survive to the
+end intact, and the thresholds are exactly `3/8`, `7/8` and `1`.  The tightest
+contraction is `3/8`, at `sigma = (30, 30, 30)`, where `Omega` falls from
+`384` to `144`; the total volume at `lambda = 0` is `4672`, the H_ELQ_20
+figure recovered from the atlas.
+
+**23c, the integral of the causal regret.**  Summed over the `211`
+candidates,
+
+```
+S_causal = S_tie-break + S_irreducible = 349/315 + 32/51 = 9293/5355,
+eta_tie = S_tie-break / S_causal = 5933/9293,
+```
+
+with the identity holding on all `211`, `0` violations of the chain
+`V^{pi*_aj} <= V^{pi*_tie} <= V*`, and `eta_tie` in `Q cap [0,1]`.  The
+integral is carried by two plateaus: `27/70 -> 31/70` (`13` points, tie-break
+`349/315`, `eta = 1`) and `23/35 -> 1` (`73` points, irreducible `32/51`,
+`eta = 0`).  The other two plateaus, `0 -> 3/8` (`81` points) and `9/20 ->
+49/75` (`44` points), contribute nothing to the causal regret.
+
+**23d, the verifier.**  `verificar_espectro_escenarios_autonomo.py` rebuilds
+the family from the header, the `phi_min-global` table with its pair
+refutations, the `64` scenario horizons with their strata and contractions, and
+the regret integral with its plateaus.  It imports no package, runs under
+Python 3.9, returns `0` on the pristine certificate and `1` on a changed byte
+or on any changed field with a recomputed `sha256`.
+
+The frontier is local: this family, the `holgada` window, `3/4/5`
+appointments, `211` candidates and calendars that place every appointment.
+`phi_min-global` is the coarsest stable partition of its signature, not of
+every value-compatible projection; the horizons are last-admissible
+thresholds on the `211`-point grid, not a continuous survival function; and
+`eta_tie` measures the tie-break share of that discrete integral, not of the
+per-step regret.
+
 ## Exactness
 
 Everything the library computes and returns is `int` or
@@ -3672,8 +3761,8 @@ located with `Fraction` and confirmed with `int`, floors included.
 ## Verification
 
 ```
-python -m unittest discover -s tests -t .     # 844 tests, 2,490 subtests
-exact-lattice-quantiles --self-test           # 204 checks, RC 0
+python -m unittest discover -s tests -t .     # 852 tests, 2,490 subtests
+exact-lattice-quantiles --self-test           # 211 checks, RC 0
 exact-lattice-quantiles median-oracle --max-period 6000    # 0 splits, RC 0
 exact-lattice-quantiles agenda-minimax --migrate --first 180 --last 360
 # no migration 4/9, rho_mig* 11/20, delta_irrev 19/180, congestion 351405, RC 0
@@ -3689,6 +3778,8 @@ python3 verificar_suficiencia_voi_autonomo.py CERTIFICADO_SUFICIENCIA_Y_VOI.json
 # sufficient 84/263/737, 0 conflicts, plateau 27/70 -> 31/70, 3 falls: RC 0
 python3 verificar_compresion_tiebreak_autonomo.py CERTIFICADO_COMPRESION_TIEBREAK.json
 # compressed 84/263/737, 349/315 + 32/51, 211 x 64 atlas, 0 violations: RC 0
+python3 verificar_espectro_escenarios_autonomo.py CERTIFICADO_ESPECTRO_ESCENARIOS.json
+# min-global 68/221/631, 4 strata, eta_tie 5933/9293, memory 0: RC 0
 ```
 
 The suite anchors each number quoted above to the function that produces it,

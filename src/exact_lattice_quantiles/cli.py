@@ -57,6 +57,7 @@ from .hetero import (capacity_oracle_package, case_from_data, example_case,
 from .minimax import (H_ELQ_8_FLOOR, H_ELQ_9_WITNESS_WINDOW,
                       MINIMAX_POLICY, compresion_tiebreak_certificate,
                       dual_minimax_certificate,
+                      espectro_escenarios_certificate,
                       ladder_certificate, migration_cost_curve,
                       migration_floor, minimax_census,
                       optimal_causal_ladder, phase_certificate,
@@ -1928,6 +1929,61 @@ def _self_test() -> int:
            for run in comp.value_atlas],
           [(Fraction(14, 17), 253, 0), (Fraction(19, 30), 61, 0),
            (Fraction(11, 21), 224, 0), (Fraction(7, 17), 451, 18)])
+    spec = espectro_escenarios_certificate()
+    check("the minimum quotient sits strictly inside the observed chain at "
+          "63 < 68 <= 84 < 100 < 126, 170 < 221 <= 263 < 379 < 603 and "
+          "408 < 631 <= 737 < 991 < 2396",
+          [(row.olvida_classes, row.minimum_classes, row.suf_classes,
+            row.bisim_classes, row.canonical_classes)
+           for row in spec.minimum],
+          [(63, 68, 84, 100, 126), (170, 221, 263, 379, 603),
+           (408, 631, 737, 991, 2396)])
+    check("phi_min-global keeps the exact value, refutes every class pair and "
+          "lets phi_suf refine it",
+          [(row.value, row.minimum_value, row.delta_memory, row.refuted,
+            row.pairs, row.suf_refines, row.mixed) for row in spec.minimum],
+          [(Fraction(7, 17), Fraction(7, 17), Fraction(0, 1), 2278, 2278,
+            True, 4),
+           (Fraction(7, 17), Fraction(7, 17), Fraction(0, 1), 24310, 24310,
+            True, 22),
+           (Fraction(11, 32), Fraction(11, 32), Fraction(0, 1), 198765,
+            198765, True, 75)])
+    check("the minimum automaton is deterministic on 160/612/1916 transitions "
+          "with 17/33/103 ties",
+          [(row.transitions, row.ties, row.max_options)
+           for row in spec.minimum],
+          [(160, 17, 3), (612, 33, 3), (1916, 103, 2)])
+    check("the 64 scenarios drop into 4 horizon strata 1/18/31/14 with "
+          "thresholds 3/8, 7/8 and 1",
+          [(row.critico, row.pleno, row.count) for row in spec.strata],
+          [(Fraction(3, 8), Fraction(3, 8), 1),
+           (Fraction(7, 8), Fraction(7, 8), 18),
+           (Fraction(1, 1), Fraction(1, 1), 31), (None, None, 14)])
+    check("every full horizon equals its critical horizon, 14 scenarios die "
+          "at zero and none survives intact",
+          (spec.invariants["muertos"], spec.invariants["intactos"],
+           spec.invariants["pleno_igual_critico"],
+           spec.invariants["mejor_contraccion"],
+           spec.invariants["mejor_sigma"]),
+          (14, 0, True, "3/8", [30, 30, 30]))
+    check("the causal regret integrates to 349/315 + 32/51 = 9293/5355 with "
+          "eta_desempate 5933/9293 and 0 chain violations",
+          (spec.integral_points, spec.integral_sums, spec.integral_identity,
+           spec.integral_violations, spec.integral_eta),
+          (211, (Fraction(349, 315), Fraction(32, 51), Fraction(9293, 5355)),
+           True, 0, Fraction(5933, 9293)))
+    check("the regret integral is carried by the 27/70 -> 31/70 plateau "
+          "(13 points, eta 1) and the 23/35 -> 1 plateau (32/51 irreducible)",
+          [(run.start, run.finish, run.points, run.tie, run.irreducible,
+            run.causal, run.eta) for run in spec.integral_runs],
+          [(Fraction(0, 1), Fraction(3, 8), 81, Fraction(0, 1),
+            Fraction(0, 1), Fraction(0, 1), Fraction(0, 1)),
+           (Fraction(27, 70), Fraction(31, 70), 13, Fraction(349, 315),
+            Fraction(0, 1), Fraction(349, 315), Fraction(1, 1)),
+           (Fraction(9, 20), Fraction(49, 75), 44, Fraction(0, 1),
+            Fraction(0, 1), Fraction(0, 1), Fraction(0, 1)),
+           (Fraction(23, 35), Fraction(1, 1), 73, Fraction(0, 1),
+            Fraction(32, 51), Fraction(32, 51), Fraction(0, 1))])
     return RC_OK if ok else RC_ABOVE_CEILING
 
 
@@ -2294,7 +2350,8 @@ def _print_hetero_receipt(data: dict[str, object], name: str | None,
                          phase_causal: bool = False,
                          reticle: bool = False,
                          sufficiency: bool = False,
-                         compression: bool = False) -> int:
+                         compression: bool = False,
+                         spectrum: bool = False) -> int:
     """The heterogeneous receipt from a JSON case, or its three-file package."""
     case = case_from_data(data)
     label = name if name is not None else case["rotulo"]
@@ -2341,6 +2398,9 @@ def _print_hetero_receipt(data: dict[str, object], name: str | None,
         if compression:
             raise ValueError("--certificado-compresion-tiebreak needs "
                              "--paquete-diagnostico")
+        if spectrum:
+            raise ValueError("--certificado-espectro-escenarios needs "
+                             "--paquete-diagnostico")
         print(hetero_receipt_text(case["catalogo"], case["transicion"],
                                   case["catalogos"], case["ventana"], bookings,
                                   label, cancelled, case["cancelacion_en"]))
@@ -2350,7 +2410,7 @@ def _print_hetero_receipt(data: dict[str, object], name: str | None,
                          "--salida-dir")
     certificate = (certificate or orbit or window_certificate or bisimulation
                    or dual_minimax or ladder or phase_causal or reticle
-                   or sufficiency or compression)
+                   or sufficiency or compression or spectrum)
     files = hetero_package(case["catalogo"], case["transicion"],
                            case["catalogos"], case["ventana"], bookings, label,
                            cancelled, case["cancelacion_en"],
@@ -2363,7 +2423,8 @@ def _print_hetero_receipt(data: dict[str, object], name: str | None,
                            phase_causal=phase_causal,
                            reticle=reticle,
                            sufficiency=sufficiency,
-                           compression=compression)
+                           compression=compression,
+                           spectrum=spectrum)
     for path in write_hetero_package(output_dir, files):
         print(path)
     return RC_OK
@@ -3300,6 +3361,15 @@ def build_parser() -> argparse.ArgumentParser:
              " of the causal regret into a tie-break and an irreducible term,"
              " and the 211 x 64 survival atlas of the duration scenarios, with"
              " one standalone verifier; implies --certificado-bellman")
+    p_demand_receipt.add_argument(
+        "--certificado-espectro-escenarios", action="store_true",
+        help="with --paquete-diagnostico and a migration policy, add the"
+             " H_ELQ_23 coarsest global control quotient phi_min-global and"
+             " its strict place in the observed chain, the critical and full"
+             " horizons of the 64 duration scenarios with their contraction,"
+             " and the discrete integral of the causal regret with its"
+             " tie-break share, with one standalone verifier; implies"
+             " --certificado-bellman")
 
     p_demand_verify = sub.add_parser(
         "demand-verify",
@@ -3812,7 +3882,8 @@ def main(argv: list[str] | None = None) -> int:
                                              args.certificado_fase_causal,
                                              args.certificado_reticulo_observacion,
                                              args.certificado_suficiencia_voi,
-                                             args.certificado_compresion_tiebreak)
+                                             args.certificado_compresion_tiebreak,
+                                             args.certificado_espectro_escenarios)
             if args.certificado_bellman_orbita:
                 raise ValueError("--certificado-bellman-orbita needs "
                                  "--desde-json and --paquete-diagnostico")
@@ -3839,6 +3910,9 @@ def main(argv: list[str] | None = None) -> int:
                                  "--desde-json and --paquete-diagnostico")
             if args.certificado_compresion_tiebreak:
                 raise ValueError("--certificado-compresion-tiebreak needs "
+                                 "--desde-json and --paquete-diagnostico")
+            if args.certificado_espectro_escenarios:
+                raise ValueError("--certificado-espectro-escenarios needs "
                                  "--desde-json and --paquete-diagnostico")
             if (args.durations is None or args.window is None
                     or args.demanda is None):

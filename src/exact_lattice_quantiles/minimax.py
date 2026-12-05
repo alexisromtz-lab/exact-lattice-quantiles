@@ -8657,3 +8657,567 @@ def verify_compresion_tiebreak_certificate(certificate: dict, catalogue,
     if payload != expected:
         raise ValueError("the certificate does not match the rebuilt model")
     return 0
+
+
+# ---------------------------------------------------------------------------
+# H_ELQ_23: the coarsest global control quotient, the critical horizons of the
+# duration scenarios and the discrete integral of the causal regret.
+#
+# H_ELQ_22 compressed the sufficient cut into an automaton of 84/263/737
+# classes.  That quotient still carries the *position* memory of ``phi_suf``.
+# H_ELQ_23 removes it: ``phi_min-global`` is the coarsest stable partition that
+# keeps, in every class, the remaining appointments and the pair (V*, the set
+# of optimal child classes per duration).  It is built bottom-up from the
+# horizon, so classes at different depths never meet.  The result sits between
+# the value-compatible lower bound and ``phi_suf`` and keeps the exact value.
+#
+# The second block opens the 211 x 64 survival atlas into horizons: for each
+# duration scenario ``sigma`` it records the last candidate where the volume
+# is positive and the last one where the served ratio is one, and the
+# contraction ``Omega_sigma(1)/Omega_sigma(0)`` that remains at the tightest
+# window.  The third block integrates the causal regret over the whole sweep
+# and reports the tie-break share ``eta_tie`` of that integral.
+# ---------------------------------------------------------------------------
+
+H_ELQ_23_MINIMALITY = (
+    "phi_min_global: la particion estable mas gruesa de los estados "
+    "alcanzables que conserva en cada clase el rango de citas restantes y "
+    "(V*, el conjunto de clases hijas optimas por duracion) sin la "
+    "proyeccion de memoria de phi_suf; Delta_memoria(phi_min_global)=0 y "
+    "phi_suf la refina")
+H_ELQ_23_BOUND = (
+    "cota inferior: toda particion compatible con el valor mantiene "
+    "constantes las citas restantes y V*, asi que "
+    "|cota| <= |phi_min_global| <= |phi_suf|")
+H_ELQ_23_HORIZONS = (
+    "lambda_crit(sigma)=max{lambda_k: Omega_sigma(lambda_k)>0}; "
+    "lambda_pleno(sigma)=max{lambda_k: ratio(sigma,lambda_k)=1}; "
+    "contraccion(sigma)=Omega_sigma(1)/Omega_sigma(0) en Q cap [0,1]")
+H_ELQ_23_INTEGRAL = (
+    "S_causal = sum_k Delta_causal(lambda_k) = S_desempate + "
+    "S_irreducible; eta_desempate = S_desempate/S_causal en Q cap [0,1]")
+
+
+def _minimum_signature(game, state: tuple, remaining: int, value: dict,
+                       ids: dict) -> tuple:
+    """The signature of ``phi_min-global``: no position memory inside it."""
+    if remaining == 0:
+        return ("t", 0, value[state])
+    parts = []
+    for duration in game.catalogue:
+        if game.game.bounds[duration] < 0:
+            continue
+        children = game.placements(state, duration)
+        if children:
+            best = max(value[child] for child in children)
+            chosen = frozenset(ids[child] for child in children
+                               if value[child] == best)
+        else:
+            chosen = frozenset((ids[game.drop(state, duration)],))
+        parts.append((int(duration), chosen))
+    return ("n", int(remaining), value[state], tuple(parts))
+
+
+def _minimum_partition(game, states, value: dict
+                       ) -> tuple[dict, dict]:
+    """Build ``phi_min-global`` bottom-up, one depth at a time."""
+    by_remaining: dict[int, list[tuple]] = {}
+    for state in states:
+        by_remaining.setdefault(state[0], []).append(state)
+    ids: dict = {}
+    signatures: dict = {}
+    classes = 0
+    for remaining in sorted(by_remaining):
+        local: dict = {}
+        for state in by_remaining[remaining]:
+            signature = _minimum_signature(game, state, remaining, value,
+                                           ids)
+            local.setdefault(signature, []).append(state)
+        for signature in sorted(local, key=repr):
+            for state in local[signature]:
+                ids[state] = classes
+            signatures[classes] = signature
+            classes += 1
+    return ids, signatures
+
+
+def _pair_reason(left: tuple, right: tuple) -> str:
+    """Why two classes of ``phi_min-global`` cannot be merged."""
+    if left[1] != right[1]:
+        return "profundidad"
+    if left[0] == "t":
+        return "valor"
+    if left[2] != right[2]:
+        return "valor"
+    for pair in zip(left[3], right[3]):
+        if pair[0][1] != pair[1][1]:
+            return str(int(pair[0][0]))
+    return "valor"
+
+
+@dataclass(frozen=True)
+class MinimumRow:
+    """One 3/4/5 instance played on the classes of ``phi_min-global``."""
+
+    size: int
+    bookings: tuple[tuple[int, int, int], ...]
+    order: tuple[int, ...]
+    states: int
+    olvida_classes: int
+    bound_classes: int
+    minimum_classes: int
+    suf_classes: int
+    bisim_classes: int
+    canonical_classes: int
+    value: Fraction
+    minimum_value: Fraction
+    pairs: int
+    refuted: int
+    reasons: dict
+    mixed: int
+    suf_refines: bool
+    transitions: int
+    ties: int
+    max_options: int
+
+    @property
+    def delta_memory(self) -> Fraction:
+        return self.value - self.minimum_value
+
+    @property
+    def suf_gap(self) -> int:
+        return self.suf_classes - self.minimum_classes
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "citas": int(self.size),
+            "ventanas": [[int(duration), int(a), int(b)]
+                         for duration, a, b in self.bookings],
+            "orden": [int(index) for index in self.order],
+            "estados": int(self.states),
+            "clases": {
+                "olvida": int(self.olvida_classes),
+                "cota": int(self.bound_classes),
+                "min_global": int(self.minimum_classes),
+                "suficiencia": int(self.suf_classes),
+                "bisimulacion": int(self.bisim_classes),
+                "canonica": int(self.canonical_classes),
+            },
+            "valores": {
+                "exacto": _json_fraction(self.value),
+                "min_global": _json_fraction(self.minimum_value),
+            },
+            "delta_memoria": _json_fraction(self.delta_memory),
+            "brecha_suficiencia": int(self.suf_gap),
+            "estabilidad": {
+                "pares": int(self.pairs),
+                "refutados": int(self.refuted),
+                "memoria_mezclada": int(self.mixed),
+                "suf_refina": bool(self.suf_refines),
+                "motivos": dict((key, int(self.reasons[key]))
+                                for key in self.reasons),
+            },
+            "automata": {
+                "transiciones": int(self.transitions),
+                "empates": int(self.ties),
+                "opciones_max": int(self.max_options),
+                "determinista": True,
+            },
+        }
+
+
+def _minimum_rows(known, transition: int, profile, window: int, step: int,
+                  window_mode: str) -> tuple[MinimumRow, ...]:
+    rows = []
+    for size in (3, 4, 5):
+        windows = H_ELQ_16_CAUSAL_WINDOWS[:size]
+        bookings = tuple((known[0], a, b) for a, b in windows)
+        order = tuple(range(size))
+        game = _BoundedGame(known, transition, profile, window, step,
+                            window_mode, bookings, order)
+        states = sorted(game.closure(), key=lambda state: (state[0], state))
+        partition = _suficiencia_partition(game)
+        value = partition.value
+        ids, signatures = _minimum_partition(game, states, value)
+        classes = len(signatures)
+        table = bisimulation_from_bounded(bounded_window_certificate(
+            known, transition, profile, window, step, bookings, order,
+            window_mode))
+        bisim_of = dict(table.projection)
+        olvida_classes = _phase_projection(game, memory_phi)[1]
+        canonical_value, canonical_classes, _, canonical_vc, canonical_ac = \
+            _phase_projection(
+                game, lambda state: canonical_state(state, game.profile))
+        if canonical_vc or canonical_ac:
+            raise ValueError("the canonical projection reports a conflict")
+        if canonical_value != game.value:
+            raise ValueError("the canonical projection loses memory")
+        if table.classes != _phase_projection(
+                game, lambda state: (state[0], bisim_of[state]))[1]:
+            raise ValueError("the bisimulation classes are not the table's")
+        if canonical_classes != table.canonical_classes:
+            raise ValueError("the canonical classes are not the table's")
+        bound = len({(state[0], value[state]) for state in states})
+        if not (bound <= classes <= partition.classes):
+            raise ValueError("the minimum quotient leaves the value bound")
+        members: dict[int, list[tuple]] = {}
+        for state in states:
+            members.setdefault(ids[state], []).append(state)
+        policy, ties, max_options, transitions = _compression_policy(
+            game, ids, value, members)
+        class_value = _compression_class_value(game, members, policy, value)
+        minimum_value = class_value[ids[game.root]]
+        if minimum_value != game.value:
+            raise ValueError("the minimum quotient loses memory")
+        mixed = sum(
+            1 for group in members.values()
+            if len(set(memory_phi(state) for state in group)) > 1)
+        suf_to_min: dict[int, set] = {}
+        for state in states:
+            suf_to_min.setdefault(partition.ids[state], set()).add(ids[state])
+        suf_refines = all(len(group) == 1 for group in suf_to_min.values())
+        if not suf_refines:
+            raise ValueError("the minimum quotient does not sit below "
+                             "phi_suf")
+        keys = sorted(signatures)
+        reasons = dict((str(int(duration)), 0) for duration in known)
+        reasons["valor"] = 0
+        reasons["profundidad"] = 0
+        pairs = 0
+        for left_index in range(len(keys)):
+            for right_index in range(left_index + 1, len(keys)):
+                pairs += 1
+                reasons[_pair_reason(signatures[keys[left_index]],
+                                     signatures[keys[right_index]])] += 1
+        if reasons["profundidad"] + reasons["valor"] + sum(
+                reasons[str(int(duration))] for duration in known
+                if game.game.bounds[duration] >= 0) != pairs:
+            raise ValueError("a pair of classes has no refutation")
+        rows.append(MinimumRow(
+            size, bookings, order, len(states), olvida_classes, bound,
+            classes, partition.classes, table.classes, canonical_classes,
+            game.value, minimum_value, pairs, pairs, dict(reasons), mixed,
+            suf_refines, transitions, ties, max_options))
+    return tuple(rows)
+
+
+@dataclass(frozen=True)
+class HorizonRow:
+    """The critical horizon of one duration scenario."""
+
+    sigma: tuple[int, ...]
+    omega_zero: int
+    omega_one: int
+    critico: Fraction | None
+    pleno: Fraction | None
+    contraccion: Fraction | None
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "sigma": [int(count) for count in self.sigma],
+            "omega_cero": int(self.omega_zero),
+            "omega_uno": int(self.omega_one),
+            "critico": (None if self.critico is None
+                        else _json_fraction(self.critico)),
+            "pleno": None if self.pleno is None else _json_fraction(self.pleno),
+            "contraccion": (None if self.contraccion is None
+                            else _json_fraction(self.contraccion)),
+        }
+
+
+@dataclass(frozen=True)
+class HorizonStratum:
+    """The scenarios sharing a critical and a full horizon."""
+
+    critico: Fraction | None
+    pleno: Fraction | None
+    count: int
+    volume_zero: int
+    volume_one: int
+    first_sigma: tuple[int, ...]
+    last_sigma: tuple[int, ...]
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "critico": (None if self.critico is None
+                        else _json_fraction(self.critico)),
+            "pleno": None if self.pleno is None else _json_fraction(self.pleno),
+            "cuenta": int(self.count),
+            "volumen_cero": int(self.volume_zero),
+            "volumen_uno": int(self.volume_one),
+            "primer_sigma": [int(count) for count in self.first_sigma],
+            "ultimo_sigma": [int(count) for count in self.last_sigma],
+        }
+
+
+def _horizon_rows(cert, known, transition: int, profile, window: int,
+                  step: int, window_mode: str
+                  ) -> tuple[tuple[HorizonRow, ...], tuple[HorizonStratum, ...],
+                             dict]:
+    """Read the critical and full horizons from the survival atlas."""
+    candidates = cert.candidates
+    sequences = cert.sequences
+    matrix = cert.matrix
+    ratios = _ratio_census(known, transition, profile, window, step,
+                           window_mode, sequences)
+    rows = []
+    for position, sigma in enumerate(sequences):
+        omega_zero = int(matrix[0][position])
+        omega_one = int(matrix[-1][position])
+        critico = None
+        pleno = None
+        for index in range(len(candidates)):
+            if matrix[index][position] > 0:
+                critico = candidates[index]
+                if ratios[position]:
+                    pleno = candidates[index]
+        if omega_zero > 0 and critico is None:
+            raise ValueError("a live scenario has no critical horizon")
+        if omega_zero == 0 and critico is not None:
+            raise ValueError("a dead scenario has a critical horizon")
+        if omega_zero > 0 and not (0 <= omega_one <= omega_zero):
+            raise ValueError("the contraction leaves the unit interval")
+        contraccion = (None if omega_zero == 0
+                       else Fraction(omega_one, omega_zero))
+        rows.append(HorizonRow(tuple(sigma), omega_zero, omega_one, critico,
+                               pleno, contraccion))
+    groups: dict[tuple, list[HorizonRow]] = {}
+    for row in rows:
+        groups.setdefault((row.critico, row.pleno), []).append(row)
+
+    def stratum_key(key: tuple) -> tuple:
+        critico, pleno = key
+        return (critico is None,
+                Fraction(0, 1) if critico is None else critico,
+                pleno is None, Fraction(0, 1) if pleno is None else pleno)
+
+    strata = []
+    for key in sorted(groups, key=stratum_key):
+        group = sorted(groups[key], key=lambda row: tuple(row.sigma))
+        strata.append(HorizonStratum(
+            key[0], key[1], len(group),
+            sum(row.omega_zero for row in group),
+            sum(row.omega_one for row in group),
+            group[0].sigma, group[-1].sigma))
+    dead = sum(1 for row in rows if row.omega_zero == 0)
+    intact = sum(1 for row in rows
+                 if row.omega_zero > 0 and row.omega_one == row.omega_zero)
+    same = all(row.critico == row.pleno for row in rows)
+    thresholds = sorted({row.critico for row in rows
+                         if row.critico is not None})
+    alive = [row for row in rows if row.contraccion is not None]
+    best = (None if not alive else
+            max(alive, key=lambda row: (row.contraccion,
+                                        tuple(-count
+                                              for count in row.sigma))))
+    invariants = {
+        "muertos": int(dead),
+        "intactos": int(intact),
+        "pleno_igual_critico": bool(same),
+        "mejor_contraccion": (None if best is None
+                              else _json_fraction(best.contraccion)),
+        "mejor_sigma": (None if best is None
+                        else [int(count) for count in best.sigma]),
+        "umbrales": [_json_fraction(value) for value in thresholds],
+        "estratos": int(len(strata)),
+    }
+    return tuple(rows), tuple(strata), invariants
+
+
+@dataclass(frozen=True)
+class IntegralRun:
+    """A maximal run of constant ``V*`` with its tie-break share."""
+
+    start: Fraction
+    finish: Fraction
+    points: int
+    value: Fraction
+    tie: Fraction
+    irreducible: Fraction
+    causal: Fraction
+    eta: Fraction
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "desde": _json_fraction(self.start),
+            "hacia": _json_fraction(self.finish),
+            "puntos": int(self.points),
+            "valor": _json_fraction(self.value),
+            "desempate": _json_fraction(self.tie),
+            "irreducible": _json_fraction(self.irreducible),
+            "causal": _json_fraction(self.causal),
+            "eta": _json_fraction(self.eta),
+        }
+
+
+def _regret_integral(tie_rows, tie_runs
+                     ) -> tuple[tuple[Fraction, Fraction, Fraction], bool,
+                                int, Fraction, tuple[IntegralRun, ...]]:
+    """Integrate the causal regret and split off the tie-break share."""
+    tie = [row.delta_tie for row in tie_rows]
+    irreducible = [row.delta_irreducible for row in tie_rows]
+    causal = [row.delta_causal for row in tie_rows]
+    total_tie = sum(tie, Fraction(0, 1))
+    total_irreducible = sum(irreducible, Fraction(0, 1))
+    total_causal = sum(causal, Fraction(0, 1))
+    identity = all(
+        causal[index] == tie[index] + irreducible[index]
+        for index in range(len(tie_rows)))
+    violations = sum(
+        1 for row in tie_rows
+        if not (row.adjusted <= row.tie_value <= row.value))
+    eta = (Fraction(0, 1) if total_causal == 0
+           else total_tie / total_causal)
+    runs = []
+    for run in tie_runs:
+        run_eta = (Fraction(0, 1) if run.causal == 0
+                   else run.tie / run.causal)
+        runs.append(IntegralRun(
+            run.start, run.finish, run.points, run.value, run.tie,
+            run.irreducible, run.causal, run_eta))
+    return ((total_tie, total_irreducible, total_causal), identity,
+            violations, eta, tuple(runs))
+
+
+@dataclass(frozen=True)
+class EspectroEscenariosCertificate:
+    """H_ELQ_23: minimum quotient, scenario horizons and regret integral."""
+
+    catalogue: tuple[int, ...]
+    profile: tuple[tuple[int, ...], ...]
+    window: int
+    step: int
+    transition: int
+    window_mode: str
+    trips: tuple[tuple[int, int, int], ...]
+    bounds: tuple[int, ...]
+    denominators: tuple[int, ...]
+    candidates: tuple[Fraction, ...]
+    minimum: tuple[MinimumRow, ...]
+    horizons: tuple[HorizonRow, ...]
+    strata: tuple[HorizonStratum, ...]
+    invariants: dict
+    integral_points: int
+    integral_sums: tuple[Fraction, Fraction, Fraction]
+    integral_identity: bool
+    integral_violations: int
+    integral_eta: Fraction
+    integral_runs: tuple[IntegralRun, ...]
+
+    def as_dict(self) -> dict[str, object]:
+        chain = [[row.olvida_classes, row.minimum_classes, row.suf_classes,
+                  row.bisim_classes, row.canonical_classes]
+                 for row in self.minimum]
+        strict = all(left < middle < right < later < last
+                     for left, middle, right, later, last in chain)
+        return {
+            "politica": MINIMAX_POLICY,
+            "catalogo": [int(duration) for duration in self.catalogue],
+            "perfil": [list(station) for station in self.profile],
+            "ventana": int(self.window),
+            "paso": int(self.step),
+            "transicion": int(self.transition),
+            "modo_ventanas": self.window_mode,
+            "familia": {
+                "citas": [[int(duration), int(a), int(b)]
+                          for duration, a, b in self.trips],
+                "cotas": [int(bound) for bound in self.bounds],
+                "definicion": H_ELQ_20_FAMILY,
+            },
+            "minimalidad_global": {
+                "definicion": H_ELQ_23_MINIMALITY,
+                "cota_definicion": H_ELQ_23_BOUND,
+                "filas": [row.as_dict() for row in self.minimum],
+                "cadena": {
+                    "orden": ["olvida_ocupacion", "minimo_global",
+                              "suficiencia_control", "bisimulacion",
+                              "canonical_state"],
+                    "clases": chain,
+                    "brechas": [row.suf_gap for row in self.minimum],
+                    "estricta": bool(strict),
+                },
+            },
+            "horizontes_escenarios": {
+                "definicion": H_ELQ_23_HORIZONS,
+                "total": int(len(self.horizons)),
+                "filas": [row.as_dict() for row in self.horizons],
+                "estratos": [row.as_dict() for row in self.strata],
+                "invariantes": dict(self.invariants),
+            },
+            "integral_arrepentimiento": {
+                "definicion": H_ELQ_23_INTEGRAL,
+                "puntos": int(self.integral_points),
+                "sumas": {
+                    "desempate": _json_fraction(self.integral_sums[0]),
+                    "irreducible": _json_fraction(self.integral_sums[1]),
+                    "causal": _json_fraction(self.integral_sums[2]),
+                },
+                "identidad": bool(self.integral_identity),
+                "violaciones_cadena": int(self.integral_violations),
+                "eta_desempate": _json_fraction(self.integral_eta),
+                "mesetas": [run.as_dict() for run in self.integral_runs],
+            },
+            "hash_scope": "canonical JSON of this object without the sha256 "
+                          "field",
+        }
+
+
+def espectro_escenarios_certificate(catalogue=(30, 45, 60, 90),
+                                    transition: int = 10,
+                                    profile=((30, 45), (30, 60, 90)),
+                                    window: int = 180, step: int = 30,
+                                    window_mode: str = "holgada"
+                                    ) -> EspectroEscenariosCertificate:
+    """Build the H_ELQ_23 minimum quotient, horizons and regret integral."""
+    known, checked = _checked(catalogue, transition, (profile,))
+    return _espectro_escenarios_certificate(known, transition, checked[0],
+                                            window, step, window_mode)
+
+
+@lru_cache(maxsize=None)
+def _espectro_escenarios_certificate(known, transition: int, profile,
+                                     window: int, step: int, window_mode: str
+                                     ) -> EspectroEscenariosCertificate:
+    known, checked = _checked(known, transition, (profile,))
+    if len(known) < 3:
+        raise ValueError("the spectrum certificate needs three durations")
+    _check_window(window)
+    _check_positive(step, "step")
+    if window_mode not in ("holgada", "ajustada"):
+        raise ValueError(f"unknown window mode {window_mode!r}")
+    if window_mode == "holgada" and step != 30:
+        raise ValueError("the slack window ignores the step; the spectrum "
+                         "certificate fixes it at 30")
+    trips, bounds = _family_trips(known, transition, window)
+    candidates, denominators = _family_candidates(trips, bounds)
+    comp = _compresion_tiebreak_certificate(known, transition, checked[0],
+                                            window, step, window_mode)
+    minimum = _minimum_rows(known, transition, checked[0], window, step,
+                            window_mode)
+    horizons, strata, invariants = _horizon_rows(
+        comp, known, transition, checked[0], window, step, window_mode)
+    sums, identity, violations, eta, runs = _regret_integral(
+        comp.tie_rows, comp.tie_runs)
+    return EspectroEscenariosCertificate(
+        known, checked[0], window, step, transition, window_mode, trips,
+        bounds, denominators, candidates, minimum, horizons, strata,
+        invariants, len(comp.tie_rows), sums, identity, violations, eta,
+        runs)
+
+
+def verify_espectro_escenarios_certificate(certificate: dict, catalogue,
+                                           transition: int, profile,
+                                           window: int, step: int,
+                                           window_mode: str) -> int:
+    """Rebuild H_ELQ_23 and require the declared object field by field."""
+    if not isinstance(certificate, dict):
+        raise ValueError("the certificate is not an object")
+    payload = dict(certificate)
+    payload.pop("sha256", None)
+    if payload.get("politica") != MINIMAX_POLICY:
+        raise ValueError("the certificate is not a minimax certificate")
+    expected = espectro_escenarios_certificate(
+        catalogue, transition, profile, window, step, window_mode).as_dict()
+    if payload != expected:
+        raise ValueError("the certificate does not match the rebuilt model")
+    return 0
