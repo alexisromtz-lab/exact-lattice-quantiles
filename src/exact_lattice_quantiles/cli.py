@@ -56,7 +56,7 @@ from .hetero import (capacity_oracle_package, case_from_data, example_case,
                      write_hetero_package)
 from .minimax import (H_ELQ_8_FLOOR, H_ELQ_9_WITNESS_WINDOW,
                       MINIMAX_POLICY, migration_cost_curve, migration_floor,
-                      minimax_census, wait_floor)
+                      minimax_census, optimal_causal_ladder, wait_floor)
 from .lattice import (TABLE_BUDGET, MaskTableTooLarge, carriers, cell_widths,
                       grids, mask_table, median_oracle_census, period_of,
                       universe)
@@ -1701,6 +1701,32 @@ def _self_test() -> int:
     check("the quotient keeps every value with 118 states and 70 classes",
           (quotient["estados_totales"], quotient["clases_totales"],
            quotient["discrepancias"]), (118, 70, 0))
+    bounded = hetero_package(
+        (30, 45, 60, 90), 10, ((30, 45), (30, 60, 90)), 180,
+        ((30, 10, 60), (45, 20, 50), (60, 0, 40)), "demo",
+        order=(0, 1, 2), policy="migracion_minimo_peor_caso",
+        certificate=True, window_certificate=True)
+    window = json.loads(bounded["CERTIFICADO_BELLMAN_VENTANA.json"])
+    check("the bounded window separates 7/17 from the full 14/17",
+          (window["valores"]["completa"], window["valores"]["acotada"],
+           window["valores"]["delta_ventana"], window["identidades"]["cadena"]),
+          ("14/17", "7/17", "7/17", True))
+    both = hetero_package(
+        (30, 45, 60, 90), 10, ((30, 45), (30, 60, 90)), 180,
+        ((30, 10, 60), (45, 20, 50), (60, 0, 40)), "demo",
+        order=(0, 1, 2), policy="migracion_minimo_peor_caso",
+        certificate=True, window_certificate=True, bisimulation=True)
+    bisim = json.loads(both["CERTIFICADO_BISIMULACION.json"])
+    check("the bisimulation keeps the root with fewer classes",
+          (bisim["estados_totales"], bisim["clases_canonicas"],
+           bisim["clases_totales"], bisim["discrepancias"]),
+          (496, 126, 100, 0))
+    ladder = optimal_causal_ladder()
+    check("the causal ladder attains V* and beats migration at 3, 4 and 5",
+          ([rung.size for rung in ladder.rungs],
+           [rung.optimal_ratio == rung.value for rung in ladder.rungs],
+           [rung.gap > 0 for rung in ladder.rungs]),
+          ([3, 4, 5], [True, True, True], [True, True, True]))
     return RC_OK if ok else RC_ABOVE_CEILING
 
 
@@ -2059,7 +2085,9 @@ def _print_demand_receipt(catalogue: tuple[int, ...], transition: int,
 def _print_hetero_receipt(data: dict[str, object], name: str | None,
                          package: bool, output_dir: str | None,
                          certificate: bool = False,
-                         orbit: bool = False) -> int:
+                         orbit: bool = False,
+                         window_certificate: bool = False,
+                         bisimulation: bool = False) -> int:
     """The heterogeneous receipt from a JSON case, or its three-file package."""
     case = case_from_data(data)
     label = name if name is not None else case["rotulo"]
@@ -2082,6 +2110,12 @@ def _print_hetero_receipt(data: dict[str, object], name: str | None,
         if orbit:
             raise ValueError("--certificado-bellman-orbita needs "
                              "--paquete-diagnostico")
+        if window_certificate:
+            raise ValueError("--certificado-bellman-ventana needs "
+                             "--paquete-diagnostico")
+        if bisimulation:
+            raise ValueError("--certificado-bisimulacion needs "
+                             "--paquete-diagnostico")
         print(hetero_receipt_text(case["catalogo"], case["transicion"],
                                   case["catalogos"], case["ventana"], bookings,
                                   label, cancelled, case["cancelacion_en"]))
@@ -2089,12 +2123,14 @@ def _print_hetero_receipt(data: dict[str, object], name: str | None,
     if output_dir is None:
         raise ValueError("--desde-json with --paquete-diagnostico needs "
                          "--salida-dir")
-    certificate = certificate or orbit
+    certificate = certificate or orbit or window_certificate or bisimulation
     files = hetero_package(case["catalogo"], case["transicion"],
                            case["catalogos"], case["ventana"], bookings, label,
                            cancelled, case["cancelacion_en"],
                            order=arrival, policy=case["politica"],
-                           certificate=certificate, orbit=orbit)
+                           certificate=certificate, orbit=orbit,
+                           window_certificate=window_certificate,
+                           bisimulation=bisimulation)
     for path in write_hetero_package(output_dir, files):
         print(path)
     return RC_OK
@@ -2977,6 +3013,17 @@ def build_parser() -> argparse.ArgumentParser:
              " H_ELQ_15a prescient orbit and the H_ELQ_15b quotient, each"
              " with its own standalone verifier; implies"
              " --certificado-bellman")
+    p_demand_receipt.add_argument(
+        "--certificado-bellman-ventana", action="store_true",
+        help="with --paquete-diagnostico and a migration policy, add the"
+             " H_ELQ_16a bounded-window table (Delta_ventana plus causal"
+             " regret) and its standalone verifier; implies"
+             " --certificado-bellman")
+    p_demand_receipt.add_argument(
+        "--certificado-bisimulacion", action="store_true",
+        help="with --paquete-diagnostico and a migration policy, add the"
+             " H_ELQ_16b bisimulation quotient and its standalone verifier;"
+             " implies --certificado-bellman")
 
     p_demand_verify = sub.add_parser(
         "demand-verify",
@@ -3481,9 +3528,17 @@ def main(argv: list[str] | None = None) -> int:
                                              args.paquete_diagnostico,
                                              args.salida_dir,
                                              args.certificado_bellman,
-                                             args.certificado_bellman_orbita)
+                                             args.certificado_bellman_orbita,
+                                             args.certificado_bellman_ventana,
+                                             args.certificado_bisimulacion)
             if args.certificado_bellman_orbita:
                 raise ValueError("--certificado-bellman-orbita needs "
+                                 "--desde-json and --paquete-diagnostico")
+            if args.certificado_bellman_ventana:
+                raise ValueError("--certificado-bellman-ventana needs "
+                                 "--desde-json and --paquete-diagnostico")
+            if args.certificado_bisimulacion:
+                raise ValueError("--certificado-bisimulacion needs "
                                  "--desde-json and --paquete-diagnostico")
             if (args.durations is None or args.window is None
                     or args.demanda is None):

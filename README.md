@@ -3106,6 +3106,78 @@ Both certificates are opt-in with `--certificado-bellman-orbita` (which implies
 `CERTIFICADO_COCIENTE.json` and their two standalone verifiers; without the flag
 the receipt and every default artifact keep their exact bytes.
 
+## A bounded window that is not the whole day
+
+H_ELQ_16a replaces the full window `[0, bounds]` by the window each booking
+actually carries, `[a_i, b_i]`, and solves the same adversarial game over those
+per-position windows.  Three values now sit in a chain:
+
+    V*_[0,B](s0) >= V*_[a,b](s0) >= V^pi_[a,b](s0),
+
+where `V*_[0,B]` is the full-window Bellman value, `V*_[a,b]` is the exact value
+of the bounded game, and `V^pi_[a,b]` is what a desk that chooses by the
+full-window potential obtains.  The two exact losses partition the gap:
+
+    Delta_ventana = V*_[0,B] - V*_[a,b] >= 0,
+    arrepentimiento_causal = V*_[a,b] - V^pi_[a,b] >= 0,
+    V*_[0,B] - V^pi_[a,b] = Delta_ventana + arrepentimiento_causal.
+
+On the tight witness `((30, 45), (30, 60, 90))` with bookings
+`(30,10,60), (45,20,50), (60,0,40)`, the full window is `14/17`, the bounded
+window is `7/17`, and the causal policy also reaches `7/17`: `Delta_ventana =
+7/17` and the regret is `0`.  The table has `496` states and its worst sequence
+`(60, 60, 90)` serves `70` of `170` offline minutes.  When every window is the
+full `[0, bounds]`, the chain collapses to equality and `Delta_ventana = 0`.
+The standalone verifier checks each row's local equation against the bounded
+children, the chain, the partition, the replay and the digest, in `O(|S||A|)`,
+under Python 3.9; one changed bound or value returns RC 1.
+
+The same game certifies the optimal causal policy `pi*_Bellman`, which at every
+state chooses the action attaining the worst-case maximum for the current
+window (lexicographic tie-break).  On the fixed front `(10,60), (20,50),
+(0,40), (10,60), (0,40)` the policy attains `V*_[a,b]` at three, four and five
+bookings:
+
+| bookings | `V*_[a,b]` | optimal sequence | migration rule | gap |
+| --- | --- | --- | --- | --- |
+| 3 | `7/17` | `60, 60, 90` | `1/3` (`45, 45, 45`) | `4/51` |
+| 4 | `7/17` | `60, 60, 60, 90` | `1/3` (`45, 45, 45, 45`) | `4/51` |
+| 5 | `11/32` | `30, 60, 45, 90, 45` | `19/64` (`45, 30, 60, 45, 90`) | `3/64` |
+
+The frontier is exact but local to the declared front: the ladder proves that
+`pi*_Bellman` attains the bounded value on these three sizes and that the
+migration rule loses on the recorded sequence.  It does not claim the same gap
+for every catalogue, every window or every arrival order.
+
+## A quotient coarser than the canonical one
+
+H_ELQ_16b groups states by a bottom-up behavioural signature instead of by the
+canonical representative alone.  Two states are bisimilar when they have the
+same remaining demand, served minutes and occupancy multiset, the same value,
+and their children land in the same classes.  The resulting partition is
+strictly coarser than `pi_can` and preserves the value class by class:
+`V*(pi_bisim(s)) = V*(s)` with `0` discrepancies on the `118`, `358` and `912`
+witnesses.  The canonical quotient keeps `70`, `204` and `525` classes; the
+bisimulation keeps `62`, `165` and `380`.  On the bounded-window witness above
+it compresses `496` states to `126` canonical classes and then to `100`
+bisimulation classes, keeping the root at `7/17`.
+
+The standalone verifier is `O(|S/~_bisim| |A|)`: it visits one representative
+per class, checks the local Bellman equation and maps every child through the
+declared projection.  It also checks that the class sizes sum to the total, that
+the projection is a function, that representatives project to themselves, and
+that no two classes share a signature.  It returns `0` on the sealed
+certificate and `1` after one changed byte.  The frontier: the quotient is of
+the certified table (or of the bounded-window game), not of every state any
+future order could reach, and the partition is the coarsest one this bottom-up
+refinement produces, not a claim about an arbitrary labelled transition system.
+
+All three certificates are opt-in.  `--certificado-bellman-ventana` adds
+`CERTIFICADO_BELLMAN_VENTANA.json` and its verifier;
+`--certificado-bisimulacion` adds `CERTIFICADO_BISIMULACION.json` and its
+verifier.  Both imply `--certificado-bellman`; without either flag the receipt,
+the sheet and every default artifact keep their exact bytes.
+
 ## Exactness
 
 Everything the library computes and returns is `int` or
@@ -3120,8 +3192,8 @@ located with `Fraction` and confirmed with `int`, floors included.
 ## Verification
 
 ```
-python -m unittest discover -s tests -t .     # 774 tests, 2,490 subtests
-exact-lattice-quantiles --self-test           # 173 checks, RC 0
+python -m unittest discover -s tests -t .     # 785 tests, 2,490 subtests
+exact-lattice-quantiles --self-test           # 176 checks, RC 0
 exact-lattice-quantiles median-oracle --max-period 6000    # 0 splits, RC 0
 exact-lattice-quantiles agenda-minimax --migrate --first 180 --last 360
 # no migration 4/9, rho_mig* 11/20, delta_irrev 19/180, congestion 351405, RC 0

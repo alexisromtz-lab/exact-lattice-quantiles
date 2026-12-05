@@ -35,7 +35,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from fractions import Fraction
 from functools import lru_cache
-from itertools import combinations_with_replacement, permutations
+from itertools import combinations_with_replacement, permutations, product
 from math import factorial
 
 from .hetero import (LossDecomposition, OnlineSchedule, _check_order,
@@ -3402,3 +3402,1057 @@ def verify_quotient_certificate(certificate: dict, catalogue,
         if values[state] != expected:
             raise ValueError("a class does not satisfy the Bellman equation")
     return 0
+
+
+# ---------------------------------------------------------------------------
+# H_ELQ_16: bounded windows, the optimal causal policy and bisimulation.
+# ---------------------------------------------------------------------------
+
+H_ELQ_16_CAUSAL_WINDOWS = ((10, 60), (20, 50), (0, 40), (10, 60), (0, 40))
+H_ELQ_16_MIGRATION_SEQUENCES = {
+    3: (45, 45, 45),
+    4: (45, 45, 45, 45),
+    5: (45, 30, 60, 45, 90),
+}
+
+
+def _state_key(state: tuple) -> tuple:
+    """A deterministic tie-break: occupancy, then minutes, then the multiset."""
+    return (state[1], state[2], state[3])
+
+
+def _check_bounded_bookings(catalogue: tuple[int, ...], bookings,
+                            order) -> tuple[tuple[int, int, int], ...]:
+    """Read the requests once; their windows are the only positional data."""
+    trips = tuple((int(duration), int(a), int(b))
+                  for duration, a, b in bookings)
+    if not trips:
+        raise ValueError("at least one booking is required")
+    for duration, a, b in trips:
+        if duration not in catalogue:
+            raise ValueError("a booking duration is outside the catalogue")
+        if a < 0 or b < a:
+            raise ValueError("a booking window must satisfy 0 <= a <= b")
+    _check_order(order, len(trips))
+    return trips
+
+
+class _BoundedGame:
+    """One realised order whose ``i``-th arrival has a hard window ``[a_i,b_i]``.
+
+    The adversary still announces the durations, but the desk may only start
+    the ``i``-th arrival inside its own window.  The game is solved by the same
+    ``min_d max_a`` recursion as :class:`_Game`; the difference is that the
+    bounds depend on the arrival's position, not only on its duration.  Both
+    the optimal causal policy and the policy that follows the full-window
+    potentials are evaluated on this game, exactly.
+    """
+
+    def __init__(self, catalogue, transition, profile, window: int, step: int,
+                 window_mode: str, bookings, order) -> None:
+        known, checked = _checked(catalogue, transition, (profile,))
+        _check_window(window)
+        _check_positive(step, "step")
+        if window_mode not in ("holgada", "ajustada"):
+            raise ValueError(f"unknown window mode {window_mode!r}")
+        self.trips = _check_bounded_bookings(known, bookings, order)
+        self.order = _check_order(order, len(self.trips))
+        self.catalogue = known
+        self.profile = checked[0]
+        self.transition = transition
+        self.window = window
+        self.step = step
+        self.window_mode = window_mode
+        self.size = len(self.trips)
+        self.windows = tuple((self.trips[index][1], self.trips[index][2])
+                             for index in self.order)
+        self.game = _Game(known, transition, checked[0], window, step,
+                          window_mode, True)
+        self.root = (self.size, self.game.empty, 0, self.game.zero)
+        self._dp = lru_cache(maxsize=None)(self._value)
+        self._policy = lru_cache(maxsize=None)(self._policy_value)
+
+    def _eff_bounds(self, state: tuple, duration: int):
+        """The real window of this arrival, clipped by the physical window."""
+        position = self.size - state[0]
+        if position < 0 or position >= self.size:
+            raise ValueError("a state is outside the announced size")
+        a, b = self.windows[position]
+        bound = self.game.bounds[duration]
+        if bound < 0:
+            return None
+        return a, min(b, bound)
+
+    def placements(self, state: tuple, duration: int) -> tuple[tuple, ...]:
+        bounds = self._eff_bounds(state, duration)
+        if bounds is None:
+            return ()
+        return self.game._placement_states(state, duration, bounds[0],
+                                           bounds[1])
+
+    def drop(self, state: tuple, duration: int) -> tuple:
+        return self.game._drop_state(state, duration)
+
+    def _value(self, state: tuple) -> Fraction:
+        remaining, busy, served, counts = state
+        if remaining == 0:
+            denominator = self.game.offline(counts)
+            return (Fraction(served, denominator) if denominator
+                    else Fraction(1, 1))
+        worst = None
+        for duration in self.catalogue:
+            if self.game.bounds[duration] < 0:
+                continue
+            children = self.placements(state, duration)
+            if children:
+                value = max(self._dp(child) for child in children)
+            else:
+                value = self._dp(self.drop(state, duration))
+            if worst is None or value < worst:
+                worst = value
+        return Fraction(1, 1) if worst is None else worst
+
+    def _policy_value(self, state: tuple) -> Fraction:
+        """The value of following the full-window potentials under tight windows."""
+        remaining, busy, served, counts = state
+        if remaining == 0:
+            denominator = self.game.offline(counts)
+            return (Fraction(served, denominator) if denominator
+                    else Fraction(1, 1))
+        worst = None
+        for duration in self.catalogue:
+            if self.game.bounds[duration] < 0:
+                continue
+            children = self.placements(state, duration)
+            if children:
+                child = max(children, key=lambda row: (
+                    self.game._dp(*row), _state_key(row)))
+                value = self._policy(child)
+            else:
+                value = self._policy(self.drop(state, duration))
+            if worst is None or value < worst:
+                worst = value
+        return Fraction(1, 1) if worst is None else worst
+
+    def optimal_choice(self, state: tuple, duration: int) -> tuple:
+        children = self.placements(state, duration)
+        if not children:
+            return self.drop(state, duration)
+        return max(children, key=lambda row: (self._dp(row),
+                                              _state_key(row)))
+
+    def policy_choice(self, state: tuple, duration: int) -> tuple:
+        children = self.placements(state, duration)
+        if not children:
+            return self.drop(state, duration)
+        return max(children, key=lambda row: (self.game._dp(*row),
+                                              _state_key(row)))
+
+    @property
+    def value(self) -> Fraction:
+        """``V*_[a,b]``: the exact value of the bounded-window game."""
+        return self._dp(self.root)
+
+    @property
+    def policy_value(self) -> Fraction:
+        """``V^pi_[a,b]``: the causal rule that only knows the full window."""
+        return self._policy(self.root)
+
+    @property
+    def full_value(self) -> Fraction:
+        """``V*_[0,B]``: the same game with every window relaxed to ``[0,B]``."""
+        return self.game.value(self.size)
+
+    def closure(self) -> set[tuple]:
+        seen: set[tuple] = set()
+        frontier = [self.root]
+        while frontier:
+            state = frontier.pop()
+            if state in seen:
+                continue
+            seen.add(state)
+            if state[0] == 0:
+                continue
+            for duration in self.catalogue:
+                if self.game.bounds[duration] < 0:
+                    continue
+                children = self.placements(state, duration)
+                if children:
+                    frontier.extend(children)
+                else:
+                    frontier.append(self.drop(state, duration))
+        return seen
+
+    def worst_sequence(self, policy: str) -> tuple[tuple[int, ...], tuple]:
+        """Follow the adversary down the tree; ties are broken by catalogue."""
+        if policy not in ("optima", "causal"):
+            raise ValueError("unknown bounded policy")
+        state = self.root
+        sequence = []
+        while state[0] > 0:
+            best = None
+            chosen = None
+            for duration in self.catalogue:
+                if self.game.bounds[duration] < 0:
+                    continue
+                if policy == "optima":
+                    child = self.optimal_choice(state, duration)
+                    value = self._dp(child)
+                else:
+                    child = self.policy_choice(state, duration)
+                    value = self._policy(child)
+                if best is None or value < best:
+                    best = value
+                    chosen = (duration, child)
+            if chosen is None:
+                break
+            sequence.append(chosen[0])
+            state = chosen[1]
+        return tuple(sequence), state
+
+    def replay(self, policy: str, sequence) -> tuple[int, int, Fraction, tuple]:
+        """Realise one duration sequence under ``optima`` or ``causal``."""
+        if policy not in ("optima", "causal"):
+            raise ValueError("unknown bounded policy")
+        sequence = tuple(int(duration) for duration in sequence)
+        if len(sequence) != self.size:
+            raise ValueError("the sequence does not cover every arrival")
+        state = self.root
+        steps = []
+        for position, duration in enumerate(sequence):
+            if duration not in self.catalogue:
+                raise ValueError("a sequence duration is outside the catalogue")
+            if self.game.bounds[duration] < 0:
+                child = self.drop(state, duration)
+                action = "descarta"
+            else:
+                children = self.placements(state, duration)
+                if policy == "optima":
+                    child = self.optimal_choice(state, duration)
+                else:
+                    child = self.policy_choice(state, duration)
+                action = "coloca" if children else "descarta"
+            steps.append((position, duration, action, state, child))
+            state = child
+        remaining, busy, served, counts = state
+        if remaining != 0:
+            raise ValueError("the replay did not consume every arrival")
+        offline = self.game.offline(counts)
+        ratio = Fraction(served, offline) if offline else Fraction(1, 1)
+        return served, offline, ratio, tuple(steps)
+
+
+@dataclass(frozen=True)
+class BoundedWindowCertificate:
+    """H_ELQ_16a: the bounded window game and its two exact partitions.
+
+    The chain is
+
+        V*_[0,B] >= V*_[a,b] >= V^pi_[a,b],
+
+    so ``V*_[0,B] - V^pi_[a,b] = Delta_ventana + arrepentimiento_causal`` with
+    both terms non-negative.  ``V*_[a,b]`` is the value of the best causal
+    policy (H_ELQ_16c, ``pi*_Bellman``); ``V^pi_[a,b]`` is the value of the
+    rule that chooses by the full-window potential, which is what a desk that
+    ignores the tight window would do.
+    """
+
+    catalogue: tuple[int, ...]
+    profile: tuple[tuple[int, ...], ...]
+    window: int
+    step: int
+    transition: int
+    window_mode: str
+    bookings: tuple[tuple[int, int, int], ...]
+    order: tuple[int, ...]
+    root: tuple
+    full_value: Fraction
+    bounded_value: Fraction
+    policy_value: Fraction
+    delta_window: Fraction
+    causal_regret: Fraction
+    states: tuple[tuple[tuple, Fraction], ...]
+    worst_sequence: tuple[int, ...]
+    worst_served: int
+    worst_offline: int
+    worst_value: Fraction
+
+    def as_dict(self) -> dict[str, object]:
+        chain = (self.full_value >= self.bounded_value
+                 >= self.policy_value >= Fraction(0, 1))
+        partition = (self.full_value - self.policy_value
+                     == self.delta_window + self.causal_regret)
+        return {
+            "politica": MINIMAX_POLICY,
+            "catalogo": list(self.catalogue),
+            "perfil": [list(station) for station in self.profile],
+            "ventana": self.window,
+            "paso": self.step,
+            "transicion": self.transition,
+            "modo_ventanas": self.window_mode,
+            "citas": [[int(duration), int(a), int(b)]
+                      for duration, a, b in self.bookings],
+            "orden": [int(index) for index in self.order],
+            "ventanas_por_posicion": [
+                [int(a), int(b)] for a, b in
+                (self.bookings[index][1:3] for index in self.order)],
+            "raiz": _state_json(self.root),
+            "valores": {
+                "completa": _json_fraction(self.full_value),
+                "acotada": _json_fraction(self.bounded_value),
+                "causal": _json_fraction(self.policy_value),
+                "delta_ventana": _json_fraction(self.delta_window),
+                "arrepentimiento_causal": _json_fraction(
+                    self.causal_regret),
+            },
+            "identidades": {
+                "cadena": chain,
+                "delta_no_negativa": self.delta_window >= 0,
+                "arrepentimiento_no_negativo": self.causal_regret >= 0,
+                "particion": partition,
+                "optima_alcanza": self.worst_value == self.bounded_value,
+                "reproduccion": self.worst_value == self.bounded_value,
+            },
+            "peor_secuencia": [int(duration) for duration in
+                               self.worst_sequence],
+            "peor_servidos": int(self.worst_served),
+            "peor_offline": int(self.worst_offline),
+            "peor_valor": _json_fraction(self.worst_value),
+            "estados": [
+                {"estado": _state_json(state), "valor": _json_fraction(value)}
+                for state, value in self.states
+            ],
+            "hash_scope": "canonical JSON of this object without the sha256 field",
+        }
+
+
+def bounded_window_certificate(catalogue, transition, profile, window: int,
+                               step: int, bookings, order,
+                               window_mode: str = "holgada"
+                               ) -> BoundedWindowCertificate:
+    """Build the H_ELQ_16a/16c certificate for one realised order."""
+    game = _BoundedGame(catalogue, transition, profile, window, step,
+                        window_mode, bookings, order)
+    states = tuple(sorted(game.closure(),
+                          key=lambda state: (state[0], repr(state))))
+    rows = tuple((state, game._dp(state)) for state in states)
+    full = game.full_value
+    bounded = game.value
+    policy = game.policy_value
+    if full < bounded or bounded < policy:
+        raise ValueError("the bounded-window chain does not hold")
+    if game._dp(game.root) != bounded:
+        raise ValueError("the bounded value is not the root's")
+    sequence, final = game.worst_sequence("optima")
+    served, offline, ratio, _ = game.replay("optima", sequence)
+    if ratio != bounded:
+        raise ValueError("the optimal policy does not reproduce its value")
+    return BoundedWindowCertificate(
+        game.catalogue, game.profile, window, step, transition, window_mode,
+        game.trips, game.order, game.root, full, bounded, policy,
+        full - bounded, bounded - policy, rows, sequence,
+        served, offline, ratio)
+
+
+def _certificate_header(certificate: dict, catalogue, transition: int,
+                        profile, window: int, step: int, window_mode: str,
+                        kind: str):
+    """The common model checks shared by the H_ELQ_16 certificates."""
+    known, checked = _checked(catalogue, transition, (profile,))
+    _check_window(window)
+    _check_positive(step, "step")
+    if window_mode not in ("holgada", "ajustada"):
+        raise ValueError(f"unknown window mode {window_mode!r}")
+    if not isinstance(certificate, dict):
+        raise ValueError(f"the {kind} certificate is a JSON object")
+    if certificate.get("politica") != MINIMAX_POLICY:
+        raise ValueError(f"the {kind} certificate is not a minimax table")
+    announced = certificate.get("catalogo", ())
+    if not isinstance(announced, (list, tuple)) or not announced:
+        raise ValueError("the certificate carries no catalogue")
+    if (any(not isinstance(item, int) or isinstance(item, bool)
+            for item in announced)
+            or tuple(sorted(set(announced))) != tuple(announced)):
+        raise ValueError("the certificate catalogue is not sorted integers")
+    effective = tuple(sorted({duration for station in checked[0]
+                              for duration in station}))
+    if (not set(effective) <= set(announced)
+            or not set(announced) <= set(known)):
+        raise ValueError("the certificate catalogue is not the model's")
+    known, checked = _checked(announced, transition, (profile,))
+    if (tuple(tuple(station) for station in certificate.get("perfil", ()))
+            != checked[0]):
+        raise ValueError("the certificate profile is not the model's")
+    for field, expected in (("ventana", window), ("paso", step),
+                            ("modo_ventanas", window_mode)):
+        if certificate.get(field) != expected:
+            raise ValueError(f"the certificate {field} is not the model's")
+    return known, checked
+
+
+def verify_bounded_window_certificate(certificate: dict, catalogue,
+                                      transition: int, profile, window: int,
+                                      step: int,
+                                      window_mode: str) -> int:
+    """Check the H_ELQ_16a certificate in ``O(|S||A|)`` without the solver."""
+    known, checked = _certificate_header(
+        certificate, catalogue, transition, profile, window, step,
+        window_mode, "bounded-window")
+    trips = certificate.get("citas")
+    if not isinstance(trips, list) or not trips:
+        raise ValueError("the certificate carries no bookings")
+    bookings = []
+    for row in trips:
+        if not isinstance(row, list) or len(row) != 3:
+            raise ValueError("a booking is [duration, a, b]")
+        if any(not isinstance(item, int) or isinstance(item, bool)
+               for item in row):
+            raise ValueError("a booking field is not an integer")
+        bookings.append(tuple(row))
+    order = certificate.get("orden")
+    if not isinstance(order, list):
+        raise ValueError("the certificate carries no order")
+    game = _BoundedGame(known, transition, checked[0], window, step,
+                        window_mode, bookings, order)
+    values = {}
+    rows = certificate.get("estados")
+    if not isinstance(rows, list) or not rows:
+        raise ValueError("the certificate carries no states")
+    for row in rows:
+        if not isinstance(row, dict) or "estado" not in row or "valor" not in row:
+            raise ValueError("a row is {estado, valor}")
+        state = _state_from_json(row["estado"])
+        if state in values:
+            raise ValueError("the same state appears twice")
+        if state[0] < 0 or state[0] > game.size:
+            raise ValueError("a state is outside the announced size")
+        if len(state[3]) != len(known):
+            raise ValueError("a state does not use the catalogue")
+        values[state] = _fraction_from_text(row["valor"])
+    closure = game.closure()
+    if set(values) != closure:
+        raise ValueError("the table is not the bounded closure")
+    for state, value in values.items():
+        remaining = state[0]
+        if remaining == 0:
+            denominator = game.game.offline(state[3])
+            expected = (Fraction(state[2], denominator) if denominator
+                        else Fraction(1, 1))
+        else:
+            worst = None
+            for duration in known:
+                if game.game.bounds[duration] < 0:
+                    continue
+                children = game.placements(state, duration)
+                if children:
+                    local = None
+                    for child in children:
+                        if child not in values:
+                            raise ValueError(
+                                "the table does not close under a placement")
+                        candidate = values[child]
+                        if local is None or candidate > local:
+                            local = candidate
+                else:
+                    dropped = game.drop(state, duration)
+                    if dropped not in values:
+                        raise ValueError(
+                            "the table does not close under a drop")
+                    local = values[dropped]
+                if worst is None or local < worst:
+                    worst = local
+            expected = Fraction(1, 1) if worst is None else worst
+        if value != expected:
+            raise ValueError("a state does not satisfy the bounded equation")
+    declared = certificate.get("ventanas_por_posicion")
+    expected_windows = [[a, b] for a, b in game.windows]
+    if not isinstance(declared, list) or declared != expected_windows:
+        raise ValueError("the certificate windows are not the model's")
+    if _state_from_json(certificate.get("raiz")) != game.root:
+        raise ValueError("the certificate root is not the empty game")
+    fields = certificate.get("valores")
+    if not isinstance(fields, dict):
+        raise ValueError("the certificate carries no values")
+    full = game.full_value
+    bounded = game.value
+    policy = game.policy_value
+    for name, expected in (
+            ("completa", full), ("acotada", bounded), ("causal", policy),
+            ("delta_ventana", full - bounded),
+            ("arrepentimiento_causal", bounded - policy)):
+        if _fraction_from_text(fields.get(name)) != expected:
+            raise ValueError(f"the certificate value {name} is not exact")
+    sequence = certificate.get("peor_secuencia")
+    if not isinstance(sequence, list) or len(sequence) != game.size:
+        raise ValueError("the worst sequence does not cover every arrival")
+    served, offline, ratio, _ = game.replay("optima", sequence)
+    if served != certificate.get("peor_servidos"):
+        raise ValueError("the worst sequence served minutes are not exact")
+    if offline != certificate.get("peor_offline"):
+        raise ValueError("the worst sequence offline minutes are not exact")
+    if ratio != bounded:
+        raise ValueError("the worst sequence does not reproduce the value")
+    if _fraction_from_text(certificate.get("peor_valor")) != bounded:
+        raise ValueError("the certificate worst value is not exact")
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# H_ELQ_16b: the bisimulation quotient, strictly coarser than the canonical.
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class BisimulationRow:
+    """One behavioural class: its representative, count, value and children."""
+
+    identifier: int
+    representative: tuple
+    value: Fraction
+    members: int
+    remaining: int
+    served: int
+    counts: tuple[int, ...]
+    children: tuple[tuple[int, str, tuple[int, ...]], ...]
+
+
+@dataclass(frozen=True)
+class BisimulationTable:
+    """H_ELQ_16b: the coarsest stable partition of a certified Bellman table."""
+
+    catalogue: tuple[int, ...]
+    profile: tuple[tuple[int, ...], ...]
+    window: int
+    step: int
+    transition: int
+    window_mode: str
+    root: tuple
+    root_class: int
+    value: Fraction
+    total_states: int
+    canonical_classes: int
+    discrepancies: int
+    rows: tuple[BisimulationRow, ...]
+    projection: tuple[tuple[tuple, int], ...]
+    bookings: tuple[tuple[int, int, int], ...] | None = None
+    order: tuple[int, ...] | None = None
+
+    @property
+    def classes(self) -> int:
+        return len(self.rows)
+
+    def as_dict(self) -> dict[str, object]:
+        compression = (Fraction(self.classes, self.total_states)
+                       if self.total_states else Fraction(0, 1))
+        canonical = (Fraction(self.canonical_classes, self.total_states)
+                     if self.total_states else Fraction(0, 1))
+        return {
+            "politica": MINIMAX_POLICY,
+            "catalogo": list(self.catalogue),
+            "perfil": [list(station) for station in self.profile],
+            "ventana": self.window,
+            "paso": self.step,
+            "transicion": self.transition,
+            "modo_ventanas": self.window_mode,
+            "raiz": _state_json(self.root),
+            "clase_raiz": int(self.root_class),
+            "valor_raiz": _json_fraction(self.value),
+            "estados_totales": int(self.total_states),
+            "clases_totales": int(self.classes),
+            "clases_canonicas": int(self.canonical_classes),
+            "discrepancias": int(self.discrepancies),
+            "compresion": _json_fraction(compression),
+            "compresion_canonica": _json_fraction(canonical),
+            "clases": [
+                {
+                    "clase": int(row.identifier),
+                    "estado": _state_json(row.representative),
+                    "valor": _json_fraction(row.value),
+                    "miembros": int(row.members),
+                    "restantes": int(row.remaining),
+                    "servidos": int(row.served),
+                    "cuentas": [int(count) for count in row.counts],
+                    "hijos": [
+                        {"duracion": int(duration), "accion": action,
+                         "clases": [int(item) for item in classes]}
+                        for duration, action, classes in row.children
+                    ],
+                }
+                for row in self.rows
+            ],
+            "proyeccion": [
+                [_state_json(state), int(identifier)]
+                for state, identifier in self.projection
+            ],
+            **({"citas": [[int(duration), int(a), int(b)]
+                          for duration, a, b in self.bookings],
+                "orden": [int(index) for index in self.order]}
+               if self.bookings is not None and self.order is not None
+               else {}),
+            "hash_scope": "canonical JSON of this object without the sha256 field",
+        }
+
+
+def _bisimulation_signature(state: tuple, catalogue: tuple[int, ...],
+                            class_of: dict[tuple, int], placements, drop,
+                            available) -> tuple:
+    """The one-step behavioural signature, with child classes already known."""
+    remaining, busy, served, counts = state
+    if remaining == 0:
+        return (0, int(served), tuple(int(count) for count in counts))
+    parts = []
+    for duration in catalogue:
+        if not available(duration):
+            continue
+        children = placements(state, duration)
+        if children:
+            parts.append((int(duration), "coloca",
+                          tuple(sorted(class_of[child]
+                                       for child in children))))
+        else:
+            parts.append((int(duration), "descarta",
+                          (class_of[drop(state, duration)],)))
+    return (int(remaining), int(served), tuple(int(count) for count in counts),
+            tuple(parts))
+
+
+def _bisimulation_partition(catalogue, profile, window: int, step: int,
+                            transition: int, window_mode: str, root: tuple,
+                            value: Fraction, values, placements, drop,
+                            available, bookings=None, order=None
+                            ) -> BisimulationTable:
+    """Coarsen a table until no two states of a level share a signature."""
+    by_remaining: dict[int, list[tuple]] = {}
+    for state in values:
+        by_remaining.setdefault(state[0], []).append(state)
+    class_of: dict[tuple, int] = {}
+    rows = []
+    next_id = 0
+    for remaining in sorted(by_remaining):
+        groups: dict[tuple, list[tuple]] = {}
+        for state in by_remaining[remaining]:
+            signature = _bisimulation_signature(
+                state, catalogue, class_of, placements, drop, available)
+            groups.setdefault(signature, []).append(state)
+        for signature in sorted(groups, key=repr):
+            members = sorted(groups[signature], key=repr)
+            member_values = {values[member] for member in members}
+            if len(member_values) != 1:
+                raise ValueError("bisimulation merges two different values")
+            identifier = next_id
+            next_id += 1
+            for member in members:
+                class_of[member] = identifier
+            representative = members[0]
+            children = ()
+            if remaining > 0:
+                children = tuple(
+                    (duration, action, tuple(classes))
+                    for duration, action, classes in signature[3])
+            rows.append(BisimulationRow(
+                identifier, representative, member_values.pop(), len(members),
+                remaining, representative[2], representative[3], children))
+    discrepancies = sum(
+        1 for state, member_value in values.items()
+        if member_value != rows[class_of[state]].value)
+    canonical = {canonical_state(state, profile) for state in values}
+    if len(rows) >= len(canonical):
+        raise ValueError(
+            "bisimulation is not strictly coarser than the canonical quotient")
+    projection = tuple(
+        (state, class_of[state]) for state in sorted(values, key=repr))
+    return BisimulationTable(
+        tuple(catalogue), tuple(tuple(station) for station in profile),
+        window, step, transition, window_mode, root, class_of[root], value,
+        len(values), len(canonical), discrepancies, tuple(rows), projection,
+        bookings, order)
+
+
+def bisimulation_from_bellman(table: BellmanTable,
+                              transition: int) -> BisimulationTable:
+    """Coarsen a certified table until no two classes share a signature.
+
+    The construction is bottom-up on ``remaining``.  Two states of the same
+    level are identified only when they have the same served minutes, the same
+    realised multiset and, for every duration, the same action and the same
+    *classes* of children.  That is the strong bisimulation of the Bellman
+    graph, so every member of a class carries the same value by induction.
+    """
+    game = _Game(table.catalogue, transition, table.profile, table.window,
+                 table.step, table.window_mode)
+    return _bisimulation_partition(
+        table.catalogue, table.profile, table.window, table.step, transition,
+        table.window_mode, table.root, table.value, dict(table.states),
+        lambda state, duration: game._placement_states(
+            state, duration, 0, game.bounds[duration]),
+        game._drop_state, lambda duration: game.bounds[duration] >= 0)
+
+
+def bisimulation_table(catalogue, transition: int, profile, window: int,
+                       step: int, bookings, order,
+                       window_mode: str = "ajustada",
+                       protect: bool = False) -> BisimulationTable:
+    """The H_ELQ_16b quotient of the same table the migration policy uses."""
+    _, table = minimo_peor_caso_migracion_tabla(
+        catalogue, transition, profile, window, step, bookings, order,
+        window_mode, protect)
+    return bisimulation_from_bellman(table, transition)
+
+
+def bisimulation_from_bounded(certificate: BoundedWindowCertificate
+                              ) -> BisimulationTable:
+    """The H_ELQ_16b quotient on a game whose windows depend on position.
+
+    The same bottom-up signature is used, but the children are the ones the
+    tight window actually allows and the root is the bound game's root.  The
+    canonical quotient of :func:`canonical_state` ignores the windows, so it
+    remains an upper bound on the number of bisimulation classes.
+    """
+    game = _BoundedGame(
+        certificate.catalogue, certificate.transition, certificate.profile,
+        certificate.window, certificate.step, certificate.window_mode,
+        certificate.bookings, certificate.order)
+    return _bisimulation_partition(
+        certificate.catalogue, certificate.profile, certificate.window,
+        certificate.step, certificate.transition, certificate.window_mode,
+        certificate.root, certificate.bounded_value,
+        dict(certificate.states), game.placements, game.drop,
+        lambda duration: game.game.bounds[duration] >= 0,
+        certificate.bookings, certificate.order)
+
+
+def verify_bisimulation_certificate(certificate: dict, catalogue,
+                                    transition: int, profile, window: int,
+                                    step: int, window_mode: str) -> int:
+    """Check a bisimulation certificate in ``O(|S/~_bisim| |A|)``.
+
+    The reader visits one representative per class.  It recomputes the local
+    Bellman equation on the quotient, maps every child through the declared
+    projection, and requires the class's signature to be unique.  The full
+    state-to-class projection is parsed but not re-solved: the builder refuses
+    to merge two values, and the certificate must report zero discrepancies.
+    """
+    known, checked = _certificate_header(
+        certificate, catalogue, transition, profile, window, step,
+        window_mode, "bisimulation")
+    rows = certificate.get("clases")
+    if not isinstance(rows, list) or not rows:
+        raise ValueError("the certificate carries no classes")
+    values: dict[int, Fraction] = {}
+    members: dict[int, int] = {}
+    representatives: dict[int, tuple] = {}
+    declared: dict[int, tuple] = {}
+    signatures: dict[tuple, int] = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            raise ValueError("a class is an object")
+        identifier = row.get("clase")
+        if (not isinstance(identifier, int) or isinstance(identifier, bool)
+                or identifier < 0 or identifier in values):
+            raise ValueError("a class identifier is invalid or repeated")
+        state = _state_from_json(row.get("estado"))
+        if state[0] < 0 or len(state[3]) != len(known):
+            raise ValueError("a class is outside the announced model")
+        value = _fraction_from_text(row.get("valor"))
+        count = row.get("miembros")
+        if (not isinstance(count, int) or isinstance(count, bool)
+                or count < 1):
+            raise ValueError("a class has a positive integer size")
+        if row.get("restantes") != state[0] or row.get("servidos") != state[2]:
+            raise ValueError("a class header is not its representative's")
+        if list(row.get("cuentas", ())) != list(state[3]):
+            raise ValueError("a class counts are not its representative's")
+        children = []
+        raw = row.get("hijos")
+        if not isinstance(raw, list):
+            raise ValueError("a class carries no children")
+        for item in raw:
+            if not isinstance(item, dict):
+                raise ValueError("a child is an object")
+            duration = item.get("duracion")
+            action = item.get("accion")
+            classes = item.get("clases")
+            if (not isinstance(duration, int) or isinstance(duration, bool)
+                    or duration not in known):
+                raise ValueError("a child duration is outside the catalogue")
+            if action not in ("coloca", "descarta"):
+                raise ValueError("a child action is unknown")
+            if not isinstance(classes, list) or any(
+                    not isinstance(item, int) or isinstance(item, bool)
+                    for item in classes):
+                raise ValueError("a child class list is invalid")
+            children.append((duration, action, tuple(classes)))
+        values[identifier] = value
+        members[identifier] = count
+        representatives[identifier] = state
+        declared[identifier] = tuple(children)
+    if sorted(values) != list(range(len(values))):
+        raise ValueError("the class identifiers are not contiguous")
+    total = certificate.get("estados_totales")
+    classes = certificate.get("clases_totales")
+    canonical = certificate.get("clases_canonicas")
+    if (not isinstance(total, int) or isinstance(total, bool) or total < 1
+            or not isinstance(classes, int) or isinstance(classes, bool)
+            or classes != len(values) or sum(members.values()) != total):
+        raise ValueError("the compression counts are not consistent")
+    if (not isinstance(canonical, int) or isinstance(canonical, bool)
+            or canonical < 1 or not classes < canonical <= total):
+        raise ValueError("bisimulation is not strictly coarser than canonical")
+    if certificate.get("discrepancias") != 0:
+        raise ValueError("the certificate reports a discrepancy")
+    if _fraction_from_text(certificate.get("compresion")) != Fraction(
+            classes, total):
+        raise ValueError("the compression fraction is not the class ratio")
+    if _fraction_from_text(certificate.get("compresion_canonica")) != Fraction(
+            canonical, total):
+        raise ValueError("the canonical fraction is not the class ratio")
+    for identifier in values:
+        for duration, action, child_ids in declared[identifier]:
+            if any(item not in values for item in child_ids):
+                raise ValueError("a child class is outside the quotient")
+            if action == "descarta" and len(child_ids) != 1:
+                raise ValueError("a drop names exactly one class")
+    root = _state_from_json(certificate.get("raiz"))
+    root_class = certificate.get("clase_raiz")
+    if root_class not in values or _fraction_from_text(
+            certificate.get("valor_raiz")) != values[root_class]:
+        raise ValueError("the root class or its value is not exact")
+    projection = certificate.get("proyeccion")
+    if not isinstance(projection, list) or len(projection) != total:
+        raise ValueError("the projection does not cover every state")
+    projected: dict[tuple, int] = {}
+    counts: dict[int, int] = {}
+    for item in projection:
+        if not isinstance(item, list) or len(item) != 2:
+            raise ValueError("a projection row is [state, class]")
+        state = _state_from_json(item[0])
+        identifier = item[1]
+        if state in projected:
+            raise ValueError("the projection repeats a state")
+        if identifier not in values:
+            raise ValueError("the projection points outside the quotient")
+        projected[state] = identifier
+        counts[identifier] = counts.get(identifier, 0) + 1
+    if counts != members:
+        raise ValueError("the class sizes do not match the projection")
+    if projected.get(root) != root_class:
+        raise ValueError("the root is not projected to the root class")
+    for identifier, state in representatives.items():
+        if projected.get(state) != identifier:
+            raise ValueError("a representative is not projected to its class")
+    bookings = certificate.get("citas")
+    order = certificate.get("orden")
+    if bookings is not None or order is not None:
+        if not isinstance(bookings, list) or not isinstance(order, list):
+            raise ValueError("a bounded quotient declares its bookings")
+        parsed = []
+        for item in bookings:
+            if not isinstance(item, list) or len(item) != 3 or any(
+                    not isinstance(field, int) or isinstance(field, bool)
+                    for field in item):
+                raise ValueError("a bounded booking is [duration, a, b]")
+            parsed.append(tuple(item))
+        model = _BoundedGame(known, transition, checked[0], window, step,
+                             window_mode, parsed, order)
+        if _state_from_json(root) != model.root:
+            raise ValueError("the bounded root is not the model's")
+        placements = model.placements
+        dropped = model.drop
+        offline = model.game.offline
+        available = lambda duration: model.game.bounds[duration] >= 0
+    else:
+        game = _Game(known, transition, checked[0], window, step,
+                     window_mode)
+        placements = lambda state, duration: game._placement_states(
+            state, duration, 0, game.bounds[duration])
+        dropped = game._drop_state
+        offline = game.offline
+        available = lambda duration: game.bounds[duration] >= 0
+    for identifier in values:
+        state = representatives[identifier]
+        remaining, busy, served, counts_state = state
+        if remaining == 0:
+            denominator = offline(counts_state)
+            expected = (Fraction(served, denominator) if denominator
+                        else Fraction(1, 1))
+            if values[identifier] != expected:
+                raise ValueError("a terminal class is not the offline optimum")
+            continue
+        signature = (int(remaining), int(served),
+                     tuple(int(count) for count in counts_state),
+                     declared[identifier])
+        if signature in signatures:
+            raise ValueError("two classes share a behavioural signature")
+        signatures[signature] = identifier
+        worst = None
+        for duration in known:
+            if not available(duration):
+                continue
+            children = placements(state, duration)
+            if children:
+                identifiers = tuple(sorted(projected[child]
+                                           for child in children))
+                value = max(values[item] for item in identifiers)
+            else:
+                identifiers = (projected[dropped(state, duration)],)
+                value = values[identifiers[0]]
+            expected_action = "coloca" if children else "descarta"
+            match = [item for item in declared[identifier]
+                     if item[0] == duration]
+            if not match or match[0][1:] != (expected_action, identifiers):
+                raise ValueError("a class child does not match the model")
+            if worst is None or value < worst:
+                worst = value
+        expected = Fraction(1, 1) if worst is None else worst
+        if values[identifier] != expected:
+            raise ValueError("a class does not satisfy the Bellman equation")
+    return 0
+
+
+@dataclass(frozen=True)
+class CausalRung:
+    """One size of the H_ELQ_16c ladder: ``V^{pi*} = V*_[a,b]`` and the gap."""
+
+    size: int
+    bookings: tuple[tuple[int, int, int], ...]
+    order: tuple[int, ...]
+    value: Fraction
+    optimal_sequence: tuple[int, ...]
+    optimal_served: int
+    optimal_offline: int
+    optimal_ratio: Fraction
+    migration_sequence: tuple[int, ...]
+    migration_served: int
+    migration_offline: int
+    migration_value: Fraction
+    gap: Fraction
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "citas": int(self.size),
+            "ventanas": [[int(a), int(b)]
+                         for _, a, b in self.bookings],
+            "valor_optimo": _json_fraction(self.value),
+            "secuencia_optima": [int(duration)
+                                 for duration in self.optimal_sequence],
+            "servidos_optimo": int(self.optimal_served),
+            "offline_optimo": int(self.optimal_offline),
+            "ratio_optimo": _json_fraction(self.optimal_ratio),
+            "secuencia_migracion": [int(duration)
+                                    for duration in self.migration_sequence],
+            "servidos_migracion": int(self.migration_served),
+            "offline_migracion": int(self.migration_offline),
+            "valor_migracion": _json_fraction(self.migration_value),
+            "brecha": _json_fraction(self.gap),
+            "identidades": {
+                "optima_alcanza": self.optimal_ratio == self.value,
+                "brecha_positiva": self.gap > 0,
+            },
+        }
+
+
+@dataclass(frozen=True)
+class CausalLadder:
+    """H_ELQ_16c: the three sizes that pin the optimal causal policy."""
+
+    catalogue: tuple[int, ...]
+    profile: tuple[tuple[int, ...], ...]
+    window: int
+    step: int
+    transition: int
+    window_mode: str
+    rungs: tuple[CausalRung, ...]
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "politica": MINIMAX_POLICY,
+            "catalogo": list(self.catalogue),
+            "perfil": [list(station) for station in self.profile],
+            "ventana": self.window,
+            "paso": self.step,
+            "transicion": self.transition,
+            "modo_ventanas": self.window_mode,
+            "escalera": [rung.as_dict() for rung in self.rungs],
+            "identidades": {
+                "citas": [rung.size for rung in self.rungs],
+                "todas_alcanzan": all(
+                    rung.optimal_ratio == rung.value for rung in self.rungs),
+                "todas_mejoran": all(rung.gap > 0 for rung in self.rungs),
+            },
+            "hash_scope": "canonical JSON of this object without the sha256 field",
+        }
+
+
+def _migration_argmin(game: _BoundedGame, windows, catalogue
+                      ) -> tuple[Fraction, tuple[int, ...]]:
+    """The adversarial sequence the migration rule likes least, exhaustively."""
+    best = None
+    best_sequence = None
+    for sequence in product(catalogue, repeat=len(windows)):
+        if any(game.game.bounds[duration] < 0 for duration in sequence):
+            continue
+        trips = tuple((duration, a, b) for duration, (a, b) in
+                      zip(sequence, windows))
+        try:
+            schedule = minimo_peor_caso_migracion(
+                catalogue, game.transition, game.profile, game.window,
+                game.step, trips, tuple(range(len(windows))),
+                game.window_mode, True)
+        except ValueError:
+            continue
+        counts = tuple(sequence.count(duration) for duration in catalogue)
+        offline = game.game.offline(counts)
+        value = (Fraction(schedule.minutes, offline) if offline
+                 else Fraction(1, 1))
+        if best is None or (value, sequence) < (best, best_sequence):
+            best = value
+            best_sequence = sequence
+    if best is None:
+        raise ValueError("the migration rule has no adversarial sequence")
+    return best, best_sequence
+
+
+def optimal_causal_ladder(catalogue=(30, 45, 60, 90), transition: int = 10,
+                          profile=((30, 45), (30, 60, 90)),
+                          window: int = 180, step: int = 30) -> CausalLadder:
+    """The 3/4/5 ladder of H_ELQ_16c on the fixed tight-window witness.
+
+    The windows are ``(10,60), (20,50), (0,40)`` and then the first two again,
+    so the three sizes share the same front.  ``pi*_Bellman`` attains ``V*`` in
+    every rung; the migration rule loses against it on the recorded sequence.
+    """
+    known, checked = _checked(catalogue, transition, (profile,))
+    _check_window(window)
+    _check_positive(step, "step")
+    rungs = []
+    for size in (3, 4, 5):
+        windows = H_ELQ_16_CAUSAL_WINDOWS[:size]
+        bookings = tuple((known[0], a, b) for a, b in windows)
+        order = tuple(range(size))
+        game = _BoundedGame(known, transition, checked[0], window, step,
+                            "holgada", bookings, order)
+        value = game.value
+        sequence, _ = game.worst_sequence("optima")
+        served, offline, ratio, _ = game.replay("optima", sequence)
+        if ratio != value:
+            raise ValueError("the optimal policy does not attain the value")
+        migration_value, migration_sequence = _migration_argmin(
+            game, windows, known)
+        if migration_sequence != H_ELQ_16_MIGRATION_SEQUENCES[size]:
+            raise ValueError("the recorded migration witness moved")
+        trips = tuple((duration, a, b)
+                      for duration, (a, b) in zip(migration_sequence, windows))
+        schedule = minimo_peor_caso_migracion(
+            known, transition, checked[0], window, step, trips, order,
+            "holgada", True)
+        counts = tuple(migration_sequence.count(duration)
+                       for duration in known)
+        migration_offline = game.game.offline(counts)
+        migration_value = (Fraction(schedule.minutes, migration_offline)
+                           if migration_offline else Fraction(1, 1))
+        rungs.append(CausalRung(
+            size, bookings, order, value, sequence, served, offline, ratio,
+            migration_sequence, schedule.minutes, migration_offline,
+            migration_value, value - migration_value))
+    return CausalLadder(known, checked[0], window, step, transition,
+                        "holgada", tuple(rungs))

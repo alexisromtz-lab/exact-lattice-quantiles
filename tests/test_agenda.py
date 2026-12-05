@@ -64,6 +64,9 @@ from exact_lattice_quantiles.minimax import (H_ELQ_11_GAP, H_ELQ_11_VALUE,
                                              H_ELQ_12_C_STAR,
                                              H_ELQ_12_FIRST_BREAK,
                                              H_ELQ_8_FLOOR, MINIMAX_POLICY,
+                                             bisimulation_from_bounded,
+                                             bisimulation_table,
+                                             bounded_window_certificate,
                                              canonical_state,
                                              migration_cost_curve,
                                              migration_cost_value,
@@ -72,9 +75,12 @@ from exact_lattice_quantiles.minimax import (H_ELQ_11_GAP, H_ELQ_11_VALUE,
                                              minimax_value, minimo_peor_caso,
                                              minimo_peor_caso_migracion,
                                              minimo_peor_caso_migracion_tabla,
+                                             optimal_causal_ladder,
                                              prescient_gap, prescient_orbit,
                                              quotient_table,
                                              verify_bellman_certificate,
+                                             verify_bisimulation_certificate,
+                                             verify_bounded_window_certificate,
                                              verify_quotient_certificate,
                                              wait_floor, wait_witness)
 
@@ -2177,6 +2183,300 @@ class QuotientTest(unittest.TestCase):
         same = (2, (((0, 40),), ()), 30, (0, 1))
         self.assertEqual(canonical_state(state, self.profile),
                          canonical_state(same, self.profile))
+
+
+class BoundedWindowTest(unittest.TestCase):
+    """H_ELQ_16a: the tight window costs 7/17 and the causal policy pays 0."""
+
+    profile = ((30, 45), (30, 60, 90))
+    trips = ((30, 10, 60), (45, 20, 50), (60, 0, 40))
+    order = (0, 1, 2)
+
+    def certificate(self):
+        return bounded_window_certificate(
+            CATALOGUE, TRANSITION, self.profile, 180, 30, self.trips,
+            self.order, "holgada")
+
+    def test_the_chain_is_exact_and_the_partition_has_no_residue(self) -> None:
+        table = self.certificate()
+        self.assertEqual(table.full_value, Fraction(14, 17))
+        self.assertEqual(table.bounded_value, Fraction(7, 17))
+        self.assertEqual(table.policy_value, Fraction(7, 17))
+        self.assertEqual(table.delta_window, Fraction(7, 17))
+        self.assertEqual(table.causal_regret, Fraction(0))
+        self.assertEqual(table.delta_window + table.causal_regret,
+                         table.full_value - table.policy_value)
+        self.assertEqual(len(table.states), 496)
+        self.assertEqual(table.worst_sequence, (60, 60, 90))
+        self.assertEqual((table.worst_served, table.worst_offline,
+                          table.worst_value), (70, 170, Fraction(7, 17)))
+        self.assertEqual(verify_bounded_window_certificate(
+            table.as_dict(), CATALOGUE, TRANSITION, self.profile, 180, 30,
+            "holgada"), 0)
+
+    def test_the_full_window_has_zero_delta(self) -> None:
+        bounds = {duration: 180 - duration - TRANSITION
+                  for duration in CATALOGUE}
+        trips = tuple((duration, 0, bounds[duration])
+                      for duration in (30, 45, 60))
+        table = bounded_window_certificate(
+            CATALOGUE, TRANSITION, self.profile, 180, 30, trips, (0, 1, 2),
+            "holgada")
+        self.assertEqual(table.delta_window, Fraction(0))
+        self.assertEqual(table.bounded_value, table.full_value)
+        self.assertEqual(table.policy_value, table.full_value)
+        self.assertEqual(table.causal_regret, Fraction(0))
+
+    def test_one_tampered_value_or_bound_is_refused(self) -> None:
+        certificate = self.certificate().as_dict()
+        for mutate in (
+                lambda row: row["valores"].__setitem__("acotada", "8/17"),
+                lambda row: row["ventanas_por_posicion"][0].__setitem__(0, 1),
+                lambda row: row["estados"][18].__setitem__("valor", "1/1")):
+            tampered = json.loads(json.dumps(certificate))
+            mutate(tampered)
+            with self.assertRaises(ValueError):
+                verify_bounded_window_certificate(
+                    tampered, CATALOGUE, TRANSITION, self.profile, 180, 30,
+                    "holgada")
+
+    def test_the_package_adds_the_certificate_only_on_request(self) -> None:
+        trips = ((30, 0, 50), (45, 0, 35), (60, 0, 60))
+        plain = hetero_package(
+            CATALOGUE, TRANSITION, self.profile, 180, trips, "demo",
+            order=(0, 1, 2), policy="migracion_minimo_peor_caso",
+            certificate=True)
+        self.assertNotIn("CERTIFICADO_BELLMAN_VENTANA.json", plain)
+        extended = hetero_package(
+            CATALOGUE, TRANSITION, self.profile, 180, trips, "demo",
+            order=(0, 1, 2), policy="migracion_minimo_peor_caso",
+            certificate=True, window_certificate=True)
+        self.assertIn("CERTIFICADO_BELLMAN_VENTANA.json", extended)
+        self.assertIn("verificar_ventana_autonomo.py", extended)
+        self.assertEqual(plain["recibo_heterogeneo.json"],
+                         extended["recibo_heterogeneo.json"])
+        self.assertEqual(plain["verificar_heterogeneo_autonomo.py"],
+                         extended["verificar_heterogeneo_autonomo.py"])
+        self.assertIn("Ventana acotada (H_ELQ_16a)",
+                      extended["HOJA_HETEROGENEA.md"])
+        with self.assertRaises(ValueError):
+            hetero_package(
+                CATALOGUE, TRANSITION, self.profile, 180, trips, "demo",
+                order=(0, 1, 2), policy="migracion_minimo_peor_caso",
+                certificate=False, window_certificate=True)
+
+    def test_the_standalone_verifier_under_python_39(self) -> None:
+        trips = ((30, 0, 50), (45, 0, 35), (60, 0, 60))
+        files = hetero_package(
+            CATALOGUE, TRANSITION, self.profile, 180, trips, "demo",
+            order=(0, 1, 2), policy="migracion_minimo_peor_caso",
+            certificate=True, window_certificate=True)
+        candidates = [path for path in ("/usr/bin/python3", "python3")
+                      if Path(path).exists() or path == "python3"]
+        checked = False
+        with tempfile.TemporaryDirectory() as directory:
+            write_hetero_package(directory, files)
+            certificate = Path(directory) / "CERTIFICADO_BELLMAN_VENTANA.json"
+            verifier = Path(directory) / "verificar_ventana_autonomo.py"
+            pristine = certificate.read_bytes()
+            for python in candidates:
+                version = subprocess.run([python, "-V"],
+                                         capture_output=True, text=True)
+                text = (version.stdout + version.stderr).strip()
+                if "3.9" not in text:
+                    continue
+                checked = True
+                certificate.write_bytes(pristine)
+                accepted = subprocess.run(
+                    [python, "-B", str(verifier), str(certificate)],
+                    capture_output=True)
+                self.assertEqual(accepted.returncode, 0, accepted.stderr)
+                raw = bytearray(pristine)
+                raw[len(raw) // 2] ^= 1
+                certificate.write_bytes(bytes(raw))
+                refused = subprocess.run(
+                    [python, "-B", str(verifier), str(certificate)],
+                    capture_output=True)
+                self.assertEqual(refused.returncode, 1)
+            certificate.write_bytes(pristine)
+        if not checked:
+            self.skipTest("no Python 3.9 on this machine")
+
+
+class BisimulationTest(unittest.TestCase):
+    """H_ELQ_16b: the quotient keeps every value with strictly fewer classes."""
+
+    profile = ((30, 45), (30, 60, 90))
+
+    def test_the_three_sizes_keep_every_value(self) -> None:
+        trips = ((30, 0, 50), (45, 0, 35), (60, 0, 60))
+        cases = (
+            (trips, (0, 1, 2), 118, 70, 62, Fraction(14, 17)),
+            (tuple(sorted(trips + ((30, 0, 50),))), (0, 2, 3, 1),
+             358, 204, 165, Fraction(27, 38)),
+            (tuple(sorted(trips + ((30, 0, 50), (60, 0, 60)))),
+             (0, 2, 3, 1, 4), 912, 525, 380, Fraction(3, 5)),
+        )
+        for rows, order, total, canonical, classes, value in cases:
+            table = bisimulation_table(
+                CATALOGUE, TRANSITION, self.profile, 180, 30, rows, order,
+                "holgada", True)
+            certificate = table.as_dict()
+            self.assertEqual(certificate["estados_totales"], total)
+            self.assertEqual(certificate["clases_canonicas"], canonical)
+            self.assertEqual(certificate["clases_totales"], classes)
+            self.assertEqual(certificate["discrepancias"], 0)
+            self.assertEqual(certificate["valor_raiz"],
+                             "%d/%d" % (value.numerator, value.denominator))
+            self.assertLess(classes, canonical)
+            self.assertLess(canonical, total)
+            self.assertEqual(sum(row["miembros"]
+                                 for row in certificate["clases"]), total)
+            self.assertEqual(verify_bisimulation_certificate(
+                certificate, CATALOGUE, TRANSITION, self.profile, 180, 30,
+                "holgada"), 0)
+
+    def test_the_bounded_window_keeps_its_value_too(self) -> None:
+        bounded = bounded_window_certificate(
+            CATALOGUE, TRANSITION, self.profile, 180, 30,
+            ((30, 10, 60), (45, 20, 50), (60, 0, 40)), (0, 1, 2), "holgada")
+        table = bisimulation_from_bounded(bounded)
+        certificate = table.as_dict()
+        self.assertEqual(certificate["estados_totales"], 496)
+        self.assertEqual(certificate["clases_canonicas"], 126)
+        self.assertEqual(certificate["clases_totales"], 100)
+        self.assertEqual(certificate["discrepancias"], 0)
+        self.assertEqual(certificate["valor_raiz"], "7/17")
+        self.assertEqual(verify_bisimulation_certificate(
+            certificate, CATALOGUE, TRANSITION, self.profile, 180, 30,
+            "holgada"), 0)
+
+    def test_one_tampered_class_or_projection_is_refused(self) -> None:
+        table = bisimulation_table(
+            CATALOGUE, TRANSITION, self.profile, 180, 30,
+            ((30, 0, 50), (45, 0, 35), (60, 0, 60)), (0, 1, 2), "holgada",
+            True)
+        certificate = table.as_dict()
+        def move_representative(row):
+            root = row["clases"][39]["estado"]
+            position = next(index for index, item in
+                            enumerate(row["proyeccion"])
+                            if item[0] == root)
+            row["proyeccion"][position][1] = (
+                row["proyeccion"][position][1] + 1) % row["clases_totales"]
+
+        for mutate in (
+                lambda row: row["clases"][39].__setitem__("valor", "1/1"),
+                lambda row: row["clases"][39]["hijos"][0].__setitem__(
+                    "accion", "descarta"),
+                move_representative):
+            tampered = json.loads(json.dumps(certificate))
+            mutate(tampered)
+            with self.assertRaises(ValueError):
+                verify_bisimulation_certificate(
+                    tampered, CATALOGUE, TRANSITION, self.profile, 180, 30,
+                    "holgada")
+
+    def test_the_package_adds_the_quotient_only_on_request(self) -> None:
+        trips = ((30, 0, 50), (45, 0, 35), (60, 0, 60))
+        plain = hetero_package(
+            CATALOGUE, TRANSITION, self.profile, 180, trips, "demo",
+            order=(0, 1, 2), policy="migracion_minimo_peor_caso",
+            certificate=True)
+        self.assertNotIn("CERTIFICADO_BISIMULACION.json", plain)
+        extended = hetero_package(
+            CATALOGUE, TRANSITION, self.profile, 180, trips, "demo",
+            order=(0, 1, 2), policy="migracion_minimo_peor_caso",
+            certificate=True, bisimulation=True)
+        self.assertIn("CERTIFICADO_BISIMULACION.json", extended)
+        self.assertIn("verificar_bisimulacion_autonomo.py", extended)
+        self.assertIn("Bisimulación (H_ELQ_16b)",
+                      extended["HOJA_HETEROGENEA.md"])
+        self.assertEqual(plain["recibo_heterogeneo.json"],
+                         extended["recibo_heterogeneo.json"])
+        with self.assertRaises(ValueError):
+            hetero_package(
+                CATALOGUE, TRANSITION, self.profile, 180, trips, "demo",
+                order=(0, 1, 2), policy="migracion_minimo_peor_caso",
+                certificate=False, bisimulation=True)
+
+    def test_the_standalone_verifier_under_python_39(self) -> None:
+        trips = ((30, 0, 50), (45, 0, 35), (60, 0, 60))
+        files = hetero_package(
+            CATALOGUE, TRANSITION, self.profile, 180, trips, "demo",
+            order=(0, 1, 2), policy="migracion_minimo_peor_caso",
+            certificate=True, bisimulation=True)
+        candidates = [path for path in ("/usr/bin/python3", "python3")
+                      if Path(path).exists() or path == "python3"]
+        checked = False
+        with tempfile.TemporaryDirectory() as directory:
+            write_hetero_package(directory, files)
+            certificate = Path(directory) / "CERTIFICADO_BISIMULACION.json"
+            verifier = Path(directory) / "verificar_bisimulacion_autonomo.py"
+            pristine = certificate.read_bytes()
+            for python in candidates:
+                version = subprocess.run([python, "-V"],
+                                         capture_output=True, text=True)
+                text = (version.stdout + version.stderr).strip()
+                if "3.9" not in text:
+                    continue
+                checked = True
+                certificate.write_bytes(pristine)
+                accepted = subprocess.run(
+                    [python, "-B", str(verifier), str(certificate)],
+                    capture_output=True)
+                self.assertEqual(accepted.returncode, 0, accepted.stderr)
+                raw = bytearray(pristine)
+                raw[len(raw) // 2] ^= 1
+                certificate.write_bytes(bytes(raw))
+                refused = subprocess.run(
+                    [python, "-B", str(verifier), str(certificate)],
+                    capture_output=True)
+                self.assertEqual(refused.returncode, 1)
+            certificate.write_bytes(pristine)
+        if not checked:
+            self.skipTest("no Python 3.9 on this machine")
+
+
+class CausalLadderTest(unittest.TestCase):
+    """H_ELQ_16c: pi*_Bellman attains V* at three, four and five bookings."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.ladder = optimal_causal_ladder()
+
+    def test_the_three_rungs_attain_the_value(self) -> None:
+        expected = (
+            (3, Fraction(7, 17), (60, 60, 90), (45, 45, 45),
+             Fraction(1, 3), Fraction(4, 51)),
+            (4, Fraction(7, 17), (60, 60, 60, 90), (45, 45, 45, 45),
+             Fraction(1, 3), Fraction(4, 51)),
+            (5, Fraction(11, 32), (30, 60, 45, 90, 45),
+             (45, 30, 60, 45, 90), Fraction(19, 64), Fraction(3, 64)),
+        )
+        for rung, (size, value, optimal, migration, migration_value,
+                   gap) in zip(self.ladder.rungs, expected):
+            self.assertEqual(rung.size, size)
+            self.assertEqual(rung.value, value)
+            self.assertEqual(rung.optimal_sequence, optimal)
+            self.assertEqual(rung.optimal_ratio, value)
+            self.assertEqual(rung.migration_sequence, migration)
+            self.assertEqual(rung.migration_value, migration_value)
+            self.assertEqual(rung.gap, gap)
+            self.assertEqual(rung.value - rung.migration_value, gap)
+            self.assertGreater(gap, 0)
+
+    def test_the_ladder_declares_its_identities(self) -> None:
+        certificate = self.ladder.as_dict()
+        self.assertEqual(certificate["identidades"]["citas"], [3, 4, 5])
+        self.assertTrue(certificate["identidades"]["todas_alcanzan"])
+        self.assertTrue(certificate["identidades"]["todas_mejoran"])
+        self.assertEqual(
+            [row["servidos_optimo"] for row in certificate["escalera"]],
+            [70, 70, 110])
+        self.assertEqual(
+            [row["servidos_migracion"] for row in certificate["escalera"]],
+            [55, 55, 95])
 
 
 class MigrationOraclePackageTest(unittest.TestCase):
