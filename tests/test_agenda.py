@@ -68,6 +68,9 @@ from exact_lattice_quantiles.minimax import (H_ELQ_11_GAP, H_ELQ_11_VALUE,
                                              bisimulation_table,
                                              bounded_window_certificate,
                                              canonical_state,
+                                             dual_certificate,
+                                             dual_minimax_certificate,
+                                             information_split,
                                              migration_cost_curve,
                                              migration_cost_value,
                                              migration_floor, migration_value,
@@ -81,6 +84,7 @@ from exact_lattice_quantiles.minimax import (H_ELQ_11_GAP, H_ELQ_11_VALUE,
                                              verify_bellman_certificate,
                                              verify_bisimulation_certificate,
                                              verify_bounded_window_certificate,
+                                             verify_dual_minimax_certificate,
                                              verify_quotient_certificate,
                                              wait_floor, wait_witness)
 
@@ -2413,6 +2417,140 @@ class BisimulationTest(unittest.TestCase):
             write_hetero_package(directory, files)
             certificate = Path(directory) / "CERTIFICADO_BISIMULACION.json"
             verifier = Path(directory) / "verificar_bisimulacion_autonomo.py"
+            pristine = certificate.read_bytes()
+            for python in candidates:
+                version = subprocess.run([python, "-V"],
+                                         capture_output=True, text=True)
+                text = (version.stdout + version.stderr).strip()
+                if "3.9" not in text:
+                    continue
+                checked = True
+                certificate.write_bytes(pristine)
+                accepted = subprocess.run(
+                    [python, "-B", str(verifier), str(certificate)],
+                    capture_output=True)
+                self.assertEqual(accepted.returncode, 0, accepted.stderr)
+                raw = bytearray(pristine)
+                raw[len(raw) // 2] ^= 1
+                certificate.write_bytes(bytes(raw))
+                refused = subprocess.run(
+                    [python, "-B", str(verifier), str(certificate)],
+                    capture_output=True)
+                self.assertEqual(refused.returncode, 1)
+            certificate.write_bytes(pristine)
+        if not checked:
+            self.skipTest("no Python 3.9 on this machine")
+
+
+class DualMinimaxTest(unittest.TestCase):
+    """H_ELQ_17: the dual chain, the information split and the fork."""
+
+    profile = ((30, 45), (30, 60, 90))
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.table = dual_minimax_certificate()
+        cls.data = cls.table.as_dict()
+
+    def test_the_dual_chain_closes_on_a_pure_saddle(self) -> None:
+        dual = self.table.dual
+        self.assertEqual(dual.pure, Fraction(14, 17))
+        self.assertEqual(dual.mixed, Fraction(14, 17))
+        self.assertEqual(dual.prescient, Fraction(1, 1))
+        self.assertEqual(dual.lower, dual.upper)
+        self.assertEqual(dual.lower, dual.pure)
+        self.assertEqual(len(dual.matrix), 4)
+        self.assertEqual(len(dual.sequences), 64)
+        self.assertEqual({len(row) for row in dual.matrix}, {64})
+        self.assertEqual(min(min(row) for row in dual.matrix),
+                         Fraction(11, 21))
+        self.assertEqual(self.data["dual"]["valores"]["puro"], "14/17")
+        self.assertTrue(self.data["dual"]["identidades"]["cadena"])
+        self.assertTrue(self.data["dual"]["identidades"]["silla"])
+        self.assertEqual(
+            len(self.data["dual"]["presciente"]["testigos"]), 64)
+
+    def test_the_information_split_covers_three_four_and_five(self) -> None:
+        rows = self.table.information.rows
+        self.assertEqual([row.size for row in rows], [3, 4, 5])
+        for row in rows:
+            self.assertEqual(row.delta_memory, 0)
+            self.assertGreaterEqual(row.delta_window, 0)
+            self.assertGreaterEqual(row.delta_decision, 0)
+            self.assertEqual(row.full_value - row.policy_value,
+                             row.delta_window + row.delta_memory
+                             + row.delta_decision)
+            self.assertTrue(row.stable)
+        self.assertEqual(rows[0].full_value, Fraction(14, 17))
+        self.assertEqual(rows[0].bounded_value, Fraction(7, 17))
+        self.assertEqual(rows[0].policy_value, Fraction(7, 17))
+        self.assertEqual(rows[1].delta_decision, Fraction(57, 799))
+        self.assertEqual(rows[2].delta_decision, Fraction(159, 1952))
+
+    def test_the_fork_changes_classes_before_the_value(self) -> None:
+        fork = self.table.bifurcation
+        self.assertEqual(len(fork.candidates), 211)
+        self.assertEqual(fork.lambda_classes, Fraction(1, 80))
+        self.assertEqual(fork.lambda_value, Fraction(27, 70))
+        self.assertEqual(fork.previous_lambda, Fraction(3, 8))
+        self.assertEqual(fork.previous_value, Fraction(14, 17))
+        self.assertEqual(fork.new_value, Fraction(19, 30))
+        self.assertEqual([regime.lam for regime in fork.regimes],
+                         [Fraction(0), Fraction(1, 80), Fraction(27, 70),
+                          Fraction(9, 20), Fraction(23, 35), Fraction(1)])
+        self.assertEqual([regime.classes for regime in fork.regimes],
+                         [54, 55, 72, 80, 88, 100])
+        self.assertTrue(all(regime.discrepancies == 0
+                            for regime in fork.regimes))
+        self.assertEqual(self.data["bifurcacion"]["candidatos"], 211)
+        self.assertTrue(
+            self.data["bifurcacion"]["identidades"]["sin_discrepancias"])
+
+    def test_the_verifier_accepts_and_refuses(self) -> None:
+        arguments = (CATALOGUE, TRANSITION, self.profile, 180, 30, "holgada")
+        self.assertEqual(verify_dual_minimax_certificate(
+            self.data, *arguments), 0)
+        tampered = json.loads(json.dumps(self.data))
+        tampered["bifurcacion"]["regimenes"][1]["clases"] += 1
+        with self.assertRaises(ValueError):
+            verify_dual_minimax_certificate(tampered, *arguments)
+
+    def test_the_package_adds_the_dual_only_on_request(self) -> None:
+        trips = ((30, 10, 60), (45, 20, 50), (60, 0, 40))
+        plain = hetero_package(
+            CATALOGUE, TRANSITION, self.profile, 180, trips, "demo",
+            order=(0, 1, 2), policy="migracion_minimo_peor_caso",
+            certificate=True)
+        self.assertNotIn("CERTIFICADO_DUAL_MINIMAX.json", plain)
+        extended = hetero_package(
+            CATALOGUE, TRANSITION, self.profile, 180, trips, "demo",
+            order=(0, 1, 2), policy="migracion_minimo_peor_caso",
+            certificate=True, dual_minimax=True)
+        self.assertIn("CERTIFICADO_DUAL_MINIMAX.json", extended)
+        self.assertIn("verificar_dual_minimax_autonomo.py", extended)
+        self.assertIn("Dual, informacion y bifurcacion (H_ELQ_17)",
+                      extended["HOJA_HETEROGENEA.md"])
+        self.assertEqual(plain["recibo_heterogeneo.json"],
+                         extended["recibo_heterogeneo.json"])
+        with self.assertRaises(ValueError):
+            hetero_package(
+                CATALOGUE, TRANSITION, self.profile, 180, trips, "demo",
+                order=(0, 1, 2), policy="migracion_minimo_peor_caso",
+                certificate=False, dual_minimax=True)
+
+    def test_the_standalone_verifier_under_python_39(self) -> None:
+        trips = ((30, 10, 60), (45, 20, 50), (60, 0, 40))
+        files = hetero_package(
+            CATALOGUE, TRANSITION, self.profile, 180, trips, "demo",
+            order=(0, 1, 2), policy="migracion_minimo_peor_caso",
+            certificate=True, dual_minimax=True)
+        candidates = [path for path in ("/usr/bin/python3", "python3")
+                      if Path(path).exists() or path == "python3"]
+        checked = False
+        with tempfile.TemporaryDirectory() as directory:
+            write_hetero_package(directory, files)
+            certificate = Path(directory) / "CERTIFICADO_DUAL_MINIMAX.json"
+            verifier = Path(directory) / "verificar_dual_minimax_autonomo.py"
             pristine = certificate.read_bytes()
             for python in candidates:
                 version = subprocess.run([python, "-V"],

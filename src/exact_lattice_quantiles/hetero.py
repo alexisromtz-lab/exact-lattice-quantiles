@@ -3863,6 +3863,41 @@ def _bisimulation_sheet_lines(table) -> list[str]:
     ]
 
 
+def _dual_minimax_sheet_lines(table) -> list[str]:
+    """The H_ELQ_17 block of the sheet, from the certificate itself."""
+    rows = table.information.rows
+    split = "; ".join(
+        "n=%d: ventana %s, memoria %s, decision %s"
+        % (row.size, _fraction_text(row.delta_window),
+           _fraction_text(row.delta_memory), _fraction_text(row.delta_decision))
+        for row in rows)
+    fork = table.bifurcation
+    return [
+        "",
+        "## Dual, informacion y bifurcacion (H_ELQ_17)",
+        "",
+        "- V* puro: " + _fraction_text(table.dual.pure)
+        + "; V* mixto: " + _fraction_text(table.dual.mixed)
+        + "; V* presciente: " + _fraction_text(table.dual.prescient) + ".",
+        "- Cota inferior " + _fraction_text(table.dual.lower)
+        + " = cota superior " + _fraction_text(table.dual.upper)
+        + " en la matriz " + str(len(table.dual.matrix)) + "x"
+        + str(len(table.dual.sequences)) + " de reglas locales.",
+        "- Descomposicion V*_[0,B] - V^pi_[a,b] = ventana + memoria + "
+        "decision: " + split + ".",
+        "- Phi canonico estable en las citas 3/4/5: memoria "
+        + ", ".join(_fraction_text(row.delta_memory) for row in rows)
+        + " (teorema del cociente).",
+        "- Bifurcacion: " + str(len(fork.candidates)) + " candidatos; clases "
+        "cambian en lambda = " + _fraction_text(fork.lambda_classes)
+        + "; valor cambia en lambda = " + _fraction_text(fork.lambda_value)
+        + " (" + _fraction_text(fork.previous_value) + " -> "
+        + _fraction_text(fork.new_value) + ").",
+        "- `python3 verificar_dual_minimax_autonomo.py "
+        "CERTIFICADO_DUAL_MINIMAX.json` → RC 0.",
+    ]
+
+
 def _seal(payload: dict[str, object]) -> str:
     """The canonical JSON of a certificate with its own sha256, plus newline."""
     sealed = dict(payload)
@@ -3880,7 +3915,8 @@ def hetero_package(catalogue: tuple[int, ...] | list[int], transition: int,
                    certificate: bool = False,
                    orbit: bool = False,
                    window_certificate: bool = False,
-                   bisimulation: bool = False) -> dict[str, str]:
+                   bisimulation: bool = False,
+                   dual_minimax: bool = False) -> dict[str, str]:
     """The deterministic artifacts of the heterogeneous diagnostic.
 
     The package carries the arrival simulation and the four-term loss cascade;
@@ -3895,12 +3931,17 @@ def hetero_package(catalogue: tuple[int, ...] | list[int], transition: int,
     ``window_certificate`` it adds the H_ELQ_16a bounded-window table and its
     causal regret; with ``bisimulation`` it adds the H_ELQ_16b quotient of the
     migration table.  Both also imply ``certificate`` and each brings its own
-    standalone verifier.
+    standalone verifier.  With ``dual_minimax`` it adds the H_ELQ_17 dual
+    chain, the information split and the parametric fork, again implied by
+    ``certificate`` and with its own standalone verifier.
     """
     if orbit and not certificate:
         raise ValueError("the orbit certificate needs the Bellman certificate")
     if (window_certificate or bisimulation) and not certificate:
         raise ValueError("the window certificate needs the Bellman certificate")
+    if dual_minimax and not certificate:
+        raise ValueError("the dual minimax certificate needs the Bellman "
+                         "certificate")
     if certificate and policy not in MIGRATION_POLICIES:
         raise ValueError("the Bellman certificate needs a migration policy")
     text = hetero_receipt_text(catalogue, transition, catalogues, window,
@@ -3968,6 +4009,19 @@ def hetero_package(catalogue: tuple[int, ...] | list[int], transition: int,
             files["verificar_bisimulacion_autonomo.py"] = (
                 _BISIMULATION_VERIFIER_TEXT)
             sheet.extend(_bisimulation_sheet_lines(quotient))
+        files["HOJA_HETEROGENEA.md"] = "\n".join(sheet) + "\n"
+    if dual_minimax:
+        from .minimax import dual_minimax_certificate
+
+        known = _durations(catalogue)
+        stations = station_catalogues(known, catalogues)
+        dual_table = dual_minimax_certificate(
+            known, transition, stations, window, 30, "holgada")
+        files["CERTIFICADO_DUAL_MINIMAX.json"] = _seal(dual_table.as_dict())
+        files["verificar_dual_minimax_autonomo.py"] = (
+            _DUAL_MINIMAX_VERIFIER_TEXT)
+        sheet = [files["HOJA_HETEROGENEA.md"].rstrip("\n")]
+        sheet.extend(_dual_minimax_sheet_lines(dual_table))
         files["HOJA_HETEROGENEA.md"] = "\n".join(sheet) + "\n"
     return files
 
@@ -6654,3 +6708,891 @@ def capacity_oracle_package(catalogue: tuple[int, ...] | list[int],
         "verificar_capacidad_autonomo.py": capacity_oracle_verifier_text(policy),
         "HOJA_DIAGNOSTICO.md": capacity_oracle_sheet(payload),
     }
+
+
+_DUAL_MINIMAX_VERIFIER_TEXT = r'''#!/usr/bin/env python3
+"""Verificador autonomo del dual minimax H_ELQ_17.
+
+Uso: python3 verificar_dual_minimax_autonomo.py CERTIFICADO_DUAL_MINIMAX.json
+Sale 0 si la matriz local, la cadena, la descomposicion de informacion y la
+bifurcacion parametrica se reconstruyen exactamente, y si el sha256 coincide;
+1 si no.  No importa el paquete: recalcula el modelo desde el encabezado.
+"""
+import json
+import sys
+from fractions import Fraction
+from hashlib import sha256
+from itertools import combinations, permutations, product
+
+
+def canon(value):
+    return json.dumps(value, sort_keys=True, separators=(",", ":"),
+                      ensure_ascii=True)
+
+
+def integer(raw, name):
+    if not isinstance(raw, int) or isinstance(raw, bool):
+        raise ValueError(name + " no es entero")
+    return raw
+
+
+def fraction_value(raw, name):
+    if not isinstance(raw, str) or raw.count("/") != 1:
+        raise ValueError(name + " no es n/d")
+    num, den = raw.split("/")
+    if (not num.lstrip("-").isdigit() or not den.isdigit()
+            or int(den) <= 0):
+        raise ValueError(name + " no es n/d con d > 0")
+    value = Fraction(int(num), int(den))
+    if "%d/%d" % (value.numerator, value.denominator) != raw:
+        raise ValueError(name + " no esta en terminos minimos")
+    return value
+
+
+def state_value(raw):
+    if not isinstance(raw, list) or len(raw) != 4:
+        raise ValueError("un estado no es [restantes, ocupado, servidos, cuentas]")
+    remaining, busy, served, counts = raw
+    if (not isinstance(remaining, int) or isinstance(remaining, bool)
+            or not isinstance(served, int) or isinstance(served, bool)):
+        raise ValueError("restantes y servidos deben ser enteros")
+    spans = []
+    for station in busy:
+        local = []
+        for span in station:
+            if not isinstance(span, list) or len(span) != 2:
+                raise ValueError("un tramo ocupado no es [inicio, fin]")
+            start, end = span
+            if (not isinstance(start, int) or isinstance(start, bool)
+                    or not isinstance(end, int) or isinstance(end, bool)
+                    or start < 0 or end <= start):
+                raise ValueError("un tramo ocupado es invalido")
+            local.append((start, end))
+        if tuple(sorted(local)) != tuple(local) or len(set(local)) != len(local):
+            raise ValueError("los tramos de una estacion no estan ordenados")
+        spans.append(tuple(local))
+    counts = tuple(counts)
+    if any(not isinstance(c, int) or isinstance(c, bool) or c < 0
+           for c in counts):
+        raise ValueError("las cuentas deben ser enteros no negativos")
+    return (remaining, tuple(spans), served, counts)
+
+
+def header(cert):
+    if not isinstance(cert, dict):
+        raise ValueError("el certificado no es un objeto")
+    if cert.get("politica") != "minimo_peor_caso":
+        raise ValueError("el certificado no es del juego minimax")
+    raw = cert.get("catalogo")
+    if not isinstance(raw, list) or not raw:
+        raise ValueError("el certificado no lleva catalogo")
+    catalogue = tuple(integer(value, "catalogo") for value in raw)
+    if sorted(set(catalogue)) != list(catalogue) or min(catalogue) <= 0:
+        raise ValueError("el catalogo no es entero, positivo y ordenado")
+    raw = cert.get("perfil")
+    if not isinstance(raw, list) or not raw:
+        raise ValueError("el certificado no lleva perfil")
+    stations = []
+    for station in raw:
+        if not isinstance(station, list) or not station:
+            raise ValueError("una estacion no lleva servicios")
+        offered = tuple(sorted(set(integer(value, "estacion")
+                                   for value in station)))
+        if list(offered) != station:
+            raise ValueError("los servicios de una estacion no son ordenados")
+        stations.append(offered)
+    stations = tuple(stations)
+    capacity = integer(cert.get("ventana"), "ventana")
+    step = integer(cert.get("paso"), "paso")
+    tau = integer(cert.get("transicion"), "transicion")
+    if capacity <= 0 or step <= 0 or tau < 0:
+        raise ValueError("la ventana, el paso y la transicion no son validos")
+    if cert.get("modo_ventanas") not in ("holgada", "ajustada"):
+        raise ValueError("modo de ventanas desconocido")
+    for station in stations:
+        for duration in station:
+            if duration not in catalogue:
+                raise ValueError("una estacion ofrece fuera del catalogo")
+    return catalogue, stations, capacity, step, tau
+
+
+def wait_starts(busy, a, b, cycle, capacity):
+    if b < a or b < 0:
+        return ()
+    seeds = {a, capacity - cycle}
+    cursor = 0
+    for left, right in busy:
+        seeds.add(cursor)
+        seeds.add(left - cycle)
+        cursor = right
+    seeds.add(cursor)
+    starts = set()
+    for seed in seeds:
+        for start in (seed, max(a, min(b, seed))):
+            if start < a or start > b or start + cycle > capacity:
+                continue
+            if all(start + cycle <= left or start >= right
+                   for left, right in busy):
+                starts.add(start)
+    return tuple(sorted(starts))
+
+
+def schedule(trips, stations, capacity, tau):
+    best = (0, 0)
+    count = len(trips)
+    cycles = [duration + tau for duration, _, _ in trips]
+    for size in range(1, count + 1):
+        for chosen in combinations(range(count), size):
+            for order in permutations(chosen):
+                for assignment in product(range(len(stations)), repeat=size):
+                    ends = [0] * len(stations)
+                    total = 0
+                    jobs = 0
+                    for index, station in zip(order, assignment):
+                        duration, a, b = trips[index]
+                        if duration not in stations[station]:
+                            break
+                        start = max(a, ends[station])
+                        if start > b or start + cycles[index] > capacity:
+                            break
+                        ends[station] = start + cycles[index]
+                        total += cycles[index]
+                        jobs += 1
+                    else:
+                        if (total, jobs) > best:
+                            best = (total, jobs)
+    return best
+
+
+class Model:
+    """One bounded game, replayed without importing the library."""
+
+    def __init__(self, catalogue, stations, capacity, tau, windows):
+        self.catalogue = tuple(catalogue)
+        self.stations = tuple(tuple(station) for station in stations)
+        self.capacity = capacity
+        self.tau = tau
+        self.windows = tuple((int(a), int(b)) for a, b in windows)
+        self.size = len(self.windows)
+        self.bounds = dict((duration, capacity - duration - tau)
+                           for duration in self.catalogue)
+        self.empty = tuple(() for _ in self.stations)
+        self.zero = (0,) * len(self.catalogue)
+        self.root = (self.size, self.empty, 0, self.zero)
+        self.offline_memo = {}
+        self.memo = {}
+        self.full_memo = {}
+        self.policy_memo = {}
+
+    def offline(self, counts):
+        if counts in self.offline_memo:
+            return self.offline_memo[counts]
+        demand = []
+        for duration, count in zip(self.catalogue, counts):
+            demand.extend([duration] * count)
+        if demand:
+            packed = schedule(
+                tuple((duration, 0, self.bounds[duration])
+                      for duration in demand),
+                self.stations, self.capacity, self.tau)[0]
+        else:
+            packed = 0
+        self.offline_memo[counts] = packed
+        return packed
+
+    def plays(self, state, duration, full=False):
+        remaining, busy, minutes, counts = state
+        if full:
+            bound = self.bounds[duration]
+            if bound < 0:
+                return ()
+            a, b = 0, bound
+        else:
+            position = self.size - remaining
+            if position < 0 or position >= self.size:
+                raise ValueError("un estado queda fuera del tamano anunciado")
+            a, b = self.windows[position]
+            bound = self.bounds[duration]
+            if bound < 0:
+                return ()
+            b = min(b, bound)
+        if b < a:
+            return ()
+        cycle = duration + self.tau
+        found = []
+        for station, offered in enumerate(self.stations):
+            if duration not in offered:
+                continue
+            for start in wait_starts(busy[station], a, b, cycle,
+                                     self.capacity):
+                spans = tuple(sorted(busy[station]
+                                     + ((start, start + cycle),)))
+                next_busy = busy[:station] + (spans,) + busy[station + 1:]
+                next_counts = list(counts)
+                next_counts[self.catalogue.index(duration)] += 1
+                found.append((remaining - 1, next_busy, minutes + cycle,
+                              tuple(next_counts)))
+        return tuple(found)
+
+    def dropped(self, state, duration):
+        remaining, busy, minutes, counts = state
+        next_counts = list(counts)
+        next_counts[self.catalogue.index(duration)] += 1
+        return (remaining - 1, busy, minutes, tuple(next_counts))
+
+    def terminal(self, state):
+        packed = self.offline(state[3])
+        return Fraction(state[2], packed) if packed else Fraction(1, 1)
+
+    def value(self, state):
+        if state in self.memo:
+            return self.memo[state]
+        if state[0] == 0:
+            result = self.terminal(state)
+        else:
+            worst = None
+            for duration in self.catalogue:
+                if self.bounds[duration] < 0:
+                    continue
+                kids = self.plays(state, duration)
+                if kids:
+                    current = max(self.value(kid) for kid in kids)
+                else:
+                    current = self.value(self.dropped(state, duration))
+                if worst is None or current < worst:
+                    worst = current
+            result = Fraction(1, 1) if worst is None else worst
+        self.memo[state] = result
+        return result
+
+    def full(self, state):
+        if state in self.full_memo:
+            return self.full_memo[state]
+        if state[0] == 0:
+            result = self.terminal(state)
+        else:
+            worst = None
+            for duration in self.catalogue:
+                if self.bounds[duration] < 0:
+                    continue
+                kids = self.plays(state, duration, True)
+                if kids:
+                    current = max(self.full(kid) for kid in kids)
+                else:
+                    current = self.full(self.dropped(state, duration))
+                if worst is None or current < worst:
+                    worst = current
+            result = Fraction(1, 1) if worst is None else worst
+        self.full_memo[state] = result
+        return result
+
+    def optimal(self, state, duration):
+        kids = self.plays(state, duration)
+        if not kids:
+            return self.dropped(state, duration)
+        return max(kids, key=lambda row: (self.full(row), row[1], row[2],
+                                          row[3]))
+
+    def policy(self, state):
+        if state in self.policy_memo:
+            return self.policy_memo[state]
+        if state[0] == 0:
+            result = self.terminal(state)
+        else:
+            worst = None
+            for duration in self.catalogue:
+                if self.bounds[duration] < 0:
+                    continue
+                current = self.policy(self.optimal(state, duration))
+                if worst is None or current < worst:
+                    worst = current
+            result = Fraction(1, 1) if worst is None else worst
+        self.policy_memo[state] = result
+        return result
+
+    def closure(self):
+        seen = set()
+        stack = [self.root]
+        while stack:
+            state = stack.pop()
+            if state in seen:
+                continue
+            seen.add(state)
+            if state[0] == 0:
+                continue
+            for duration in self.catalogue:
+                if self.bounds[duration] < 0:
+                    continue
+                kids = self.plays(state, duration)
+                if kids:
+                    stack.extend(kids)
+                else:
+                    stack.append(self.dropped(state, duration))
+        return seen
+
+
+def canonical_state(state, profile):
+    remaining, busy, served, counts = state
+    if remaining == 0:
+        return (0, tuple(() for _ in profile), served, counts)
+    groups = {}
+    for index, offered in enumerate(profile):
+        groups.setdefault(tuple(offered), []).append(index)
+    canonical = list(busy)
+    for indices in groups.values():
+        if len(indices) > 1:
+            blocks = sorted(tuple(busy[index]) for index in indices)
+            for index, block in zip(indices, blocks):
+                canonical[index] = block
+    return (remaining, tuple(canonical), served, counts)
+
+
+def canonical_quotient(model, profile):
+    states = sorted(model.closure(), key=lambda state: (state[0], repr(state)))
+    class_of = dict((state, canonical_state(state, profile))
+                    for state in states)
+    members = {}
+    for state in states:
+        members.setdefault(class_of[state], []).append(state)
+    by_remaining = {}
+    for key in members:
+        by_remaining.setdefault(key[0], []).append(key)
+    values = {}
+    stable = True
+    for remaining in sorted(by_remaining):
+        for key in by_remaining[remaining]:
+            representative = members[key][0]
+            if remaining == 0:
+                values[key] = model.terminal(representative)
+                continue
+            worst = None
+            for duration in model.catalogue:
+                if model.bounds[duration] < 0:
+                    continue
+                kids = model.plays(representative, duration)
+                if kids:
+                    base = frozenset(class_of[kid] for kid in kids)
+                else:
+                    base = frozenset((class_of[model.dropped(representative,
+                                                             duration)],))
+                for member in members[key][1:]:
+                    other = model.plays(member, duration)
+                    if other:
+                        seen = frozenset(class_of[kid] for kid in other)
+                    else:
+                        seen = frozenset((class_of[model.dropped(member,
+                                                                 duration)],))
+                    if seen != base:
+                        stable = False
+                value = max(values[kid] for kid in base)
+                if worst is None or value < worst:
+                    worst = value
+            values[key] = Fraction(1, 1) if worst is None else worst
+    return (values[class_of[model.root]], len(members), len(states), stable)
+
+
+def signature(state, catalogue, class_of, model):
+    remaining, busy, served, counts = state
+    if remaining == 0:
+        return (0, int(served), tuple(int(count) for count in counts))
+    parts = []
+    for duration in catalogue:
+        if model.bounds[duration] < 0:
+            continue
+        kids = model.plays(state, duration)
+        if kids:
+            parts.append((int(duration), "coloca",
+                          tuple(sorted(class_of[kid] for kid in kids))))
+        else:
+            parts.append((int(duration), "descarta",
+                          (class_of[model.dropped(state, duration)],)))
+    return (int(remaining), int(served), tuple(int(count) for count in counts),
+            tuple(parts))
+
+
+def partition(model, profile):
+    model.value(model.root)
+    values = dict(model.memo)
+    by_remaining = {}
+    for state in values:
+        by_remaining.setdefault(state[0], []).append(state)
+    class_of = {}
+    class_value = {}
+    next_id = 0
+    for remaining in sorted(by_remaining):
+        groups = {}
+        for state in by_remaining[remaining]:
+            stamp = signature(state, model.catalogue, class_of, model)
+            groups.setdefault(stamp, []).append(state)
+        for stamp in sorted(groups, key=repr):
+            members = sorted(groups[stamp], key=repr)
+            if len({values[member] for member in members}) != 1:
+                raise ValueError("la bisimulacion mezcla dos valores")
+            for member in members:
+                class_of[member] = next_id
+            class_value[next_id] = values[members[0]]
+            next_id += 1
+    discrepancies = sum(1 for state, value in values.items()
+                        if value != class_value[class_of[state]])
+    canonical = {canonical_state(state, profile) for state in values}
+    return class_of, next_id, len(canonical), discrepancies
+
+
+def placed_span(parent, child):
+    for station, (before, after) in enumerate(zip(parent[1], child[1])):
+        extra = [span for span in after if span not in before]
+        if extra:
+            if len(extra) != 1:
+                raise ValueError("una colocacion anade un solo tramo")
+            return station, extra[0][0]
+    raise ValueError("un hijo de una colocacion anade un tramo")
+
+
+def rule_child(parent, children, rule):
+    if not children:
+        return None
+    if rule == "primero":
+        return children[0]
+    if rule == "ultimo":
+        return children[-1]
+    ranked = [(placed_span(parent, child), child) for child in children]
+    if rule == "menor_inicio":
+        return min(ranked, key=lambda row: (row[0][1], row[0][0]))[1]
+    if rule == "mayor_inicio":
+        return max(ranked, key=lambda row: (row[0][1], row[0][0]))[1]
+    raise ValueError("regla local desconocida")
+
+
+def dual_check(catalogue, stations, capacity, tau, block):
+    if not isinstance(block, dict):
+        raise ValueError("el bloque dual no es un objeto")
+    if block.get("reglas") != ["primero", "ultimo", "menor_inicio",
+                               "mayor_inicio"]:
+        raise ValueError("las reglas locales no son las anunciadas")
+    if block.get("catalogo_juego") != list(catalogue):
+        raise ValueError("el catalogo del juego no es el del modelo")
+    raw = block.get("secuencias")
+    if not isinstance(raw, list) or not raw:
+        raise ValueError("el dual no lleva secuencias")
+    sequences = []
+    for row in raw:
+        if not isinstance(row, list) or not row:
+            raise ValueError("una secuencia no es una lista")
+        duration = tuple(integer(value, "secuencia") for value in row)
+        if any(value not in catalogue for value in duration):
+            raise ValueError("una secuencia usa una duracion ajena")
+        sequences.append(duration)
+    size = len(sequences[0])
+    if len({len(row) for row in sequences}) != 1:
+        raise ValueError("las secuencias no tienen la misma longitud")
+    expected = tuple(sequence for sequence in product(catalogue, repeat=size)
+                     if all(capacity - duration - tau >= 0
+                            for duration in sequence))
+    if tuple(sequences) != expected:
+        raise ValueError("las secuencias no son el producto completo")
+    bounds = dict((duration, capacity - duration - tau)
+                  for duration in catalogue)
+    model = Model(catalogue, stations, capacity, tau,
+                  tuple((0, capacity) for _ in range(size)))
+    rules = ("primero", "ultimo", "menor_inicio", "mayor_inicio")
+    matrix = []
+    for rule in rules:
+        row = []
+        for sequence in sequences:
+            state = model.root
+            for duration in sequence:
+                kids = model.plays(state, duration)
+                child = rule_child(state, kids, rule)
+                state = (model.dropped(state, duration) if child is None
+                         else child)
+            packed = model.offline(state[3])
+            row.append(Fraction(state[2], packed) if packed
+                       else Fraction(1, 1))
+        matrix.append(tuple(row))
+    raw = block.get("matriz")
+    if not isinstance(raw, list) or len(raw) != len(rules):
+        raise ValueError("la matriz no tiene cuatro filas")
+    declared = []
+    for row in raw:
+        if not isinstance(row, list) or len(row) != len(sequences):
+            raise ValueError("una fila no cubre las secuencias")
+        declared.append(tuple(fraction_value(value, "matriz") for value in row))
+    if tuple(declared) != tuple(matrix):
+        raise ValueError("la matriz local no se reconstruye")
+    row_minima = tuple(min(row) for row in matrix)
+    pure = max(row_minima)
+    row_index = row_minima.index(pure)
+    declared_rows = block.get("filas")
+    if not isinstance(declared_rows, list) or len(declared_rows) != len(rules):
+        raise ValueError("el dual no lleva filas")
+    for index, row in enumerate(declared_rows):
+        if not isinstance(row, dict):
+            raise ValueError("una fila no es un objeto")
+        if row.get("regla") != rules[index]:
+            raise ValueError("el orden de las filas no es el anunciado")
+        if fraction_value(row.get("minimo"), "minimo") != row_minima[index]:
+            raise ValueError("un minimo de fila no es exacto")
+        worst = matrix[index].index(row_minima[index])
+        if row.get("peor_secuencia") != list(sequences[worst]):
+            raise ValueError("la peor secuencia de una fila no es exacta")
+    column_maxima = tuple(
+        max(matrix[index][column] for index in range(len(rules)))
+        for column in range(len(sequences)))
+    upper = min(column_maxima)
+    column = column_maxima.index(upper)
+    alpha = block.get("alfa")
+    beta = block.get("beta")
+    if not isinstance(alpha, list) or len(alpha) != len(rules):
+        raise ValueError("alfa no tiene cuatro pesos")
+    if not isinstance(beta, list) or len(beta) != len(sequences):
+        raise ValueError("beta no cubre las secuencias")
+    alpha = tuple(fraction_value(value, "alfa") for value in alpha)
+    beta = tuple(fraction_value(value, "beta") for value in beta)
+    if any(value < 0 for value in alpha + beta):
+        raise ValueError("una mezcla tiene pesos negativos")
+    if sum(alpha) != 1 or sum(beta) != 1:
+        raise ValueError("una mezcla no esta normalizada")
+    lower = min(sum(alpha[index] * matrix[index][column]
+                    for index in range(len(rules)))
+                for column in range(len(sequences)))
+    checked_upper = max(sum(beta[column] * matrix[index][column]
+                            for column in range(len(sequences)))
+                        for index in range(len(rules)))
+    values = block.get("valores")
+    if not isinstance(values, dict):
+        raise ValueError("el dual no lleva valores")
+    for name, expected_value in (
+            ("puro", pure), ("mixto", lower), ("presciente", Fraction(1, 1)),
+            ("cota_inferior", lower), ("cota_superior", checked_upper)):
+        if fraction_value(values.get(name), name) != expected_value:
+            raise ValueError("el valor " + name + " no es exacto")
+    if lower != upper or lower != pure:
+        raise ValueError("la matriz no tiene el punto de silla anunciado")
+    if not (pure <= lower <= 1):
+        raise ValueError("la cadena puro <= mixto <= presciente falla")
+    identities = block.get("identidades")
+    if not isinstance(identities, dict):
+        raise ValueError("el dual no lleva identidades")
+    for name, flag in (
+            ("cadena", pure <= lower <= 1),
+            ("silla", lower == upper == pure),
+            ("alfa_normalizada", sum(alpha) == 1),
+            ("beta_normalizada", sum(beta) == 1),
+            ("presciente_teorema", Fraction(1, 1) == 1)):
+        if identities.get(name) is not True or not flag:
+            raise ValueError("la identidad " + name + " no se cumple")
+    prescient = block.get("presciente")
+    if not isinstance(prescient, dict):
+        raise ValueError("el dual no lleva la cota presciente")
+    witnesses = prescient.get("testigos")
+    if not isinstance(witnesses, list) or len(witnesses) != len(sequences):
+        raise ValueError("los testigos no cubren las secuencias")
+    for sequence, witness in zip(sequences, witnesses):
+        if not isinstance(witness, dict):
+            raise ValueError("un testigo no es un objeto")
+        if witness.get("secuencia") != list(sequence):
+            raise ValueError("un testigo no es de su secuencia")
+        counts = [0] * len(catalogue)
+        for duration in sequence:
+            counts[catalogue.index(duration)] += 1
+        if witness.get("cuentas") != counts:
+            raise ValueError("las cuentas de un testigo no son exactas")
+        demand = tuple((duration, 0, bounds[duration])
+                       for duration in sequence)
+        packed = schedule(demand, stations, capacity, tau)[0]
+        if integer(witness.get("offline"), "offline") != packed:
+            raise ValueError("el offline de un testigo no es exacto")
+        plan = witness.get("plan")
+        if not isinstance(plan, list) or len(plan) != len(sequence):
+            raise ValueError("el plan de un testigo no cubre las citas")
+        ends = [0] * len(stations)
+        served = 0
+        for duration, pair in zip(sequence, plan):
+            if not isinstance(pair, list) or len(pair) != 2:
+                raise ValueError("un paso del plan no es [estacion, inicio]")
+            station = integer(pair[0], "estacion")
+            start = integer(pair[1], "inicio")
+            if station < 0 or start < 0:
+                continue
+            if station >= len(stations) or duration not in stations[station]:
+                raise ValueError("un testigo usa una estacion incompatible")
+            if start > bounds[duration]:
+                raise ValueError("un testigo empieza fuera de su ventana")
+            if start < ends[station]:
+                raise ValueError("un testigo solapa su estacion")
+            ends[station] = start + duration + tau
+            if ends[station] > capacity:
+                raise ValueError("un testigo se sale de la ventana fisica")
+            served += duration + tau
+        if integer(witness.get("servidos"), "servidos") != served:
+            raise ValueError("los minutos de un testigo no son exactos")
+        if served != packed:
+            raise ValueError("un testigo no alcanza el optimo offline")
+    return 0
+
+
+def information_check(catalogue, stations, capacity, tau, block):
+    if not isinstance(block, dict):
+        raise ValueError("el bloque de informacion no es un objeto")
+    if block.get("phi") != "canonical_state":
+        raise ValueError("la proyeccion phi no es la canonica")
+    rows = block.get("citas")
+    if not isinstance(rows, list) or [row.get("citas") for row in rows
+                                      if isinstance(row, dict)] != [3, 4, 5]:
+        raise ValueError("la descomposicion no cubre las citas 3/4/5")
+    for row in rows:
+        size = integer(row.get("citas"), "citas")
+        raw = row.get("citas_windows")
+        if not isinstance(raw, list) or len(raw) != size:
+            raise ValueError("una fila no lleva sus ventanas")
+        bookings = []
+        for item in raw:
+            if not isinstance(item, list) or len(item) != 3:
+                raise ValueError("una cita no es [duracion, a, b]")
+            duration = integer(item[0], "duracion")
+            a = integer(item[1], "a")
+            b = integer(item[2], "b")
+            if duration not in catalogue or a < 0 or b < a:
+                raise ValueError("una cita tiene ventana invalida")
+            bookings.append((duration, a, b))
+        order = row.get("orden")
+        if (not isinstance(order, list)
+                or sorted(integer(value, "orden") for value in order)
+                != list(range(size))):
+            raise ValueError("el orden de una fila no es una permutacion")
+        windows = tuple((bookings[index][1], bookings[index][2])
+                        for index in order)
+        model = Model(catalogue, stations, capacity, tau, windows)
+        full = model.full(model.root)
+        bounded = model.value(model.root)
+        policy = model.policy(model.root)
+        phi_value, classes, states, stable = canonical_quotient(model, stations)
+        if not stable:
+            raise ValueError("la proyeccion canonica no es una bisimulacion")
+        values = row.get("valores")
+        if not isinstance(values, dict):
+            raise ValueError("una fila no lleva valores")
+        for name, expected_value in (
+                ("completa", full), ("acotada", bounded),
+                ("causal", policy), ("phi", phi_value),
+                ("delta_ventana", full - bounded),
+                ("delta_memoria", bounded - phi_value),
+                ("delta_decision", phi_value - policy)):
+            if fraction_value(values.get(name), name) != expected_value:
+                raise ValueError("el valor " + name + " no es exacto")
+        if integer(row.get("estados"), "estados") != states:
+            raise ValueError("los estados de una fila no son exactos")
+        if (integer(row.get("clases_canonicas"), "clases_canonicas")
+                != classes):
+            raise ValueError("las clases canonicas de una fila no son exactas")
+        if bounded - phi_value < 0 or phi_value - policy < 0:
+            raise ValueError("la descomposicion tiene un termino negativo")
+        if full - policy != ((full - bounded) + (bounded - phi_value)
+                             + (phi_value - policy)):
+            raise ValueError("la descomposicion no particiona")
+        identities = row.get("identidades")
+        if not isinstance(identities, dict):
+            raise ValueError("una fila no lleva identidades")
+        for name, flag in (
+                ("delta_ventana_no_negativa", full - bounded >= 0),
+                ("delta_memoria_no_negativa", bounded - phi_value >= 0),
+                ("delta_decision_no_negativa", phi_value - policy >= 0),
+                ("particion", full - policy == (full - bounded)
+                 + (bounded - phi_value) + (phi_value - policy)),
+                ("descomposicion_completa", full - bounded
+                 == full - bounded),
+                ("phi_estable", stable),
+                ("memoria_cero", bounded - phi_value == 0)):
+            if identities.get(name) is not True or not flag:
+                raise ValueError("la identidad " + name + " no se cumple")
+    return 0
+
+
+def pair_windows(windows):
+    return tuple((a, b) for _, a, b in windows)
+
+
+def family_windows(trips, bounds, lam):
+    return tuple((duration, (lam * a).__floor__(),
+                  ((1 - lam) * bounds[index] + lam * b).__floor__())
+                 for index, (duration, a, b) in enumerate(trips))
+
+
+def family_candidates(trips, bounds):
+    denominators = sorted(set(
+        [a for _, a, _ in trips if a > 0]
+        + [bounds[index] - b for index, (_, _, b) in enumerate(trips)
+           if bounds[index] - b > 0]))
+    points = {Fraction(0, 1)}
+    for denominator in denominators:
+        for numerator in range(1, denominator + 1):
+            points.add(Fraction(numerator, denominator))
+    return tuple(sorted(points)), tuple(denominators)
+
+
+def bifurcation_check(catalogue, stations, capacity, tau, block):
+    if not isinstance(block, dict):
+        raise ValueError("el bloque de bifurcacion no es un objeto")
+    family = block.get("familia")
+    if not isinstance(family, dict):
+        raise ValueError("la bifurcacion no lleva familia")
+    raw = family.get("citas")
+    if not isinstance(raw, list) or not raw:
+        raise ValueError("la familia no lleva citas")
+    trips = []
+    for item in raw:
+        if not isinstance(item, list) or len(item) != 3:
+            raise ValueError("una cita de la familia no es [duracion, a, b]")
+        duration = integer(item[0], "duracion")
+        a = integer(item[1], "a")
+        b = integer(item[2], "b")
+        if duration not in catalogue or a < 0 or b < a:
+            raise ValueError("una cita de la familia es invalida")
+        trips.append((duration, a, b))
+    bounds = tuple(capacity - duration - tau for duration, _, _ in trips)
+    if family.get("cotas") != list(bounds):
+        raise ValueError("las cotas de la familia no son las fisicas")
+    if any(b > bound for (_, _, b), bound in zip(trips, bounds)):
+        raise ValueError("una cita de la familia no cabe en la ventana")
+    candidates, denominators = family_candidates(trips, bounds)
+    if block.get("denominadores") != list(denominators):
+        raise ValueError("los denominadores de la familia no son exactos")
+    if integer(block.get("candidatos"), "candidatos") != len(candidates):
+        raise ValueError("el numero de candidatos no es exacto")
+    raw = block.get("barrido")
+    if not isinstance(raw, list) or len(raw) != len(candidates):
+        raise ValueError("el barrido no cubre los candidatos")
+    sweep = []
+    for lam, item in zip(candidates, raw):
+        if not isinstance(item, dict):
+            raise ValueError("un punto del barrido no es un objeto")
+        if fraction_value(item.get("lambda"), "lambda") != lam:
+            raise ValueError("un punto del barrido no es su lambda")
+        windows = family_windows(trips, bounds, lam)
+        model = Model(catalogue, stations, capacity, tau, pair_windows(windows))
+        sweep.append(model.value(model.root))
+        if fraction_value(item.get("valor"), "valor") != sweep[-1]:
+            raise ValueError("un valor del barrido no es exacto")
+    base = sweep[0]
+    value_index = None
+    for index in range(1, len(sweep)):
+        if sweep[index] != base:
+            value_index = index
+            break
+    declared_value = block.get("lambda_valor")
+    if value_index is None or fraction_value(declared_value, "lambda_valor") \
+            != candidates[value_index]:
+        raise ValueError("lambda_valor no es el primer cambio de valor")
+    if (fraction_value(block.get("lambda_previo"), "lambda_previo")
+            != candidates[value_index - 1]):
+        raise ValueError("lambda_previo no es el candidato anterior")
+    if (fraction_value(block.get("valor_previo"), "valor_previo")
+            != sweep[value_index - 1]):
+        raise ValueError("valor_previo no es exacto")
+    if fraction_value(block.get("valor_nuevo"), "valor_nuevo") != sweep[value_index]:
+        raise ValueError("valor_nuevo no es exacto")
+    regimes = block.get("regimenes")
+    if not isinstance(regimes, list) or not regimes:
+        raise ValueError("la bifurcacion no lleva regimenes")
+    seen = set()
+    for regime in regimes:
+        if not isinstance(regime, dict):
+            raise ValueError("un regimen no es un objeto")
+        lam = fraction_value(regime.get("lambda"), "lambda")
+        if lam in seen:
+            raise ValueError("un regimen aparece dos veces")
+        seen.add(lam)
+        windows = family_windows(trips, bounds, lam)
+        raw_windows = regime.get("ventanas")
+        if raw_windows != [[duration, a, b] for duration, a, b in windows]:
+            raise ValueError("las ventanas de un regimen no son su lambda")
+        model = Model(catalogue, stations, capacity, tau, pair_windows(windows))
+        value = model.value(model.root)
+        if fraction_value(regime.get("valor"), "valor") != value:
+            raise ValueError("un valor de regimen no es exacto")
+        _, classes, states, _ = canonical_quotient(model, stations)
+        if integer(regime.get("estados"), "estados") != states:
+            raise ValueError("los estados de un regimen no son exactos")
+        if (integer(regime.get("clases_canonicas"), "clases_canonicas")
+                != classes):
+            raise ValueError("las clases canonicas de un regimen no son exactas")
+        _, total_classes, _, discrepancies = partition(model, stations)
+        if integer(regime.get("clases"), "clases") != total_classes:
+            raise ValueError("las clases de un regimen no son exactas")
+        if integer(regime.get("discrepancias"), "discrepancias") != discrepancies:
+            raise ValueError("las discrepancias de un regimen no son exactas")
+        if discrepancies != 0:
+            raise ValueError("un regimen tiene discrepancias")
+    declared_classes = block.get("lambda_clases")
+    if declared_classes is None:
+        raise ValueError("la familia nunca cambia sus clases")
+    lam_classes = fraction_value(declared_classes, "lambda_clases")
+    if lam_classes not in candidates:
+        raise ValueError("lambda_clases no es un candidato")
+    index = candidates.index(lam_classes)
+    if index == 0:
+        raise ValueError("lambda_clases no puede ser el origen")
+    zero = Model(catalogue, stations, capacity, tau,
+                 pair_windows(family_windows(trips, bounds, candidates[0])))
+    _, base_classes, _, _ = partition(zero, stations)
+    previous = Model(catalogue, stations, capacity, tau,
+                     pair_windows(family_windows(trips, bounds,
+                                                 candidates[index - 1])))
+    _, before_classes, _, _ = partition(previous, stations)
+    current = Model(catalogue, stations, capacity, tau,
+                    pair_windows(family_windows(trips, bounds,
+                                                candidates[index])))
+    _, after_classes, _, _ = partition(current, stations)
+    if before_classes != base_classes:
+        raise ValueError("lambda_clases no es el primer cambio de clases")
+    if after_classes == base_classes:
+        raise ValueError("lambda_clases no cambia las clases")
+    if lam_classes not in seen:
+        raise ValueError("lambda_clases no tiene su regimen")
+    identities = block.get("identidades")
+    if not isinstance(identities, dict):
+        raise ValueError("la bifurcacion no lleva identidades")
+    for name, flag in (
+            ("clases_cambian", True), ("valor_cambia", True),
+            ("sin_discrepancias", True)):
+        if identities.get(name) is not True or not flag:
+            raise ValueError("la identidad " + name + " no se cumple")
+    return 0
+
+
+def dual_minimax_check(cert):
+    catalogue, stations, capacity, step, tau = header(cert)
+    dual_check(catalogue, stations, capacity, tau, cert.get("dual"))
+    information_check(catalogue, stations, capacity, tau,
+                      cert.get("informacion"))
+    bifurcation_check(catalogue, stations, capacity, tau,
+                      cert.get("bifurcacion"))
+    return 0
+
+
+def main(argv):
+    if len(argv) != 2:
+        print("uso: verificar_dual_minimax_autonomo.py "
+              "CERTIFICADO_DUAL_MINIMAX.json")
+        return 2
+    try:
+        with open(argv[1], encoding="utf-8") as handle:
+            payload = json.load(handle)
+        if not isinstance(payload, dict):
+            raise ValueError("el certificado no es un objeto")
+        claimed = payload.pop("sha256", None)
+        if not isinstance(claimed, str) or len(claimed) != 64:
+            raise ValueError("falta el sha256 o esta mal formado")
+        dual_minimax_check(payload)
+        if sha256(canon(payload).encode("utf-8")).hexdigest() != claimed:
+            raise ValueError("el sha256 no coincide con el certificado")
+    except (ValueError, KeyError, TypeError, IndexError, OSError) as exc:
+        print("FALLA  %s" % exc)
+        return 1
+    print("OK  dual minimax exacto y certificado reconstruido")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
+'''

@@ -55,7 +55,8 @@ from .hetero import (capacity_oracle_package, case_from_data, example_case,
                      relocation_sweep, verify_hetero_receipt_text,
                      write_hetero_package)
 from .minimax import (H_ELQ_8_FLOOR, H_ELQ_9_WITNESS_WINDOW,
-                      MINIMAX_POLICY, migration_cost_curve, migration_floor,
+                      MINIMAX_POLICY, dual_minimax_certificate,
+                      migration_cost_curve, migration_floor,
                       minimax_census, optimal_causal_ladder, wait_floor)
 from .lattice import (TABLE_BUDGET, MaskTableTooLarge, carriers, cell_widths,
                       grids, mask_table, median_oracle_census, period_of,
@@ -1727,6 +1728,20 @@ def _self_test() -> int:
            [rung.optimal_ratio == rung.value for rung in ladder.rungs],
            [rung.gap > 0 for rung in ladder.rungs]),
           ([3, 4, 5], [True, True, True], [True, True, True]))
+    dual = dual_minimax_certificate()
+    check("the dual chain closes 14/17 between pure, mixed and prescient",
+          (dual.dual.pure, dual.dual.mixed, dual.dual.prescient,
+           dual.dual.lower == dual.dual.upper),
+          (Fraction(14, 17), Fraction(14, 17), Fraction(1, 1), True))
+    check("the canonical phi keeps the memory term at zero on 3, 4 and 5",
+          ([row.size for row in dual.information.rows],
+           [row.delta_memory for row in dual.information.rows]),
+          ([3, 4, 5], [Fraction(0, 1)] * 3))
+    check("the parametric fork changes classes before it changes the value",
+          (dual.bifurcation.lambda_classes, dual.bifurcation.lambda_value,
+           dual.bifurcation.previous_value, dual.bifurcation.new_value),
+          (Fraction(1, 80), Fraction(27, 70), Fraction(14, 17),
+           Fraction(19, 30)))
     return RC_OK if ok else RC_ABOVE_CEILING
 
 
@@ -2087,7 +2102,8 @@ def _print_hetero_receipt(data: dict[str, object], name: str | None,
                          certificate: bool = False,
                          orbit: bool = False,
                          window_certificate: bool = False,
-                         bisimulation: bool = False) -> int:
+                         bisimulation: bool = False,
+                         dual_minimax: bool = False) -> int:
     """The heterogeneous receipt from a JSON case, or its three-file package."""
     case = case_from_data(data)
     label = name if name is not None else case["rotulo"]
@@ -2116,6 +2132,9 @@ def _print_hetero_receipt(data: dict[str, object], name: str | None,
         if bisimulation:
             raise ValueError("--certificado-bisimulacion needs "
                              "--paquete-diagnostico")
+        if dual_minimax:
+            raise ValueError("--certificado-dual-minimax needs "
+                             "--paquete-diagnostico")
         print(hetero_receipt_text(case["catalogo"], case["transicion"],
                                   case["catalogos"], case["ventana"], bookings,
                                   label, cancelled, case["cancelacion_en"]))
@@ -2123,14 +2142,16 @@ def _print_hetero_receipt(data: dict[str, object], name: str | None,
     if output_dir is None:
         raise ValueError("--desde-json with --paquete-diagnostico needs "
                          "--salida-dir")
-    certificate = certificate or orbit or window_certificate or bisimulation
+    certificate = (certificate or orbit or window_certificate or bisimulation
+                   or dual_minimax)
     files = hetero_package(case["catalogo"], case["transicion"],
                            case["catalogos"], case["ventana"], bookings, label,
                            cancelled, case["cancelacion_en"],
                            order=arrival, policy=case["politica"],
                            certificate=certificate, orbit=orbit,
                            window_certificate=window_certificate,
-                           bisimulation=bisimulation)
+                           bisimulation=bisimulation,
+                           dual_minimax=dual_minimax)
     for path in write_hetero_package(output_dir, files):
         print(path)
     return RC_OK
@@ -3024,6 +3045,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="with --paquete-diagnostico and a migration policy, add the"
              " H_ELQ_16b bisimulation quotient and its standalone verifier;"
              " implies --certificado-bellman")
+    p_demand_receipt.add_argument(
+        "--certificado-dual-minimax", action="store_true",
+        help="with --paquete-diagnostico and a migration policy, add the"
+             " H_ELQ_17 dual chain, the information split and the parametric"
+             " fork, with one standalone verifier; implies"
+             " --certificado-bellman")
 
     p_demand_verify = sub.add_parser(
         "demand-verify",
@@ -3530,7 +3557,8 @@ def main(argv: list[str] | None = None) -> int:
                                              args.certificado_bellman,
                                              args.certificado_bellman_orbita,
                                              args.certificado_bellman_ventana,
-                                             args.certificado_bisimulacion)
+                                             args.certificado_bisimulacion,
+                                             args.certificado_dual_minimax)
             if args.certificado_bellman_orbita:
                 raise ValueError("--certificado-bellman-orbita needs "
                                  "--desde-json and --paquete-diagnostico")
@@ -3539,6 +3567,9 @@ def main(argv: list[str] | None = None) -> int:
                                  "--desde-json and --paquete-diagnostico")
             if args.certificado_bisimulacion:
                 raise ValueError("--certificado-bisimulacion needs "
+                                 "--desde-json and --paquete-diagnostico")
+            if args.certificado_dual_minimax:
+                raise ValueError("--certificado-dual-minimax needs "
                                  "--desde-json and --paquete-diagnostico")
             if (args.durations is None or args.window is None
                     or args.demanda is None):

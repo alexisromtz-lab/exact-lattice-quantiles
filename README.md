@@ -3178,6 +3178,71 @@ All three certificates are opt-in.  `--certificado-bellman-ventana` adds
 verifier.  Both imply `--certificado-bellman`; without either flag the receipt,
 the sheet and every default artifact keep their exact bytes.
 
+## Three readings of one bounded game
+
+H_ELQ_17 reads the bounded window `[0, B]` from three sides and seals them in a
+single opt-in certificate, `CERTIFICADO_DUAL_MINIMAX.json`, with its own
+standalone verifier.  `--certificado-dual-minimax` emits it next to the
+heterogeneous package (it needs `--desde-json` and `--paquete-diagnostico`),
+implies `--certificado-bellman` and adds only files.
+
+**17a, the dual chain.**  Four local desk rules -- `primero`, `ultimo`,
+`menor_inicio`, `mayor_inicio`, each deciding from the current state and its
+children alone -- form a `4 x |Sigma|` matrix over the `64` full-window
+sequences `{30, 45, 60, 90}^3`.  The pure value is `14/17`, the mixed value is
+also `14/17`, and the prescient value is `1`:
+
+    V*_puro = 14/17 <= V*_mixto = 14/17 <= V*_presciente = 1.
+
+The saddle is pure: `primero` attains `14/17` against `(60, 60, 90)` and every
+row attains it there, so mixing the four rules cannot beat the best pure one
+(`Delta_mix = 0`).  The upper end is a declared theorem, not a measurement:
+with the sequence known and full windows the desk reproduces the offline
+optimum on every sequence, and `1` is the trivial ceiling `served/offline`.
+The verifier replays the four rules over the `4 x |Sigma|` cells -- one local
+decision per cell, no linear program and no dynamic programming -- and then
+checks each row minimum, the saddle, both mixtures and every prescient witness.
+
+**17b, the information split.**  The projection `phi = canonical_state`
+permutes stations with identical catalogues and keeps `remaining`, `busy`,
+`served` and `counts`; it never sees the arrival history.  On the `3`, `4` and
+`5`-booking witnesses the exact gap partitions with three non-negative terms:
+
+    V*_[0,B] - V^pi_[a,b] = Delta_ventana + Delta_memoria(phi)
+                            + Delta_decision(pi|phi).
+
+`Delta_memoria(phi) = 0` here is a theorem, not a fitted number: the
+canonical classes are closed under the game and the bisimulation quotient of
+H_ELQ_16b reports `0` discrepancies.  The measured terms are:
+
+| bookings | `V*_[0,B]` | `V*_[a,b]` | `V^pi` | `Delta_ventana` | `Delta_memoria` | `Delta_decision` |
+| --- | --- | --- | --- | --- | --- | --- |
+| 3 | `14/17` | `7/17` | `7/17` | `7/17` | `0` | `0` |
+| 4 | `27/38` | `7/17` | `16/47` | `193/646` | `0` | `57/799` |
+| 5 | `3/5` | `11/32` | `16/61` | `41/160` | `0` | `159/1952` |
+
+**17c, the parametric fork.**  The family is rational on
+`lambda in Q cap [0,1]`:
+
+    a_i(lambda) = floor(lambda * a_i),
+    b_i(lambda) = floor((1 - lambda) * B_i + lambda * b_i),
+
+with `211` distinct candidates built from the denominators
+`{10, 20, 70, 75, 80}`.  The two forks are not the same event.  The state
+classes first change at `lambda = 1/80` (`54 -> 55` classes), while the value
+does not move until `lambda = 27/70`, where it jumps from `14/17` at the
+previous candidate `3/8` to `19/30`.  Every declared regime reproduces its
+window, states, canonical classes, bisimulation classes and `0`
+discrepancies, comparing the direct DP with the quotient.
+
+The frontier is explicit.  The matrix game is over the four declared local
+rules, not the whole policy space: `optima` and the causal rule need dynamic
+programming and are excluded by construction.  The prescient ceiling `1` is a
+theorem about full windows and known sequences.  The zero memory term belongs
+to the certified quotient, not to every possible projection.  The fork is
+located on this family, this window and these `211` candidates, not on an
+arbitrary interpolation.
+
 ## Exactness
 
 Everything the library computes and returns is `int` or
@@ -3192,13 +3257,15 @@ located with `Fraction` and confirmed with `int`, floors included.
 ## Verification
 
 ```
-python -m unittest discover -s tests -t .     # 785 tests, 2,490 subtests
-exact-lattice-quantiles --self-test           # 176 checks, RC 0
+python -m unittest discover -s tests -t .     # 792 tests, 2,490 subtests
+exact-lattice-quantiles --self-test           # 179 checks, RC 0
 exact-lattice-quantiles median-oracle --max-period 6000    # 0 splits, RC 0
 exact-lattice-quantiles agenda-minimax --migrate --first 180 --last 360
 # no migration 4/9, rho_mig* 11/20, delta_irrev 19/180, congestion 351405, RC 0
 exact-lattice-quantiles carrier-law --max-divisor 3000     # 245 gaps of 2999, RC 0
 exact-lattice-quantiles carrier-law --max-divisor 6000     # rungs 1..6, 2 names on the top, RC 0
+python3 verificar_dual_minimax_autonomo.py CERTIFICADO_DUAL_MINIMAX.json
+# dual 14/17, memory 0, classes 1/80 before value 27/70: RC 0
 ```
 
 The suite anchors each number quoted above to the function that produces it,

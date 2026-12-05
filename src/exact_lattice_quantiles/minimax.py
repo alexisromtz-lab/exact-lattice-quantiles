@@ -4456,3 +4456,702 @@ def optimal_causal_ladder(catalogue=(30, 45, 60, 90), transition: int = 10,
             migration_value, value - migration_value))
     return CausalLadder(known, checked[0], window, step, transition,
                         "holgada", tuple(rungs))
+
+
+# ---------------------------------------------------------------------------
+# H_ELQ_17: the exact dual, the information split and the parametric fork.
+# ---------------------------------------------------------------------------
+
+H_ELQ_17_RULES = ("primero", "ultimo", "menor_inicio", "mayor_inicio")
+H_ELQ_17_FAMILY_WINDOWS = ((10, 60), (20, 50), (0, 40))
+H_ELQ_17_ALPHA = (Fraction(3, 4), Fraction(1, 4),
+                  Fraction(0, 1), Fraction(0, 1))
+
+
+def _placed_span(parent: tuple, child: tuple) -> tuple[int, int]:
+    """The station and start a placement added between ``parent`` and ``child``."""
+    for station, (before, after) in enumerate(zip(parent[1], child[1])):
+        extra = [span for span in after if span not in before]
+        if extra:
+            if len(extra) != 1:
+                raise ValueError("a placement adds exactly one occupied span")
+            return station, extra[0][0]
+    raise ValueError("a child of a placement must add one occupied span")
+
+
+def _rule_child(parent: tuple, children: tuple[tuple, ...], rule: str):
+    """The child a local desk rule picks, or ``None`` when it must drop.
+
+    The rules only see the current state and the children of the announced
+    duration; they never look ahead.  ``primero`` and ``ultimo`` follow the
+    model's own enumeration (station order, then start order).  The two
+    start rules compare the minute the booking starts, breaking ties by
+    station.
+    """
+    if not children:
+        return None
+    if rule == "primero":
+        return children[0]
+    if rule == "ultimo":
+        return children[-1]
+    ranked = [(_placed_span(parent, child), child) for child in children]
+    if rule == "menor_inicio":
+        return min(ranked, key=lambda row: (row[0][1], row[0][0]))[1]
+    if rule == "mayor_inicio":
+        return max(ranked, key=lambda row: (row[0][1], row[0][0]))[1]
+    raise ValueError(f"unknown local rule {rule!r}")
+
+
+def _dual_game(catalogue, transition, profile, window: int, step: int,
+               window_mode: str, size: int = 3):
+    """The full-window game of ``size`` arrivals with the first durations."""
+    durations = tuple(catalogue[:size])
+    if not durations:
+        raise ValueError("the catalogue is empty")
+    bookings = tuple((duration, 0, window) for duration in durations)
+    return _BoundedGame(catalogue, transition, profile, window, step,
+                        window_mode, bookings, tuple(range(len(bookings))))
+
+
+def _dual_sequences(game) -> tuple[tuple[int, ...], ...]:
+    """Every duration sequence the full-window game can announce."""
+    return tuple(sequence for sequence in product(game.catalogue,
+                                                  repeat=game.size)
+                 if all(game.game.bounds[duration] >= 0
+                        for duration in sequence))
+
+
+def _dual_matrix(game) -> tuple[tuple[Fraction, ...], ...]:
+    """The 4-by-|Sigma| payoff matrix of the local desk rules."""
+    sequences = _dual_sequences(game)
+    rows = []
+    for rule in H_ELQ_17_RULES:
+        values = []
+        for sequence in sequences:
+            state = game.root
+            for duration in sequence:
+                children = game.placements(state, duration)
+                child = _rule_child(state, children, rule)
+                state = game.drop(state, duration) if child is None else child
+            offline = game.game.offline(state[3])
+            values.append(Fraction(state[2], offline) if offline
+                          else Fraction(1, 1))
+        rows.append(tuple(values))
+    return tuple(rows)
+
+
+def _dual_bounds(matrix: tuple[tuple[Fraction, ...], ...],
+                 alpha: tuple[Fraction, ...], beta: tuple[Fraction, ...]
+                 ) -> tuple[Fraction, Fraction]:
+    """The two exact certifying bounds of a mixed strategy pair."""
+    columns = len(matrix[0])
+    lower = min(sum(alpha[row] * matrix[row][column]
+                    for row in range(len(matrix)))
+                for column in range(columns))
+    upper = max(sum(beta[column] * matrix[row][column]
+                    for column in range(columns))
+                for row in range(len(matrix)))
+    return lower, upper
+
+
+def _chosen_alpha(matrix: tuple[tuple[Fraction, ...], ...], pure: Fraction
+                  ) -> tuple[Fraction, ...]:
+    """The first declared mixture whose worst column still reaches ``pure``."""
+    candidates = [H_ELQ_17_ALPHA]
+    for row in range(len(H_ELQ_17_RULES)):
+        candidates.append(tuple(Fraction(1, 1) if index == row
+                                else Fraction(0, 1)
+                                for index in range(len(H_ELQ_17_RULES))))
+    for alpha in candidates:
+        lower, _ = _dual_bounds(matrix, alpha,
+                                (Fraction(1, 1),) + (Fraction(0, 1),)
+                                * (len(matrix[0]) - 1))
+        if lower == pure:
+            return alpha
+    raise ValueError("the local rule matrix has no certifying mixture")
+
+
+def _prescient_witnesses(game, sequences) -> tuple["PrescientWitness", ...]:
+    """One full-window schedule per sequence that reaches the offline optimum."""
+    witnesses = []
+    for sequence in sequences:
+        counts = tuple(sequence.count(duration)
+                       for duration in game.catalogue)
+        offline = game.game.offline(counts)
+        windows = tuple((0, game.game.bounds[duration])
+                        for duration in sequence)
+        optimum = optimo_offline(game.catalogue, game.transition,
+                                 game.profile, game.window, sequence, windows)
+        if optimum.minutes != offline:
+            raise ValueError("the offline witnesses disagree")
+        plan = tuple((int(station), int(start))
+                     for station, start in zip(optimum.stations,
+                                               optimum.starts))
+        witnesses.append(PrescientWitness(sequence, counts, offline,
+                                         optimum.minutes, plan))
+    return tuple(witnesses)
+
+
+def _canonical_quotient(game) -> tuple[Fraction, int, int, bool]:
+    """The value of the best policy that only sees ``canonical_state``.
+
+    The canonical class keeps ``remaining``, ``served`` and the realised
+    multiset, and permutes stations with identical catalogues; it ignores the
+    tight windows.  On every model certified here it is a bisimulation, so the
+    quotient Bellman equation is well defined and its value is checked against
+    the full-state value.  ``stable`` is false when two members of a class see
+    different child classes, which is the only case in which the projection
+    would really cost something.
+    """
+    states = sorted(game.closure(), key=lambda state: (state[0], repr(state)))
+    class_of = {state: canonical_state(state, game.profile)
+                for state in states}
+    members: dict[tuple, list[tuple]] = {}
+    for state in states:
+        members.setdefault(class_of[state], []).append(state)
+    by_remaining: dict[int, list[tuple]] = {}
+    for key in members:
+        by_remaining.setdefault(key[0], []).append(key)
+    values: dict[tuple, Fraction] = {}
+    stable = True
+    for remaining in sorted(by_remaining):
+        for key in by_remaining[remaining]:
+            representative = members[key][0]
+            if remaining == 0:
+                offline = game.game.offline(representative[3])
+                values[key] = (Fraction(representative[2], offline)
+                               if offline else Fraction(1, 1))
+                continue
+            worst = None
+            for duration in game.catalogue:
+                if game.game.bounds[duration] < 0:
+                    continue
+                children = game.placements(representative, duration)
+                if children:
+                    base = frozenset(class_of[child] for child in children)
+                else:
+                    base = frozenset((class_of[game.drop(representative,
+                                                         duration)],))
+                for member in members[key][1:]:
+                    other = game.placements(member, duration)
+                    if other:
+                        seen = frozenset(class_of[child] for child in other)
+                    else:
+                        seen = frozenset((class_of[game.drop(member,
+                                                             duration)],))
+                    if seen != base:
+                        stable = False
+                value = max(values[child] for child in base)
+                if worst is None or value < worst:
+                    worst = value
+            values[key] = Fraction(1, 1) if worst is None else worst
+    return values[class_of[game.root]], len(members), len(states), stable
+
+
+@dataclass(frozen=True)
+class PrescientWitness:
+    """One sequence and a schedule that reaches its offline optimum."""
+
+    sequence: tuple[int, ...]
+    counts: tuple[int, ...]
+    offline: int
+    served: int
+    plan: tuple[tuple[int, int], ...]
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "secuencia": [int(duration) for duration in self.sequence],
+            "cuentas": [int(count) for count in self.counts],
+            "offline": int(self.offline),
+            "servidos": int(self.served),
+            "plan": [[int(station), int(start)]
+                     for station, start in self.plan],
+        }
+
+
+@dataclass(frozen=True)
+class DualCertificate:
+    """H_ELQ_17a: the local rule matrix, its saddle and the prescient ceiling."""
+
+    catalogue: tuple[int, ...]
+    profile: tuple[tuple[int, ...], ...]
+    window: int
+    step: int
+    transition: int
+    window_mode: str
+    sequences: tuple[tuple[int, ...], ...]
+    matrix: tuple[tuple[Fraction, ...], ...]
+    row_minima: tuple[Fraction, ...]
+    row_worst: tuple[tuple[int, ...], ...]
+    alpha: tuple[Fraction, ...]
+    beta: tuple[Fraction, ...]
+    lower: Fraction
+    upper: Fraction
+    pure: Fraction
+    prescient: Fraction
+    witnesses: tuple[PrescientWitness, ...]
+
+    @property
+    def mixed(self) -> Fraction:
+        return self.lower
+
+    def as_dict(self) -> dict[str, object]:
+        rows = [
+            {"regla": rule, "minimo": _json_fraction(self.row_minima[index]),
+             "peor_secuencia": [int(duration) for duration
+                                in self.row_worst[index]]}
+            for index, rule in enumerate(H_ELQ_17_RULES)
+        ]
+        chain = self.pure <= self.mixed <= self.prescient
+        saddle = self.lower == self.upper == self.pure
+        return {
+            "reglas": list(H_ELQ_17_RULES),
+            "catalogo_juego": [int(duration) for duration in self.catalogue],
+            "secuencias": [[int(duration) for duration in sequence]
+                           for sequence in self.sequences],
+            "matriz": [[_json_fraction(value) for value in row]
+                       for row in self.matrix],
+            "filas": rows,
+            "alfa": [_json_fraction(value) for value in self.alpha],
+            "beta": [_json_fraction(value) for value in self.beta],
+            "valores": {
+                "puro": _json_fraction(self.pure),
+                "mixto": _json_fraction(self.mixed),
+                "presciente": _json_fraction(self.prescient),
+                "cota_inferior": _json_fraction(self.lower),
+                "cota_superior": _json_fraction(self.upper),
+            },
+            "identidades": {
+                "cadena": chain,
+                "silla": saddle,
+                "alfa_normalizada": sum(self.alpha) == 1,
+                "beta_normalizada": sum(self.beta) == 1,
+                "presciente_teorema": self.prescient == 1,
+            },
+            "presciente": {
+                "cota": "servidos <= offline(cuentas) en todo terminal; "
+                        "la cota superior es 1 y el escritorio presciente "
+                        "alcanza el optimo offline en cada secuencia",
+                "testigos": [witness.as_dict()
+                             for witness in self.witnesses],
+            },
+        }
+
+
+def dual_certificate(catalogue, transition, profile, window: int, step: int,
+                     window_mode: str = "holgada", size: int = 3
+                     ) -> DualCertificate:
+    """Build the H_ELQ_17a matrix game on the full-window arrivals."""
+    known, checked = _checked(catalogue, transition, (profile,))
+    _check_window(window)
+    _check_positive(step, "step")
+    if window_mode not in ("holgada", "ajustada"):
+        raise ValueError(f"unknown window mode {window_mode!r}")
+    if len(known) < size:
+        raise ValueError("the dual game needs at least %d durations" % size)
+    game = _dual_game(known, transition, checked[0], window, step,
+                      window_mode, size)
+    sequences = _dual_sequences(game)
+    if not sequences:
+        raise ValueError("the full-window game has no admissible sequence")
+    matrix = _dual_matrix(game)
+    row_minima = tuple(min(row) for row in matrix)
+    pure = max(row_minima)
+    row_worst = tuple(
+        sequences[row.index(row_minima[index])]
+        for index, row in enumerate(matrix))
+    columns = len(sequences)
+    column_maxima = tuple(
+        max(matrix[index][column] for index in range(len(matrix)))
+        for column in range(columns))
+    upper = min(column_maxima)
+    column = column_maxima.index(upper)
+    alpha = _chosen_alpha(matrix, pure)
+    beta = tuple(Fraction(1, 1) if index == column else Fraction(0, 1)
+                 for index in range(columns))
+    lower, checked_upper = _dual_bounds(matrix, alpha, beta)
+    if (lower, checked_upper) != (upper, upper):
+        raise ValueError("the local rule matrix has no exact saddle")
+    witnesses = _prescient_witnesses(game, sequences)
+    if any(witness.served != witness.offline for witness in witnesses):
+        raise ValueError("a prescient witness misses its offline optimum")
+    return DualCertificate(
+        known, checked[0], window, step, transition, window_mode, sequences,
+        matrix, row_minima, row_worst, alpha, beta, lower, upper, pure,
+        Fraction(1, 1), witnesses)
+
+
+@dataclass(frozen=True)
+class InformationRow:
+    """H_ELQ_17b for one size: full, bounded, policy and the three deltas."""
+
+    size: int
+    bookings: tuple[tuple[int, int, int], ...]
+    order: tuple[int, ...]
+    full_value: Fraction
+    bounded_value: Fraction
+    policy_value: Fraction
+    phi_value: Fraction
+    delta_window: Fraction
+    delta_memory: Fraction
+    delta_decision: Fraction
+    states: int
+    canonical_classes: int
+    stable: bool
+
+    def as_dict(self) -> dict[str, object]:
+        partition = (self.full_value - self.bounded_value
+                     == self.delta_window)
+        return {
+            "citas": int(self.size),
+            "citas_windows": [[int(duration), int(a), int(b)]
+                              for duration, a, b in self.bookings],
+            "orden": [int(index) for index in self.order],
+            "valores": {
+                "completa": _json_fraction(self.full_value),
+                "acotada": _json_fraction(self.bounded_value),
+                "causal": _json_fraction(self.policy_value),
+                "phi": _json_fraction(self.phi_value),
+                "delta_ventana": _json_fraction(self.delta_window),
+                "delta_memoria": _json_fraction(self.delta_memory),
+                "delta_decision": _json_fraction(self.delta_decision),
+            },
+            "estados": int(self.states),
+            "clases_canonicas": int(self.canonical_classes),
+            "identidades": {
+                "delta_ventana_no_negativa": self.delta_window >= 0,
+                "delta_memoria_no_negativa": self.delta_memory >= 0,
+                "delta_decision_no_negativa": self.delta_decision >= 0,
+                "particion": (self.full_value - self.policy_value
+                              == self.delta_window + self.delta_memory
+                              + self.delta_decision),
+                "descomposicion_completa": partition,
+                "phi_estable": self.stable,
+                "memoria_cero": self.delta_memory == 0,
+            },
+        }
+
+
+@dataclass(frozen=True)
+class InformationSplit:
+    """H_ELQ_17b: the canonical projection and the 3/4/5 decomposition."""
+
+    catalogue: tuple[int, ...]
+    profile: tuple[tuple[int, ...], ...]
+    window: int
+    step: int
+    transition: int
+    window_mode: str
+    phi: str
+    rows: tuple[InformationRow, ...]
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "phi": self.phi,
+            "descripcion": "canonical_state: permuta estaciones con catalogo "
+                           "identico, conserva restantes/servidos/cuentas e "
+                           "ignora las ventanas; no usa historia de llegada",
+            "citas": [row.as_dict() for row in self.rows],
+        }
+
+
+def information_split(catalogue, transition, profile, window: int, step: int,
+                      window_mode: str = "holgada") -> InformationSplit:
+    """Build the H_ELQ_17b decomposition on the 3/4/5 causal ladder."""
+    known, checked = _checked(catalogue, transition, (profile,))
+    _check_window(window)
+    _check_positive(step, "step")
+    if window_mode not in ("holgada", "ajustada"):
+        raise ValueError(f"unknown window mode {window_mode!r}")
+    rows = []
+    for size in (3, 4, 5):
+        windows = H_ELQ_16_CAUSAL_WINDOWS[:size]
+        bookings = tuple((known[0], a, b) for a, b in windows)
+        order = tuple(range(size))
+        game = _BoundedGame(known, transition, checked[0], window, step,
+                            window_mode, bookings, order)
+        full = game.full_value
+        bounded = game.value
+        policy = game.policy_value
+        phi_value, classes, states, stable = _canonical_quotient(game)
+        delta_window = full - bounded
+        delta_memory = bounded - phi_value
+        delta_decision = phi_value - policy
+        if not stable:
+            raise ValueError("the canonical projection is not a bisimulation")
+        if delta_memory < 0 or delta_decision < 0:
+            raise ValueError("the information split has a negative term")
+        if (full - policy != delta_window + delta_memory + delta_decision):
+            raise ValueError("the information split does not partition")
+        rows.append(InformationRow(
+            size, bookings, order, full, bounded, policy, phi_value,
+            delta_window, delta_memory, delta_decision, states, classes,
+            stable))
+    return InformationSplit(known, checked[0], window, step, transition,
+                            window_mode, "canonical_state", tuple(rows))
+
+
+@dataclass(frozen=True)
+class BifurcationRegime:
+    """One sampled ``lambda`` of H_ELQ_17c, with its quotient data."""
+
+    lam: Fraction
+    windows: tuple[tuple[int, int, int], ...]
+    value: Fraction
+    states: int
+    canonical_classes: int
+    classes: int
+    discrepancies: int
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "lambda": _json_fraction(self.lam),
+            "ventanas": [[int(duration), int(a), int(b)]
+                         for duration, a, b in self.windows],
+            "valor": _json_fraction(self.value),
+            "estados": int(self.states),
+            "clases_canonicas": int(self.canonical_classes),
+            "clases": int(self.classes),
+            "discrepancias": int(self.discrepancies),
+        }
+
+
+@dataclass(frozen=True)
+class ParametricBifurcation:
+    """H_ELQ_17c: the rational family, its candidates and its two forks."""
+
+    catalogue: tuple[int, ...]
+    profile: tuple[tuple[int, ...], ...]
+    window: int
+    step: int
+    transition: int
+    window_mode: str
+    trips: tuple[tuple[int, int, int], ...]
+    bounds: tuple[int, ...]
+    denominators: tuple[int, ...]
+    candidates: tuple[Fraction, ...]
+    sweep: tuple[Fraction, ...]
+    lambda_classes: Fraction | None
+    lambda_value: Fraction | None
+    previous_lambda: Fraction | None
+    previous_value: Fraction
+    new_value: Fraction
+    regimes: tuple[BifurcationRegime, ...]
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "familia": {
+                "citas": [[int(duration), int(a), int(b)]
+                          for duration, a, b in self.trips],
+                "cotas": [int(bound) for bound in self.bounds],
+                "definicion": "a_i(lambda)=floor(lambda*a_i); "
+                              "b_i(lambda)=floor((1-lambda)*B_i+lambda*b_i), "
+                              "lambda in Q cap [0,1]",
+            },
+            "denominadores": [int(den) for den in self.denominators],
+            "candidatos": len(self.candidates),
+            "barrido": [
+                {"lambda": _json_fraction(lam),
+                 "valor": _json_fraction(value)}
+                for lam, value in zip(self.candidates, self.sweep)
+            ],
+            "lambda_clases": (None if self.lambda_classes is None
+                              else _json_fraction(self.lambda_classes)),
+            "lambda_valor": (None if self.lambda_value is None
+                             else _json_fraction(self.lambda_value)),
+            "lambda_previo": (None if self.previous_lambda is None
+                              else _json_fraction(self.previous_lambda)),
+            "valor_previo": _json_fraction(self.previous_value),
+            "valor_nuevo": _json_fraction(self.new_value),
+            "regimenes": [regime.as_dict() for regime in self.regimes],
+            "identidades": {
+                "clases_cambian": self.lambda_classes is not None,
+                "valor_cambia": self.lambda_value is not None,
+                "sin_discrepancias": all(regime.discrepancies == 0
+                                         for regime in self.regimes),
+            },
+        }
+
+
+def _family_trips(catalogue, transition: int, window: int):
+    """The three family arrivals, clipped to the physical full window."""
+    durations = tuple(catalogue[:3])
+    trips = []
+    bounds = []
+    for duration, (a, b) in zip(durations, H_ELQ_17_FAMILY_WINDOWS):
+        bound = window - duration - transition
+        if bound < 0:
+            raise ValueError("a family duration does not fit the window")
+        b = min(b, bound)
+        a = min(a, b)
+        trips.append((duration, a, b))
+        bounds.append(bound)
+    return tuple(trips), tuple(bounds)
+
+
+def _family_windows(trips, bounds, lam: Fraction):
+    """``[floor(lam a), floor((1-lam) B + lam b)]`` for every arrival."""
+    return tuple((duration, (lam * a).__floor__(),
+                  ((1 - lam) * bounds[index] + lam * b).__floor__())
+                 for index, (duration, a, b) in enumerate(trips))
+
+
+def _family_candidates(trips, bounds) -> tuple[Fraction, ...]:
+    denominators = sorted({
+        a for _, a, _ in trips if a > 0
+    } | {
+        bounds[index] - b
+        for index, (_, _, b) in enumerate(trips)
+        if bounds[index] - b > 0
+    })
+    points = {Fraction(0, 1)}
+    for denominator in denominators:
+        for numerator in range(1, denominator + 1):
+            points.add(Fraction(numerator, denominator))
+    return tuple(sorted(points)), tuple(denominators)
+
+
+def _family_game(catalogue, transition, profile, window: int, step: int,
+                 window_mode: str, trips, bounds, lam: Fraction):
+    windows = _family_windows(trips, bounds, lam)
+    return _BoundedGame(catalogue, transition, profile, window, step,
+                        window_mode, windows,
+                        tuple(range(len(windows))))
+
+
+def _family_quotient(catalogue, transition, profile, window: int, step: int,
+                     window_mode: str, trips, bounds, lam: Fraction):
+    """The bounded certificate and its bisimulation quotient at ``lam``."""
+    windows = _family_windows(trips, bounds, lam)
+    certificate = bounded_window_certificate(
+        catalogue, transition, profile, window, step,
+        tuple((duration, a, b) for duration, a, b in windows),
+        tuple(range(len(windows))), window_mode)
+    return certificate, bisimulation_from_bounded(certificate)
+
+
+@dataclass(frozen=True)
+class DualMinimaxCertificate:
+    """H_ELQ_17: the dual chain, the information split and the parametric fork."""
+
+    catalogue: tuple[int, ...]
+    profile: tuple[tuple[int, ...], ...]
+    window: int
+    step: int
+    transition: int
+    window_mode: str
+    dual: DualCertificate
+    information: InformationSplit
+    bifurcation: ParametricBifurcation
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "politica": MINIMAX_POLICY,
+            "catalogo": list(self.catalogue),
+            "perfil": [list(station) for station in self.profile],
+            "ventana": int(self.window),
+            "paso": int(self.step),
+            "transicion": int(self.transition),
+            "modo_ventanas": self.window_mode,
+            "dual": self.dual.as_dict(),
+            "informacion": self.information.as_dict(),
+            "bifurcacion": self.bifurcation.as_dict(),
+            "hash_scope": "canonical JSON of this object without the sha256 field",
+        }
+
+
+def dual_minimax_certificate(catalogue=(30, 45, 60, 90), transition: int = 10,
+                             profile=((30, 45), (30, 60, 90)),
+                             window: int = 180, step: int = 30,
+                             window_mode: str = "holgada"
+                             ) -> DualMinimaxCertificate:
+    """Build the three H_ELQ_17 sections on the fixed 3/4/5 witness."""
+    known, checked = _checked(catalogue, transition, (profile,))
+    if len(known) < 3:
+        raise ValueError("the dual minimax certificate needs at least three "
+                         "durations")
+    dual = dual_certificate(catalogue, transition, profile, window, step,
+                            window_mode)
+    information = information_split(catalogue, transition, profile, window,
+                                    step, window_mode)
+    trips, bounds = _family_trips(dual.catalogue, transition, window)
+    candidates, denominators = _family_candidates(trips, bounds)
+    sweep = []
+    for lam in candidates:
+        game = _family_game(dual.catalogue, transition, dual.profile, window,
+                            step, window_mode, trips, bounds, lam)
+        sweep.append(game.value)
+    base = sweep[0]
+    _, base_quotient = _family_quotient(
+        dual.catalogue, transition, dual.profile, window, step, window_mode,
+        trips, bounds, candidates[0])
+    class_index = None
+    for index in range(1, len(candidates)):
+        _, quotient = _family_quotient(
+            dual.catalogue, transition, dual.profile, window, step,
+            window_mode, trips, bounds, candidates[index])
+        if quotient.classes != base_quotient.classes:
+            class_index = index
+            break
+    value_index = None
+    for index in range(1, len(sweep)):
+        if sweep[index] != base:
+            value_index = index
+            break
+    wanted = {0, len(candidates) - 1}
+    if class_index is not None:
+        wanted.add(class_index)
+    if value_index is not None:
+        wanted.add(value_index)
+    positions = {lam: index for index, lam in enumerate(candidates)}
+    for lam in (Fraction(9, 20), Fraction(23, 35)):
+        if lam in positions:
+            wanted.add(positions[lam])
+    regimes = []
+    for index in sorted(wanted):
+        lam = candidates[index]
+        certificate, quotient = _family_quotient(
+            dual.catalogue, transition, dual.profile, window, step,
+            window_mode, trips, bounds, lam)
+        regimes.append(BifurcationRegime(
+            lam, _family_windows(trips, bounds, lam),
+            certificate.bounded_value,
+            quotient.total_states, quotient.canonical_classes,
+            quotient.classes, quotient.discrepancies))
+    if class_index is None:
+        raise ValueError("the family never changes its bisimulation classes")
+    if value_index is None:
+        raise ValueError("the family never changes its value")
+    return DualMinimaxCertificate(
+        dual.catalogue, dual.profile, window, step, transition, window_mode,
+        dual, information,
+        ParametricBifurcation(
+            dual.catalogue, dual.profile, window, step, transition,
+            window_mode, trips, bounds, denominators, candidates,
+            tuple(sweep), candidates[class_index], candidates[value_index],
+            candidates[value_index - 1], sweep[value_index - 1],
+            sweep[value_index], tuple(regimes)))
+
+
+def verify_dual_minimax_certificate(certificate: dict, catalogue,
+                                    transition: int, profile, window: int,
+                                    step: int, window_mode: str) -> int:
+    """Rebuild H_ELQ_17 and require the declared object field by field.
+
+    The reader does not trust the payload: it rebuilds the dual matrix, the
+    information split and the parametric fork from the header, then compares
+    the canonical dictionaries.  Any changed bound, mixture, delta or class
+    count is refused.  The standalone 3.9 verifier shipped in the package does
+    the same check without importing the library.
+    """
+    if not isinstance(certificate, dict):
+        raise ValueError("the certificate is not an object")
+    payload = dict(certificate)
+    payload.pop("sha256", None)
+    if payload.get("politica") != MINIMAX_POLICY:
+        raise ValueError("the certificate is not a minimax certificate")
+    expected = dual_minimax_certificate(
+        catalogue, transition, profile, window, step, window_mode).as_dict()
+    if payload != expected:
+        raise ValueError("the certificate does not match the rebuilt model")
+    return 0
