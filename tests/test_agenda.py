@@ -65,6 +65,7 @@ from exact_lattice_quantiles.minimax import (H_ELQ_11_GAP, H_ELQ_11_VALUE,
                                              H_ELQ_12_C_STAR,
                                              H_ELQ_12_FIRST_BREAK,
                                              H_ELQ_8_FLOOR, MINIMAX_POLICY,
+                                             automata_transicion_certificate,
                                              bisimulation_from_bounded,
                                              bisimulation_table,
                                              bounded_window_certificate,
@@ -88,6 +89,7 @@ from exact_lattice_quantiles.minimax import (H_ELQ_11_GAP, H_ELQ_11_VALUE,
                                              quotient_table,
                                              reticulo_certificate,
                                              suficiencia_voi_certificate,
+                                             verify_automata_transicion_certificate,
                                              verify_bellman_certificate,
                                              verify_bisimulation_certificate,
                                              verify_bounded_window_certificate,
@@ -4057,6 +4059,233 @@ class SpectrumTest(unittest.TestCase):
                 tampered = json.loads(pristine)
                 tampered["horizontes_escenarios"]["invariantes"][
                     "mejor_contraccion"] = "1/2"
+                tampered["sha256"] = digest(tampered)
+                certificate.write_text(
+                    canonical(tampered) + "\n", encoding="utf-8")
+                refused = subprocess.run(
+                    [python, "-B", str(verifier), str(certificate)],
+                    capture_output=True)
+                self.assertEqual(refused.returncode, 1)
+                raw = bytearray(pristine)
+                raw[len(raw) // 2] ^= 1
+                certificate.write_bytes(bytes(raw))
+                corrupted = subprocess.run(
+                    [python, "-B", str(verifier), str(certificate)],
+                    capture_output=True)
+                self.assertEqual(corrupted.returncode, 1)
+            certificate.write_bytes(pristine)
+        if not checked:
+            self.skipTest("no Python 3.9 on this machine")
+
+
+class AutomataTransicionTest(unittest.TestCase):
+    """H_ELQ_24: closure decomposition, 0/1 law and optimum disjunction."""
+
+    profile = ((30, 45), (30, 60, 90))
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.table = automata_transicion_certificate()
+        cls.data = cls.table.as_dict()
+
+    def test_the_closure_chain_and_costs(self) -> None:
+        rows = self.table.closure
+        self.assertEqual(
+            [(row.valor_classes, row.memless_classes, row.minimum_classes,
+              row.suf_classes) for row in rows],
+            [(48, 66, 68, 84), (132, 220, 221, 263), (297, 628, 631, 737)])
+        self.assertEqual(
+            [(row.incompat_cost, row.closure_cost) for row in rows],
+            [(18, 2), (88, 1), (331, 3)])
+        for row in rows:
+            self.assertEqual(row.incompat_cost + row.closure_cost,
+                             row.total_cost)
+            self.assertTrue(row.min_refines)
+            self.assertTrue(row.memless_refines)
+            self.assertTrue(row.suf_refines)
+            self.assertEqual(row.delta_memory, Fraction(0, 1))
+
+    def test_the_action_incompatibility_splits_groups(self) -> None:
+        rows = self.table.closure
+        self.assertEqual([row.groups for row in rows], [48, 132, 297])
+        self.assertEqual([row.split_groups for row in rows], [12, 39, 103])
+        self.assertTrue(all(row.packing_equal for row in rows))
+        self.assertEqual([row.packing_total for row in rows],
+                         [row.memless_classes for row in rows])
+        self.assertEqual(rows[0].histogram,
+                         ((1, 36), (2, 6), (3, 6)))
+
+    def test_the_conditional_ratio_is_the_live_indicator(self) -> None:
+        invariants = self.table.ratio_invariants
+        self.assertEqual(invariants["total"], 64)
+        self.assertEqual((invariants["vivos_cero"],
+                          invariants["muertos_cero"],
+                          invariants["vivos_uno"],
+                          invariants["muertos_entre"]), (50, 14, 31, 19))
+        self.assertEqual((invariants["puntos_vivos"],
+                          invariants["prefijos"],
+                          invariants["violaciones_ratio"]),
+                         (9952, 64, 0))
+        self.assertTrue(invariants["indicador_vivo"])
+        self.assertTrue(invariants["pleno_igual_critico"])
+        self.assertEqual(invariants["umbrales"], ["3/8", "7/8", "1/1"])
+        self.assertEqual(invariants["mejor_contraccion"], "3/8")
+        self.assertEqual(invariants["peor_contraccion_positiva"], "4/47")
+        self.assertEqual((invariants["volumen_cero"],
+                          invariants["volumen_uno"]), (4672, 1008))
+        for row in self.table.ratio_rows:
+            self.assertEqual(row.servicio_completo, row.omega_zero > 0)
+            self.assertEqual(row.critico == row.pleno, True)
+            if row.omega_zero > 0:
+                self.assertLessEqual(row.omega_one, row.omega_zero)
+                self.assertEqual(row.contraccion,
+                                 Fraction(row.omega_one, row.omega_zero))
+
+    def test_the_irreducible_regret_is_the_disjunction(self) -> None:
+        invariants = self.table.disjunction_invariants
+        self.assertEqual((invariants["total"], invariants["positivos"],
+                          invariants["disyuntos"]), (211, 8, 8))
+        self.assertTrue(invariants["equivalencia"])
+        self.assertEqual(invariants["violaciones"], 0)
+        self.assertEqual(invariants["suma_irreducible"], "32/51")
+        for row in self.table.disjunction_rows:
+            self.assertEqual(row.delta_irreducible > 0, row.disyuncion)
+            if row.disyuncion:
+                self.assertTrue(row.testigos)
+
+    def test_the_verifier_refuses_a_changed_field(self) -> None:
+        arguments = (CATALOGUE, TRANSITION, self.profile, 180, 30, "holgada")
+        self.assertEqual(verify_automata_transicion_certificate(
+            self.data, *arguments), 0)
+        for path in (("descomposicion_clausura", "filas", 0, "clases",
+                      "memless"),
+                     ("descomposicion_clausura", "filas", 1, "costes",
+                      "clausura_automata"),
+                     ("descomposicion_clausura", "filas", 2, "grupos",
+                      "histograma", "1"),
+                     ("descomposicion_clausura", "filas", 0, "testigo",
+                      "bloques"),
+                     ("invariancia_condicional", "filas", 0, "omega_cero"),
+                     ("invariancia_condicional", "filas", 0, "pleno"),
+                     ("invariancia_condicional", "invariantes",
+                      "puntos_vivos"),
+                     ("disyuncion_optimos", "filas", 0, "disyuncion"),
+                     ("disyuncion_optimos", "invariantes",
+                      "suma_irreducible")):
+            tampered = json.loads(json.dumps(self.data))
+            cursor = tampered
+            for step in path[:-1]:
+                cursor = cursor[step]
+            leaf = cursor[path[-1]]
+            if isinstance(leaf, bool):
+                cursor[path[-1]] = not leaf
+            elif isinstance(leaf, int):
+                cursor[path[-1]] = leaf + 1
+            elif leaf is None:
+                cursor[path[-1]] = "0/1"
+            else:
+                cursor[path[-1]] = str(leaf) + "x"
+            with self.assertRaises(ValueError, msg="field %r" % (path,)):
+                verify_automata_transicion_certificate(tampered, *arguments)
+
+    def test_the_flag_is_guarded_and_emits_five_files(self) -> None:
+        case = {
+            "rotulo": "demo_automata",
+            "catalogo": [30, 45, 60, 90],
+            "transicion": 10,
+            "ventana": 180,
+            "estaciones": [{"nombre": "a", "catalogo": [30, 45]},
+                           {"nombre": "b", "catalogo": [30, 60, 90]}],
+            "citas": [[30, 10, 60], [45, 20, 50], [60, 0, 40]],
+            "llegada": [0, 1, 2],
+            "politica": "migracion_minimo_peor_caso",
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            case_path = Path(directory) / "caso.json"
+            case_path.write_text(json.dumps(case), encoding="utf-8")
+            output = Path(directory) / "paquete"
+            rc, text = run("demand-receipt", "--desde-json", str(case_path),
+                           "--certificado-automata-transicion01",
+                           "--salida-dir", str(output))
+            self.assertEqual(rc, 3)
+            self.assertIn("paquete-diagnostico", text)
+            rc, text = run("demand-receipt", "--desde-json", str(case_path),
+                           "--paquete-diagnostico",
+                           "--certificado-automata-transicion01",
+                           "--salida-dir", str(output))
+            self.assertEqual(rc, 0, text)
+            self.assertEqual(
+                sorted(path.name for path in output.iterdir()),
+                ["CERTIFICADO_AUTOMATA_Y_TRANSICION01.json",
+                 "HOJA_HETEROGENEA.md", "recibo_heterogeneo.json",
+                 "verificar_automata_transicion01_autonomo.py",
+                 "verificar_heterogeneo_autonomo.py"])
+            sheet = (output / "HOJA_HETEROGENEA.md").read_text(
+                encoding="utf-8")
+            self.assertIn("Clausura de autómata", sheet)
+            self.assertIn("Ley 0/1 por escenario", sheet)
+            self.assertIn("Disyuncion de optimos", sheet)
+            self.assertNotIn("/Users/", sheet)
+            self.assertNotIn("$HOME", sheet)
+
+    def test_the_package_adds_the_transition_only_on_request(self) -> None:
+        trips = ((30, 10, 60), (45, 20, 50), (60, 0, 40))
+        plain = hetero_package(
+            CATALOGUE, TRANSITION, self.profile, 180, trips, "demo",
+            order=(0, 1, 2), policy="migracion_minimo_peor_caso",
+            certificate=True)
+        self.assertNotIn("CERTIFICADO_AUTOMATA_Y_TRANSICION01.json", plain)
+        extended = hetero_package(
+            CATALOGUE, TRANSITION, self.profile, 180, trips, "demo",
+            order=(0, 1, 2), policy="migracion_minimo_peor_caso",
+            certificate=True, transicion01=True)
+        self.assertIn("CERTIFICADO_AUTOMATA_Y_TRANSICION01.json", extended)
+        self.assertIn("verificar_automata_transicion01_autonomo.py",
+                      extended)
+        self.assertIn("Clausura de autómata",
+                      extended["HOJA_HETEROGENEA.md"])
+        self.assertNotIn("/Users/", extended["HOJA_HETEROGENEA.md"])
+        self.assertEqual(plain["recibo_heterogeneo.json"],
+                         extended["recibo_heterogeneo.json"])
+        self.assertEqual(plain["verificar_heterogeneo_autonomo.py"],
+                         extended["verificar_heterogeneo_autonomo.py"])
+        with self.assertRaises(ValueError):
+            hetero_package(
+                CATALOGUE, TRANSITION, self.profile, 180, trips, "demo",
+                order=(0, 1, 2), policy="migracion_minimo_peor_caso",
+                certificate=False, transicion01=True)
+
+    def test_the_standalone_verifier_under_python_39(self) -> None:
+        trips = ((30, 10, 60), (45, 20, 50), (60, 0, 40))
+        files = hetero_package(
+            CATALOGUE, TRANSITION, self.profile, 180, trips, "demo",
+            order=(0, 1, 2), policy="migracion_minimo_peor_caso",
+            certificate=True, transicion01=True)
+        candidates = [path for path in ("/usr/bin/python3", "python3")
+                      if Path(path).exists() or path == "python3"]
+        checked = False
+        with tempfile.TemporaryDirectory() as directory:
+            write_hetero_package(directory, files)
+            certificate = (Path(directory)
+                           / "CERTIFICADO_AUTOMATA_Y_TRANSICION01.json")
+            verifier = (Path(directory)
+                        / "verificar_automata_transicion01_autonomo.py")
+            pristine = certificate.read_bytes()
+            for python in candidates:
+                version = subprocess.run([python, "-V"],
+                                         capture_output=True, text=True)
+                text = (version.stdout + version.stderr).strip()
+                if "3.9" not in text:
+                    continue
+                checked = True
+                certificate.write_bytes(pristine)
+                accepted = subprocess.run(
+                    [python, "-B", str(verifier), str(certificate)],
+                    capture_output=True)
+                self.assertEqual(accepted.returncode, 0, accepted.stderr)
+                tampered = json.loads(pristine)
+                tampered["invariancia_condicional"]["invariantes"][
+                    "prefijos"] = 63
                 tampered["sha256"] = digest(tampered)
                 certificate.write_text(
                     canonical(tampered) + "\n", encoding="utf-8")

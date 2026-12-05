@@ -9221,3 +9221,640 @@ def verify_espectro_escenarios_certificate(certificate: dict, catalogue,
     if payload != expected:
         raise ValueError("the certificate does not match the rebuilt model")
     return 0
+
+
+# ---------------------------------------------------------------------------
+# H_ELQ_24: the memoryless quotient, the abrupt 0/1 law and the disjunction
+# of optimal placements.
+# ---------------------------------------------------------------------------
+
+H_ELQ_24_MEMLESS = (
+    "phi_memless: la particion mas gruesa que refina phi_valor y en la que "
+    "cada bloque B tiene, para cada duracion anunciada d, una clase hija "
+    "optima comun p_d en la interseccion de los conjuntos ArgMax de clases "
+    "hijas de todos sus estados; la transicion B -> p_d es no determinista "
+    "(basta que un hijo optimo caiga en p_d), de modo que el cociente no es "
+    "un automata deterministico pero conserva V*")
+H_ELQ_24_CLOSURE = (
+    "coste_incompatibilidad_accion = |Im(phi_memless)| - |Im(phi_valor)|; "
+    "coste_clausura_automata = |Im(phi_min-global)| - |Im(phi_memless)|; "
+    "su suma es |Im(phi_min-global)| - |Im(phi_valor)|")
+H_ELQ_24_RATIO = (
+    "para cada sigma y cada lambda, todo calendario compatible coloca todas "
+    "las llegadas, luego servidos = suma(d_i+tau) = offline(sigma) y el mejor "
+    "ratio condicional vale 1 si Omega_sigma(lambda)>0 y 0 si "
+    "Omega_sigma(lambda)=0; el conjunto vivo es un prefijo de la rejilla y "
+    "lambda_pleno(sigma)=lambda_crit(sigma)")
+H_ELQ_24_DISJUNCTION = (
+    "Delta_irreducible(lambda)>0 si y solo si el grafo alcanzable por "
+    "pi*_tie contiene un estado s y una duracion d con "
+    "ArgMax_full(s,d) inter ArgMax_adj(s,d) = vacio; en el caso del ejemplo "
+    "el testigo ya aparece en la raiz")
+
+
+def _transition_vectors(signature: tuple) -> list[tuple]:
+    """All transition vectors compatible with one class signature."""
+    out = [()]
+    for part in signature[3]:
+        out = [vector + (child,) for vector in out
+               for child in sorted(part[1])]
+    return out
+
+
+def _covered_by(signature: tuple, vector: tuple) -> bool:
+    parts = signature[3]
+    return all(vector[index] in parts[index][1]
+               for index in range(len(parts)))
+
+
+def _minimum_cover(signatures) -> tuple[int, tuple]:
+    """Exact minimum number of transition vectors covering every class."""
+    candidates = set()
+    for signature in signatures:
+        candidates.update(_transition_vectors(signature))
+    candidates = sorted(candidates)
+    coverage = {}
+    for vector in candidates:
+        mask = 0
+        for index, signature in enumerate(signatures):
+            if _covered_by(signature, vector):
+                mask |= 1 << index
+        coverage[vector] = mask
+    order = sorted((vector for vector in candidates if coverage[vector]),
+                   key=lambda vector: (-bin(coverage[vector]).count("1"),
+                                       vector))
+    full = (1 << len(signatures)) - 1
+    best = {"size": len(signatures) + 1, "choice": ()}
+
+    def walk(covered: int, chosen: tuple) -> None:
+        if covered == full:
+            if len(chosen) < best["size"]:
+                best["size"] = len(chosen)
+                best["choice"] = chosen
+            return
+        if len(chosen) >= best["size"]:
+            return
+        remaining = full & ~covered
+        target = (remaining & -remaining).bit_length() - 1
+        for vector in order:
+            mask = coverage[vector]
+            if mask >> target & 1 and mask & remaining:
+                walk(covered | mask, chosen + (vector,))
+
+    walk(0, ())
+    if best["size"] > len(signatures):
+        raise ValueError("the transition cover found no solution")
+    return best["size"], best["choice"]
+
+
+def _maximum_packing(signatures) -> int:
+    """A set of pairwise incompatible classes: a lower bound on the cover."""
+    count = len(signatures)
+    vectors = [set(_transition_vectors(signature))
+               for signature in signatures]
+    common = [[False] * count for _ in range(count)]
+    for left in range(count):
+        for right in range(left + 1, count):
+            shared = bool(vectors[left] & vectors[right])
+            common[left][right] = shared
+            common[right][left] = shared
+    best = 0
+
+    def walk(chosen: list, start: int) -> None:
+        nonlocal best
+        if len(chosen) + (count - start) <= best:
+            return
+        if start == count:
+            if len(chosen) > best:
+                best = len(chosen)
+            return
+        for index in range(start, count):
+            if all(not common[index][other] for other in chosen):
+                walk(chosen + [index], index + 1)
+
+    walk([], 0)
+    return best
+
+
+@dataclass(frozen=True)
+class ClosureRow:
+    """H_ELQ_24a: the value/memoryless/global clause decomposition."""
+
+    size: int
+    bookings: tuple[tuple[int, int, int], ...]
+    order: tuple[int, ...]
+    states: int
+    valor_classes: int
+    memless_classes: int
+    minimum_classes: int
+    suf_classes: int
+    incompat_cost: int
+    closure_cost: int
+    memless_value: Fraction
+    delta_memory: Fraction
+    groups: int
+    split_groups: int
+    histogram: tuple[tuple[int, int], ...]
+    packing_total: int
+    packing_equal: bool
+    min_refines: bool
+    memless_refines: bool
+    suf_refines: bool
+    witness: dict
+
+    @property
+    def total_cost(self) -> int:
+        return self.minimum_classes - self.valor_classes
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "citas": int(self.size),
+            "ventanas": [[int(duration), int(a), int(b)]
+                         for duration, a, b in self.bookings],
+            "orden": [int(index) for index in self.order],
+            "estados": int(self.states),
+            "clases": {
+                "valor": int(self.valor_classes),
+                "memless": int(self.memless_classes),
+                "min_global": int(self.minimum_classes),
+                "suficiencia": int(self.suf_classes),
+            },
+            "costes": {
+                "incompatibilidad_accion": int(self.incompat_cost),
+                "clausura_automata": int(self.closure_cost),
+                "total": int(self.total_cost),
+            },
+            "valor_memless": _json_fraction(self.memless_value),
+            "delta_memoria": _json_fraction(self.delta_memory),
+            "grupos": {
+                "total": int(self.groups),
+                "divididos": int(self.split_groups),
+                "histograma": dict((str(blocks), int(count))
+                                   for blocks, count in self.histogram),
+                "packing_total": int(self.packing_total),
+                "packing_igual": bool(self.packing_equal),
+            },
+            "refina": {
+                "memless_refina_valor": bool(self.memless_refines),
+                "min_global_refina_memless": bool(self.min_refines),
+                "suficiencia_refina_min_global": bool(self.suf_refines),
+            },
+            "testigo": self.witness,
+        }
+
+
+def _closure_rows(known, transition: int, profile, window: int, step: int,
+                  window_mode: str) -> tuple[ClosureRow, ...]:
+    """Measure ``phi_valor -> phi_memless -> phi_min-global`` on 3/4/5."""
+    rows = []
+    for size in (3, 4, 5):
+        windows = H_ELQ_16_CAUSAL_WINDOWS[:size]
+        bookings = tuple((known[0], a, b) for a, b in windows)
+        order = tuple(range(size))
+        game = _BoundedGame(known, transition, profile, window, step,
+                            window_mode, bookings, order)
+        states = sorted(game.closure(), key=lambda state: (state[0], state))
+        partition = _suficiencia_partition(game)
+        value = partition.value
+        ids, signatures = _minimum_partition(game, states, value)
+        class_value = dict((class_id, signatures[class_id][2])
+                           for class_id in signatures)
+        # phi_valor: merge every minimum class with the same (remaining, value)
+        by_group: dict[tuple, list[int]] = {}
+        for class_id in sorted(signatures):
+            signature = signatures[class_id]
+            by_group.setdefault((signature[1], signature[2]),
+                                []).append(class_id)
+        valor = len(by_group)
+        # phi_memless: cover every group by common per-duration child classes
+        block_of: dict[int, int] = {}
+        block_vector: dict[int, tuple] = {}
+        terminal_label: dict[tuple, int] = {}
+        block_value: dict[int, Fraction] = {}
+        histogram: dict[int, int] = {}
+        packing_total = 0
+        packing_equal = True
+        split_groups = 0
+        witness_group = None
+        for key in sorted(by_group, key=lambda item: (item[0], item[1])):
+            members = by_group[key]
+            terminal = key[0] == 0 or signatures[members[0]][0] == "t"
+            if terminal:
+                packing = 1
+                blocks = 1
+                vector = None
+            else:
+                group = [signatures[class_id] for class_id in members]
+                blocks, vector = _minimum_cover(group)
+                packing = _maximum_packing(group)
+            packing_total += packing
+            if packing != blocks:
+                packing_equal = False
+            histogram[blocks] = histogram.get(blocks, 0) + 1
+            if blocks > 1:
+                split_groups += 1
+            local_sizes: dict[int, int] = {}
+            for class_id in members:
+                signature = signatures[class_id]
+                if terminal:
+                    if key not in terminal_label:
+                        terminal_label[key] = new_block_label(block_vector,
+                                                              terminal_label)
+                    label = terminal_label[key]
+                    block_value.setdefault(label, class_value[class_id])
+                else:
+                    label = None
+                    for index, candidate in enumerate(vector):
+                        if _covered_by(signature, candidate):
+                            label = block_value_vector_label(
+                                block_vector, terminal_label, candidate)
+                            block_value.setdefault(
+                                label, min(class_value[candidate[position]]
+                                           for position in range(len(candidate))))
+                            break
+                    if label is None:
+                        raise ValueError("a minimum class has no covering "
+                                         "transition vector")
+                block_of[class_id] = label
+                local_sizes[label] = local_sizes.get(label, 0) + 1
+            used = len(local_sizes)
+            if used != blocks:
+                raise ValueError("the transition cover did not use every "
+                                 "chosen block")
+            if witness_group is None or blocks > witness_group[0]:
+                witness_group = (blocks, key, len(members),
+                                 tuple(sorted(local_sizes.values())))
+        memless = len(block_vector) + len(terminal_label)
+        member_classes: dict[int, list[int]] = {}
+        for class_id, label in block_of.items():
+            member_classes.setdefault(label, []).append(class_id)
+        for label, classes in member_classes.items():
+            for class_id in classes:
+                if block_value[label] != class_value[class_id]:
+                    raise ValueError("the memoryless quotient loses value")
+        root_label = block_of[ids[game.root]]
+        memless_value = block_value[root_label]
+        if memless_value != game.value:
+            raise ValueError("the memoryless root does not carry the value")
+        if memless < valor or memless > len(signatures):
+            raise ValueError("the memoryless quotient breaks the chain")
+        suf_to_min: dict[int, set] = {}
+        for state in states:
+            suf_to_min.setdefault(partition.ids[state], set()).add(ids[state])
+        suf_refines = all(len(group) == 1 for group in suf_to_min.values())
+        if not suf_refines:
+            raise ValueError("the sufficient quotient does not refine min")
+        blocks, key, members, block_sizes = witness_group
+        witness = {
+            "restantes": int(key[0]),
+            "valor": _json_fraction(key[1]),
+            "clases": int(members),
+            "bloques": int(blocks),
+            "miembros_por_bloque": list(block_sizes),
+        }
+        rows.append(ClosureRow(
+            size, bookings, order, len(states), valor, memless,
+            len(signatures), partition.classes,
+            memless - valor, len(signatures) - memless,
+            memless_value, game.value - memless_value,
+            valor, split_groups,
+            tuple(sorted(histogram.items())), packing_total, packing_equal,
+            True, True, suf_refines, witness))
+    return tuple(rows)
+
+
+def block_value_vector_label(block_vector: dict[int, tuple],
+                             terminal_label: dict[tuple, int],
+                             vector: tuple) -> int:
+    """The label of ``vector`` in the memoryless quotient, created if new."""
+    for label, known_vector in block_vector.items():
+        if known_vector == vector:
+            return label
+    label = len(block_vector) + len(terminal_label)
+    block_vector[label] = vector
+    return label
+
+
+def new_block_label(block_vector: dict[int, tuple],
+                    terminal_label: dict[tuple, int]) -> int:
+    """A fresh label for a terminal memoryless block."""
+    return len(block_vector) + len(terminal_label)
+
+
+@dataclass(frozen=True)
+class RatioRow:
+    """H_ELQ_24b: one scenario and its abrupt conditional ratio."""
+
+    sigma: tuple[int, ...]
+    omega_zero: int
+    omega_one: int
+    critico: Fraction | None
+    pleno: Fraction | None
+    contraccion: Fraction | None
+    vivos: int
+    puntos: int
+    servicio_completo: bool
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "sigma": [int(count) for count in self.sigma],
+            "omega_cero": int(self.omega_zero),
+            "omega_uno": int(self.omega_one),
+            "critico": (None if self.critico is None
+                        else _json_fraction(self.critico)),
+            "pleno": (None if self.pleno is None
+                      else _json_fraction(self.pleno)),
+            "contraccion": (None if self.contraccion is None
+                            else _json_fraction(self.contraccion)),
+            "vivos": int(self.vivos),
+            "puntos": int(self.puntos),
+            "servicio_completo": bool(self.servicio_completo),
+        }
+
+
+@dataclass(frozen=True)
+class DisjunctionRow:
+    """H_ELQ_24c: the root disjunction of full and adjusted optima."""
+
+    lam: Fraction
+    delta_irreducible: Fraction
+    disyuncion: bool
+    testigos: tuple[tuple, ...]
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "lambda": _json_fraction(self.lam),
+            "delta_irreducible": _json_fraction(self.delta_irreducible),
+            "disyuncion": bool(self.disyuncion),
+            "testigos": [
+                {
+                    "duracion": int(duration),
+                    "plenos": int(full_count),
+                    "ajustados": int(adjust_count),
+                    "valor_pleno": _json_fraction(full_value),
+                    "valor_ajustado": _json_fraction(adjust_value),
+                }
+                for duration, full_count, adjust_count, full_value, adjust_value
+                in self.testigos],
+        }
+
+
+def _ratio_transition_rows(cert, known, transition: int, profile, window: int,
+                           step: int, window_mode: str
+                           ) -> tuple[tuple[RatioRow, ...],
+                                      tuple[tuple[Fraction, int], ...], dict]:
+    candidates = cert.candidates
+    sequences = cert.sequences
+    matrix = cert.matrix
+    ratios = _ratio_census(known, transition, profile, window, step,
+                           window_mode, sequences)
+    rows = []
+    violations = 0
+    prefixes = 0
+    alive_points = 0
+    spectrum: dict[Fraction, int] = {}
+    for position, sigma in enumerate(sequences):
+        column = [matrix[index][position] for index in range(len(candidates))]
+        alive = [index for index in range(len(candidates))
+                 if column[index] > 0]
+        if alive == list(range(len(alive))):
+            prefixes += 1
+        critico = candidates[alive[-1]] if alive else None
+        pleno = critico if (alive and ratios[position]) else None
+        omega_zero = column[0]
+        omega_one = column[-1]
+        contraction = (None if omega_zero == 0
+                       else Fraction(omega_one, omega_zero))
+        if contraction is not None:
+            spectrum[contraction] = spectrum.get(contraction, 0) + 1
+        if omega_zero > 0 and not ratios[position]:
+            violations += 1
+        if alive:
+            alive_points += len(alive)
+        if omega_zero > 0 and not (0 <= omega_one <= omega_zero):
+            raise ValueError("the contraction leaves the unit interval")
+        rows.append(RatioRow(
+            tuple(sigma), int(omega_zero), int(omega_one), critico, pleno,
+            contraction, len(alive), len(candidates), ratios[position]))
+    total = len(rows)
+    alive_zero = sum(1 for row in rows if row.omega_zero > 0)
+    alive_one = sum(1 for row in rows if row.omega_one > 0)
+    positive = sorted(value for value in spectrum if value > 0)
+    invariants = {
+        "total": int(total),
+        "vivos_cero": int(alive_zero),
+        "muertos_cero": int(total - alive_zero),
+        "vivos_uno": int(alive_one),
+        "muertos_entre": int(alive_zero - alive_one),
+        "puntos_vivos": int(alive_points),
+        "prefijos": int(prefixes),
+        "violaciones_ratio": int(violations),
+        "indicador_vivo": all(row.servicio_completo == (row.omega_zero > 0)
+                              for row in rows),
+        "pleno_igual_critico": all(row.critico == row.pleno for row in rows),
+        "umbrales": sorted(set(_json_fraction(row.critico) for row in rows
+                               if row.critico is not None),
+                           key=_fraction_text_key),
+        "mejor_contraccion": (_json_fraction(max(positive))
+                              if positive else None),
+        "peor_contraccion_positiva": (_json_fraction(min(positive))
+                                      if positive else None),
+        "volumen_cero": int(sum(row.omega_zero for row in rows)),
+        "volumen_uno": int(sum(row.omega_one for row in rows)),
+    }
+    return tuple(rows), tuple(sorted(spectrum.items())), invariants
+
+
+def _fraction_text_key(text: str) -> Fraction:
+    """Order the rational strings used in the invariants."""
+    return Fraction(text)
+
+
+def _disjunction_rows(cert, known, transition: int, profile, window: int,
+                      step: int, window_mode: str
+                      ) -> tuple[tuple[DisjunctionRow, ...], dict]:
+    trips, bounds = _family_trips(known, transition, window)
+    rows = []
+    positives = 0
+    disjuntos = 0
+    total = Fraction(0, 1)
+    for index, lam in enumerate(cert.candidates):
+        game = _family_game(known, transition, profile, window, step,
+                            window_mode, trips, bounds, lam)
+        root = game.root
+        witnesses = []
+        for duration in game.catalogue:
+            if game.game.bounds[duration] < 0:
+                continue
+            children = game.placements(root, duration)
+            if not children:
+                continue
+            full_best = max(game.game._dp(*child) for child in children)
+            full = [child for child in children
+                    if game.game._dp(*child) == full_best]
+            adjust_best = max(game._dp(child) for child in children)
+            adjust = [child for child in children
+                      if game._dp(child) == adjust_best]
+            if not (set(full) & set(adjust)):
+                witnesses.append((duration, len(full), len(adjust),
+                                  full_best, adjust_best))
+        delta = (cert.tie_rows[index].value
+                 - cert.tie_rows[index].tie_value)
+        disyuncion = bool(witnesses)
+        if delta > 0:
+            positives += 1
+        if disyuncion:
+            disjuntos += 1
+        total += delta
+        rows.append(DisjunctionRow(lam, delta, disyuncion,
+                                   tuple(witnesses)))
+    invariants = {
+        "total": int(len(rows)),
+        "positivos": int(positives),
+        "disyuntos": int(disjuntos),
+        "equivalencia": all((row.delta_irreducible > 0) == row.disyuncion
+                            for row in rows),
+        "violaciones": sum(1 for row in rows
+                           if (row.delta_irreducible > 0)
+                           != row.disyuncion),
+        "suma_irreducible": _json_fraction(total),
+    }
+    return tuple(rows), invariants
+
+
+@dataclass(frozen=True)
+class AutomataTransicionCertificate:
+    """H_ELQ_24: closure decomposition, 0/1 law and optimum disjunction."""
+
+    catalogue: tuple[int, ...]
+    profile: tuple[tuple[int, ...], ...]
+    window: int
+    step: int
+    transition: int
+    window_mode: str
+    trips: tuple[tuple[int, int, int], ...]
+    bounds: tuple[int, ...]
+    denominators: tuple[int, ...]
+    candidates: tuple[Fraction, ...]
+    closure: tuple[ClosureRow, ...]
+    ratio_rows: tuple[RatioRow, ...]
+    ratio_spectrum: tuple[tuple[Fraction, int], ...]
+    ratio_invariants: dict
+    disjunction_rows: tuple[DisjunctionRow, ...]
+    disjunction_invariants: dict
+
+    def as_dict(self) -> dict[str, object]:
+        chain = [[row.valor_classes, row.memless_classes,
+                  row.minimum_classes, row.suf_classes]
+                 for row in self.closure]
+        strict = all(left < middle < right < later
+                     for left, middle, right, later in chain)
+        identity = all(
+            row.incompat_cost + row.closure_cost
+            == row.minimum_classes - row.valor_classes
+            for row in self.closure)
+        return {
+            "politica": MINIMAX_POLICY,
+            "catalogo": [int(duration) for duration in self.catalogue],
+            "perfil": [list(station) for station in self.profile],
+            "ventana": int(self.window),
+            "paso": int(self.step),
+            "transicion": int(self.transition),
+            "modo_ventanas": self.window_mode,
+            "familia": {
+                "citas": [[int(duration), int(a), int(b)]
+                          for duration, a, b in self.trips],
+                "cotas": [int(bound) for bound in self.bounds],
+                "definicion": H_ELQ_20_FAMILY,
+            },
+            "descomposicion_clausura": {
+                "definicion": H_ELQ_24_MEMLESS,
+                "cascada": H_ELQ_24_CLOSURE,
+                "filas": [row.as_dict() for row in self.closure],
+                "cadena": {
+                    "orden": ["valor", "memless", "min_global",
+                              "suficiencia"],
+                    "clases": chain,
+                    "estricta": bool(strict),
+                    "identidad": bool(identity),
+                },
+            },
+            "invariancia_condicional": {
+                "definicion": H_ELQ_24_RATIO,
+                "total": int(len(self.ratio_rows)),
+                "filas": [row.as_dict() for row in self.ratio_rows],
+                "espectro": [
+                    {"contraccion": _json_fraction(value),
+                     "cuenta": int(count)}
+                    for value, count in self.ratio_spectrum],
+                "invariantes": dict(self.ratio_invariants),
+            },
+            "disyuncion_optimos": {
+                "definicion": H_ELQ_24_DISJUNCTION,
+                "total": int(len(self.disjunction_rows)),
+                "filas": [row.as_dict() for row in self.disjunction_rows],
+                "invariantes": dict(self.disjunction_invariants),
+            },
+            "hash_scope": "canonical JSON of this object without the sha256 "
+                          "field",
+        }
+
+
+def automata_transicion_certificate(catalogue=(30, 45, 60, 90),
+                                    transition: int = 10,
+                                    profile=((30, 45), (30, 60, 90)),
+                                    window: int = 180, step: int = 30,
+                                    window_mode: str = "holgada"
+                                    ) -> AutomataTransicionCertificate:
+    """Build the H_ELQ_24 closure, ratio and disjunction certificate."""
+    known, checked = _checked(catalogue, transition, (profile,))
+    return _automata_transicion_certificate(known, transition, checked[0],
+                                            window, step, window_mode)
+
+
+@lru_cache(maxsize=None)
+def _automata_transicion_certificate(known, transition: int, profile,
+                                     window: int, step: int, window_mode: str
+                                     ) -> AutomataTransicionCertificate:
+    known, checked = _checked(known, transition, (profile,))
+    if len(known) < 3:
+        raise ValueError("the transition certificate needs three durations")
+    _check_window(window)
+    _check_positive(step, "step")
+    if window_mode not in ("holgada", "ajustada"):
+        raise ValueError(f"unknown window mode {window_mode!r}")
+    if window_mode == "holgada" and step != 30:
+        raise ValueError("the slack window ignores the step; the transition "
+                         "certificate fixes it at 30")
+    trips, bounds = _family_trips(known, transition, window)
+    candidates, denominators = _family_candidates(trips, bounds)
+    comp = _compresion_tiebreak_certificate(known, transition, checked[0],
+                                            window, step, window_mode)
+    closure = _closure_rows(known, transition, checked[0], window, step,
+                            window_mode)
+    ratio_rows, spectrum, invariants = _ratio_transition_rows(
+        comp, known, transition, checked[0], window, step, window_mode)
+    disjunction_rows, disjunction_invariants = _disjunction_rows(
+        comp, known, transition, checked[0], window, step, window_mode)
+    return AutomataTransicionCertificate(
+        known, checked[0], window, step, transition, window_mode, trips,
+        bounds, denominators, candidates, closure, ratio_rows, spectrum,
+        invariants, disjunction_rows, disjunction_invariants)
+
+
+def verify_automata_transicion_certificate(certificate: dict, catalogue,
+                                           transition: int, profile,
+                                           window: int, step: int,
+                                           window_mode: str) -> int:
+    """Rebuild H_ELQ_24 and require the declared object field by field."""
+    if not isinstance(certificate, dict):
+        raise ValueError("the certificate is not an object")
+    payload = dict(certificate)
+    payload.pop("sha256", None)
+    if payload.get("politica") != MINIMAX_POLICY:
+        raise ValueError("the certificate is not a minimax certificate")
+    expected = automata_transicion_certificate(
+        catalogue, transition, profile, window, step, window_mode).as_dict()
+    if payload != expected:
+        raise ValueError("the certificate does not match the rebuilt model")
+    return 0

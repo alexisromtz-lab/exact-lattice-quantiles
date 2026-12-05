@@ -55,7 +55,8 @@ from .hetero import (capacity_oracle_package, case_from_data, example_case,
                      relocation_sweep, verify_hetero_receipt_text,
                      write_hetero_package)
 from .minimax import (H_ELQ_8_FLOOR, H_ELQ_9_WITNESS_WINDOW,
-                      MINIMAX_POLICY, compresion_tiebreak_certificate,
+                      MINIMAX_POLICY, automata_transicion_certificate,
+                      compresion_tiebreak_certificate,
                       dual_minimax_certificate,
                       espectro_escenarios_certificate,
                       ladder_certificate, migration_cost_curve,
@@ -1984,6 +1985,45 @@ def _self_test() -> int:
             Fraction(0, 1), Fraction(0, 1), Fraction(0, 1)),
            (Fraction(23, 35), Fraction(1, 1), 73, Fraction(0, 1),
             Fraction(32, 51), Fraction(32, 51), Fraction(0, 1))])
+    aut = automata_transicion_certificate()
+    check("the closure chain is 48 < 66 < 68 < 84, 132 < 220 < 221 < 263 and "
+          "297 < 628 < 631 < 737, with costs 18+2, 88+1 and 331+3",
+          [(row.valor_classes, row.memless_classes, row.minimum_classes,
+            row.suf_classes, row.incompat_cost, row.closure_cost)
+           for row in aut.closure],
+          [(48, 66, 68, 84, 18, 2), (132, 220, 221, 263, 88, 1),
+           (297, 628, 631, 737, 331, 3)])
+    check("the transition splits 12/39/103 groups while exact cover equals "
+          "maximum packing in every group",
+          [(row.split_groups, row.packing_equal) for row in aut.closure],
+          [(12, True), (39, True), (103, True)])
+    check("the conditional ratio is 1 exactly on live scenarios: 64 alive at "
+          "zero, 50 dead, 31 alive at one, 9952 live points, 0 violations",
+          (aut.ratio_invariants["total"], aut.ratio_invariants["vivos_cero"],
+           aut.ratio_invariants["muertos_cero"],
+           aut.ratio_invariants["vivos_uno"],
+           aut.ratio_invariants["muertos_entre"],
+           aut.ratio_invariants["puntos_vivos"],
+           aut.ratio_invariants["prefijos"],
+           aut.ratio_invariants["violaciones_ratio"],
+           aut.ratio_invariants["indicador_vivo"],
+           aut.ratio_invariants["pleno_igual_critico"],
+           aut.ratio_invariants["umbrales"],
+           aut.ratio_invariants["mejor_contraccion"],
+           aut.ratio_invariants["peor_contraccion_positiva"],
+           aut.ratio_invariants["volumen_cero"],
+           aut.ratio_invariants["volumen_uno"]),
+          (64, 50, 14, 31, 19, 9952, 64, 0, True, True,
+           ["3/8", "7/8", "1/1"], "3/8", "4/47", 4672, 1008))
+    check("the irreducible regret is positive exactly on the 8 disjunctions, "
+          "0 violations and sums to 32/51",
+          (aut.disjunction_invariants["total"],
+           aut.disjunction_invariants["positivos"],
+           aut.disjunction_invariants["disyuntos"],
+           aut.disjunction_invariants["equivalencia"],
+           aut.disjunction_invariants["violaciones"],
+           aut.disjunction_invariants["suma_irreducible"]),
+          (211, 8, 8, True, 0, "32/51"))
     return RC_OK if ok else RC_ABOVE_CEILING
 
 
@@ -2351,7 +2391,8 @@ def _print_hetero_receipt(data: dict[str, object], name: str | None,
                          reticle: bool = False,
                          sufficiency: bool = False,
                          compression: bool = False,
-                         spectrum: bool = False) -> int:
+                         spectrum: bool = False,
+                         transicion01: bool = False) -> int:
     """The heterogeneous receipt from a JSON case, or its three-file package."""
     case = case_from_data(data)
     label = name if name is not None else case["rotulo"]
@@ -2401,6 +2442,9 @@ def _print_hetero_receipt(data: dict[str, object], name: str | None,
         if spectrum:
             raise ValueError("--certificado-espectro-escenarios needs "
                              "--paquete-diagnostico")
+        if transicion01:
+            raise ValueError("--certificado-automata-transicion01 needs "
+                             "--paquete-diagnostico")
         print(hetero_receipt_text(case["catalogo"], case["transicion"],
                                   case["catalogos"], case["ventana"], bookings,
                                   label, cancelled, case["cancelacion_en"]))
@@ -2410,7 +2454,7 @@ def _print_hetero_receipt(data: dict[str, object], name: str | None,
                          "--salida-dir")
     certificate = (certificate or orbit or window_certificate or bisimulation
                    or dual_minimax or ladder or phase_causal or reticle
-                   or sufficiency or compression or spectrum)
+                   or sufficiency or compression or spectrum or transicion01)
     files = hetero_package(case["catalogo"], case["transicion"],
                            case["catalogos"], case["ventana"], bookings, label,
                            cancelled, case["cancelacion_en"],
@@ -2424,7 +2468,8 @@ def _print_hetero_receipt(data: dict[str, object], name: str | None,
                            reticle=reticle,
                            sufficiency=sufficiency,
                            compression=compression,
-                           spectrum=spectrum)
+                           spectrum=spectrum,
+                           transicion01=transicion01)
     for path in write_hetero_package(output_dir, files):
         print(path)
     return RC_OK
@@ -3362,6 +3407,14 @@ def build_parser() -> argparse.ArgumentParser:
              " and the 211 x 64 survival atlas of the duration scenarios, with"
              " one standalone verifier; implies --certificado-bellman")
     p_demand_receipt.add_argument(
+        "--certificado-automata-transicion01", action="store_true",
+        help="with --paquete-diagnostico and a migration policy, add the"
+             " H_ELQ_24 decomposition phi_valor <= phi_memless <= phi_min-"
+             "global with its incompatibility and closure costs, the 0/1 law"
+             " of the conditional ratio per duration scenario, and the"
+             " disjunction of full and adjusted optima, with one standalone"
+             " verifier; implies --certificado-bellman")
+    p_demand_receipt.add_argument(
         "--certificado-espectro-escenarios", action="store_true",
         help="with --paquete-diagnostico and a migration policy, add the"
              " H_ELQ_23 coarsest global control quotient phi_min-global and"
@@ -3883,7 +3936,8 @@ def main(argv: list[str] | None = None) -> int:
                                              args.certificado_reticulo_observacion,
                                              args.certificado_suficiencia_voi,
                                              args.certificado_compresion_tiebreak,
-                                             args.certificado_espectro_escenarios)
+                                             args.certificado_espectro_escenarios,
+                                             args.certificado_automata_transicion01)
             if args.certificado_bellman_orbita:
                 raise ValueError("--certificado-bellman-orbita needs "
                                  "--desde-json and --paquete-diagnostico")
@@ -3913,6 +3967,9 @@ def main(argv: list[str] | None = None) -> int:
                                  "--desde-json and --paquete-diagnostico")
             if args.certificado_espectro_escenarios:
                 raise ValueError("--certificado-espectro-escenarios needs "
+                                 "--desde-json and --paquete-diagnostico")
+            if args.certificado_automata_transicion01:
+                raise ValueError("--certificado-automata-transicion01 needs "
                                  "--desde-json and --paquete-diagnostico")
             if (args.durations is None or args.window is None
                     or args.demanda is None):

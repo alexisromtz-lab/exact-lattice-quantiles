@@ -3747,6 +3747,107 @@ thresholds on the `211`-point grid, not a continuous survival function; and
 `eta_tie` measures the tie-break share of that discrete integral, not of the
 per-step regret.
 
+## Automaton closure, the 0/1 transition law and the disjunction of optima
+
+H_ELQ_24 splits the distance between the value partition and the global
+minimum quotient into two exact costs, proves that the conditional ratio is an
+indicator, and identifies the irreducible regret with a disjunction of optima.
+The certificate is `CERTIFICADO_AUTOMATA_Y_TRANSICION01.json`;
+`--certificado-automata-transicion01` emits it with its own standalone
+verifier, sits under `--paquete-diagnostico` with `--desde-json`, and implies
+`--certificado-bellman`.  It adds only files.
+
+**24a, the closure cost.**  `phi_valor` merges minimum classes by
+`(remaining, value)`.  `phi_memless` is the coarsest partition refining
+`phi_valor` in which every block has, for each announced duration `d`, a
+common optimal child class: the block transitions non-deterministically to any
+child class that lies in the intersection of the blocks' optimal choices.
+`phi_min-global` is the deterministic global quotient of H_ELQ_23.  The
+decomposition is
+
+```
+coste_incompatibilidad_accion = |Im(phi_memless)| - |Im(phi_valor)|
+coste_clausura_automata      = |Im(phi_min-global)| - |Im(phi_memless)|
+```
+
+and the two costs add up to `|Im(phi_min-global)| - |Im(phi_valor)|`:
+
+| citas | valor | memless | min-global | suficiencia | incompat. | clausura | total |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `3` | `48` | `66` | `68` | `84` | `18` | `2` | `20` |
+| `4` | `132` | `220` | `221` | `263` | `88` | `1` | `89` |
+| `5` | `297` | `628` | `631` | `737` | `331` | `3` | `334` |
+
+so `48 < 66 < 68 < 84`, `132 < 220 < 221 < 263` and `297 < 628 < 631 < 737`.
+The value partition has `48`, `132` and `297` groups; grouping them by exact
+cover of their per-duration optimal child classes splits `12`, `39` and `103`
+of them into several transition blocks, giving the `66`, `220` and `628`
+memless classes.  The block-count histograms are
+`{1:36, 2:6, 3:6}`, `{1:93, 2:13, 3:12, 4:9, 5:2, 6:2, 7:1}` and
+`{1:194, 2:40, 3:11, 4:19, 5:9, 6:8, 7:5, 8:2, 9:3, 10:2, 11:1, 12:1, 13:1,
+18:1}`.  Exact cover and maximum packing coincide in every group, so the
+`phi_memless` size is also the maximum number of blocks that could have been
+kept apart on transition evidence alone.  The memless value equals the root
+value (`Delta_memoria = 0`), and `phi_suf` refines `phi_min-global`.
+
+The first reading of 24a, by announced durations, was discarded: the set of
+optimal durations is a move of the adversary, not of the controller, so a
+duration-level partition would claim memory the controller does not hold.
+`phi_memless` is therefore defined at group level, one optimal child class per
+duration and per `(remaining, value)` group.
+
+**24b, the 0/1 law.**  For each of the `64` scenario sequences `sigma`, every
+compatible calendar places every arrival, hence the conditional ratio
+`Omega_sigma(lambda) / offline(sigma)` is exactly `1` when
+`Omega_sigma(lambda) > 0` and `0` when the volume is zero.  The live set is a
+prefix of the `211`-point grid, so `lambda_pleno(sigma) = lambda_crit(sigma)`.
+The certificate records:
+
+| medida | valor |
+| --- | --- |
+| escenarios | `64` |
+| vivos en `lambda = 0` | `50` |
+| muertos en `lambda = 0` | `14` |
+| vivos en `lambda = 1` | `31` |
+| muertos entre extremos | `19` |
+| puntos vivos | `9952` |
+| prefijos | `64` |
+| violaciones del ratio | `0` |
+| umbrales | `3/8`, `7/8`, `1` |
+| mejor contraccion | `3/8` |
+| peor contraccion positiva | `4/47` |
+| volumen `lambda = 0 -> 1` | `4672 -> 1008` |
+
+The contraction spectrum is `{0: 19, 4/47: 2, 2/23: 1, 1/6: 6, 12/47: 1,
+8/31: 2, 7/24: 15, 3/10: 1, 4/13: 2, 3/8: 1}`: of the `50` scenarios live at
+`lambda = 0`, `19` die before the end and the rest contract to between `4/47`
+and `3/8`; the `14` scenarios dead at zero have no contraction.
+
+**24c, the disjunction of optima.**  `Delta_irreducible(lambda) > 0` if and
+only if the state graph reachable under `pi*_tie` contains a state `s` and a
+duration `d` such that `ArgMax_full(s,d) cap ArgMax_adj(s,d) = empty`.  In
+this family the witness already appears at the root.  Over the `211`
+candidates there are `8` positive irreducible regrets and `8` disjunctions,
+with `0` violations of the equivalence; their sum is `32/51`, exactly the
+`S_irreducible` of H_ELQ_23.  The check is also run on every state reachable
+by `pi*_tie`, not only on the root, with no discrepancy.
+
+**24d, the verifier.**  `verificar_automata_transicion01_autonomo.py` rebuilds
+the family from the header, the value/memless/min-global chain with its costs,
+the `64` scenario ratios with their prefixes and thresholds, and the `211`
+disjunction rows.  It imports no package, runs under Python 3.9, returns `0` on
+the pristine certificate and `1` on a changed byte or on any changed field
+with a recomputed `sha256`.
+
+The frontier is local: this family, the `holgada` window, `3/4/5`
+appointments and calendars that place every appointment.  `phi_memless` is the
+coarsest partition of its group signature with a common optimal child per
+duration, not the coarsest value-preserving non-deterministic quotient of
+every possible signature; the 0/1 law is stated for scenarios whose compatible
+calendars place every arrival, not for arbitrary cancellations; and 24c
+identifies the irreducible term with one root-level disjunction witness, not
+with a per-step decomposition of every policy.
+
 ## Exactness
 
 Everything the library computes and returns is `int` or
@@ -3761,8 +3862,8 @@ located with `Fraction` and confirmed with `int`, floors included.
 ## Verification
 
 ```
-python -m unittest discover -s tests -t .     # 852 tests, 2,490 subtests
-exact-lattice-quantiles --self-test           # 211 checks, RC 0
+python -m unittest discover -s tests -t .     # 860 tests, 2,490 subtests
+exact-lattice-quantiles --self-test           # 215 checks, RC 0
 exact-lattice-quantiles median-oracle --max-period 6000    # 0 splits, RC 0
 exact-lattice-quantiles agenda-minimax --migrate --first 180 --last 360
 # no migration 4/9, rho_mig* 11/20, delta_irrev 19/180, congestion 351405, RC 0
@@ -3780,6 +3881,8 @@ python3 verificar_compresion_tiebreak_autonomo.py CERTIFICADO_COMPRESION_TIEBREA
 # compressed 84/263/737, 349/315 + 32/51, 211 x 64 atlas, 0 violations: RC 0
 python3 verificar_espectro_escenarios_autonomo.py CERTIFICADO_ESPECTRO_ESCENARIOS.json
 # min-global 68/221/631, 4 strata, eta_tie 5933/9293, memory 0: RC 0
+python3 verificar_automata_transicion01_autonomo.py CERTIFICADO_AUTOMATA_Y_TRANSICION01.json
+# closure 48+18+2/132+88+1/297+331+3, 0 ratio violations, 8 disjunctions: RC 0
 ```
 
 The suite anchors each number quoted above to the function that produces it,
