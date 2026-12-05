@@ -6239,3 +6239,616 @@ def verify_phase_certificate(certificate: dict, catalogue, transition: int,
     if payload != expected:
         raise ValueError("the certificate does not match the rebuilt model")
     return 0
+
+
+# ---------------------------------------------------------------------------
+# H_ELQ_20: the lattice of observations, the discrete volume of the calendar
+# polytope and the split of the causal regret into a window term and a causal
+# term.  The chain ``olvida_ocupacion <= bisimulacion <= canonical_state`` is
+# measured on 3/4/5 appointments; every candidate of the H_ELQ_17c family
+# carries ``V*_[0,B] - V^pi_[a,b] = Delta_ventana + Delta_causal`` and the
+# discrete volume ``Omega(lambda)`` of the feasible calendars is swept beside
+# the value, so a volumetric prune and a value fall are not confused.
+# ---------------------------------------------------------------------------
+
+H_ELQ_20_OLVIDA = "olvida_ocupacion"
+H_ELQ_20_BISIM = "bisimulacion"
+H_ELQ_20_CANON = "canonical_state"
+H_ELQ_20_CHAIN = (H_ELQ_20_OLVIDA, H_ELQ_20_BISIM, H_ELQ_20_CANON)
+H_ELQ_20_IDENTITY = (
+    "V*_[0,B] - V^pi_[a,b] = Delta_ventana + Delta_causal; "
+    "Delta_ventana = V*_[0,B] - V*_[a,b]; "
+    "Delta_causal = V*_[a,b] - V^pi_[a,b]")
+H_ELQ_20_VOLUME = (
+    "Omega(lambda) = sum_{sigma in C^3} # {calendarios completos factibles "
+    "para sigma}; las tres citas se colocan y los descartes no cuentan")
+H_ELQ_20_LATTICE = (
+    "phi_olvida <= phi_bisim <= phi_canon: cada proyeccion refina la "
+    "anterior; Delta_memoria(phi) = V* - V^phi(raiz)")
+H_ELQ_20_FAMILY = (
+    "a_i(lambda)=floor(lambda*a_i); "
+    "b_i(lambda)=floor((1-lambda)*B_i+lambda*b_i), "
+    "lambda in Q cap [0,1]")
+
+
+@dataclass(frozen=True)
+class ObservationFiber:
+    """The widest fibre of ``olvida_ocupacion`` and its bisimulation split."""
+
+    key: tuple
+    spread: Fraction
+    bisim_classes: int
+    left: tuple
+    right: tuple
+    left_value: Fraction
+    right_value: Fraction
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "clave": [int(self.key[0]), int(self.key[1]),
+                      [int(count) for count in self.key[2]]],
+            "dispersion": _json_fraction(self.spread),
+            "clases_bisim": int(self.bisim_classes),
+            "s1": _state_json(self.left),
+            "s2": _state_json(self.right),
+            "s1_valor": _json_fraction(self.left_value),
+            "s2_valor": _json_fraction(self.right_value),
+        }
+
+
+@dataclass(frozen=True)
+class ObservationRow:
+    """One 3/4/5 instance measured across the projection chain."""
+
+    size: int
+    bookings: tuple[tuple[int, int, int], ...]
+    order: tuple[int, ...]
+    states: int
+    olvida_classes: int
+    olvida_value_conflicts: int
+    olvida_action_conflicts: int
+    olvida_value: Fraction
+    olvida_delta: Fraction
+    bisim_classes: int
+    bisim_value_conflicts: int
+    bisim_action_conflicts: int
+    bisim_value: Fraction
+    bisim_delta: Fraction
+    canonical_classes: int
+    canonical_value_conflicts: int
+    canonical_action_conflicts: int
+    canonical_value: Fraction
+    canonical_delta: Fraction
+    bisim_refines_olvida: bool
+    canonical_refines_bisim: bool
+    fiber: ObservationFiber
+
+    @property
+    def delta_dof(self) -> int:
+        return self.bisim_classes - self.olvida_classes
+
+    @property
+    def surcharge(self) -> int:
+        return self.canonical_classes - self.bisim_classes
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "citas": int(self.size),
+            "ventanas": [[int(duration), int(a), int(b)]
+                         for duration, a, b in self.bookings],
+            "orden": [int(index) for index in self.order],
+            "estados": int(self.states),
+            "olvida": {
+                "phi": H_ELQ_20_OLVIDA,
+                "clases": int(self.olvida_classes),
+                "conflictos_valor": int(self.olvida_value_conflicts),
+                "conflictos_accion": int(self.olvida_action_conflicts),
+                "valor": _json_fraction(self.olvida_value),
+                "delta": _json_fraction(self.olvida_delta),
+            },
+            "bisimulacion": {
+                "phi": H_ELQ_20_BISIM,
+                "clases": int(self.bisim_classes),
+                "conflictos_valor": int(self.bisim_value_conflicts),
+                "conflictos_accion": int(self.bisim_action_conflicts),
+                "valor": _json_fraction(self.bisim_value),
+                "delta": _json_fraction(self.bisim_delta),
+            },
+            "canonica": {
+                "phi": H_ELQ_20_CANON,
+                "clases": int(self.canonical_classes),
+                "conflictos_valor": int(self.canonical_value_conflicts),
+                "conflictos_accion": int(self.canonical_action_conflicts),
+                "valor": _json_fraction(self.canonical_value),
+                "delta": _json_fraction(self.canonical_delta),
+            },
+            "delta_dof": int(self.delta_dof),
+            "sobrecosto": int(self.surcharge),
+            "refina_bisim_olvida": bool(self.bisim_refines_olvida),
+            "refina_canonica_bisim": bool(self.canonical_refines_bisim),
+            "fibra": self.fiber.as_dict(),
+        }
+
+
+@dataclass(frozen=True)
+class RegretPoint:
+    """One candidate with the window/causal split of its regret."""
+
+    lam: Fraction
+    value: Fraction
+    full_value: Fraction
+    policy_value: Fraction
+    window_delta: Fraction
+    causal_delta: Fraction
+    policy_type: tuple
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "lambda": _json_fraction(self.lam),
+            "valor": _json_fraction(self.value),
+            "valor_pleno": _json_fraction(self.full_value),
+            "valor_politica": _json_fraction(self.policy_value),
+            "delta_ventana": _json_fraction(self.window_delta),
+            "delta_causal": _json_fraction(self.causal_delta),
+            "tipo_politica": _phase_type_json(self.policy_type),
+        }
+
+
+@dataclass(frozen=True)
+class SplitChange:
+    """One strict change of a split term between consecutive candidates."""
+
+    previous: Fraction
+    current: Fraction
+    before: Fraction
+    after: Fraction
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "desde": _json_fraction(self.previous),
+            "hacia": _json_fraction(self.current),
+            "antes": _json_fraction(self.before),
+            "despues": _json_fraction(self.after),
+        }
+
+
+@dataclass(frozen=True)
+class PlateauReading:
+    """A policy change that keeps ``V*`` constant, read as a split."""
+
+    previous: Fraction
+    current: Fraction
+    value: Fraction
+    previous_policy: Fraction
+    current_policy: Fraction
+    previous_causal: Fraction
+    current_causal: Fraction
+    extra_loss: Fraction
+    tie_break_symmetry: bool
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "desde": _json_fraction(self.previous),
+            "hacia": _json_fraction(self.current),
+            "valor": _json_fraction(self.value),
+            "politica_desde": _json_fraction(self.previous_policy),
+            "politica_hacia": _json_fraction(self.current_policy),
+            "causal_desde": _json_fraction(self.previous_causal),
+            "causal_hacia": _json_fraction(self.current_causal),
+            "perdida_adicional": _json_fraction(self.extra_loss),
+            "simetria_desempate": bool(self.tie_break_symmetry),
+        }
+
+
+@dataclass(frozen=True)
+class VolumePoint:
+    """One candidate with the discrete volume and the linear box census."""
+
+    lam: Fraction
+    omega: int
+    box: int
+    value: Fraction
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "lambda": _json_fraction(self.lam),
+            "volumen": int(self.omega),
+            "caja": int(self.box),
+            "valor": _json_fraction(self.value),
+        }
+
+
+@dataclass(frozen=True)
+class VolumeFall:
+    """One value fall read against the volumetric prune that contains it."""
+
+    previous: Fraction
+    current: Fraction
+    loss: Fraction
+    previous_omega: int
+    current_omega: int
+
+    @property
+    def pruned(self) -> bool:
+        return self.current_omega < self.previous_omega
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "desde": _json_fraction(self.previous),
+            "hacia": _json_fraction(self.current),
+            "perdida": _json_fraction(self.loss),
+            "volumen_desde": int(self.previous_omega),
+            "volumen_hacia": int(self.current_omega),
+            "poda": bool(self.pruned),
+        }
+
+
+def _count_calendars(catalogue, profile, window: int, transition: int,
+                     caps, windows) -> int:
+    """Complete calendars of one order, counted on ``(position, occupancy)``.
+
+    The served minutes and the realised multiset do not affect feasibility, so
+    the count collapses the game state to the position and the occupancy and
+    stays exact: every leaf places the three arrivals, a discarded duration
+    contributes no calendar.
+    """
+    size = len(windows)
+
+    @lru_cache(maxsize=None)
+    def count(position: int, busy: tuple) -> int:
+        if position == size:
+            return 1
+        a, b = windows[position]
+        total = 0
+        for duration in catalogue:
+            bound = caps[duration]
+            if bound < 0:
+                continue
+            high = min(b, bound)
+            if high < a:
+                continue
+            cycle = duration + transition
+            for station, offered in enumerate(profile):
+                if duration not in offered:
+                    continue
+                for start in _wait_starts(busy[station], a, high, cycle,
+                                          window):
+                    spans = tuple(sorted(busy[station]
+                                         + ((start, start + cycle),)))
+                    total += count(position + 1,
+                                   busy[:station] + (spans,)
+                                   + busy[station + 1:])
+        return total
+
+    return count(0, tuple(() for _ in profile))
+
+
+def _observation_volume(catalogue, transition, profile, window: int, step: int,
+                        window_mode: str, trips, bounds, lam: Fraction) -> int:
+    """``Omega(lambda)``: complete feasible calendars over the three orders."""
+    windows = _family_windows(trips, bounds, lam)
+    slack = step if window_mode == "ajustada" else 0
+    caps = {duration: window - duration - transition - slack
+            for duration in catalogue}
+    total = 0
+    for order in permutations(range(len(trips))):
+        assigned = tuple((windows[index][1], windows[index][2])
+                         for index in order)
+        total += _count_calendars(catalogue, profile, window, transition,
+                                  caps, assigned)
+    return total
+
+
+def _observation_box(trips, bounds, lam: Fraction) -> int:
+    """``T(lambda) = sum_i (b_i - a_i + 1)``: the linear start-minute box."""
+    windows = _family_windows(trips, bounds, lam)
+    return sum(b - a + 1 for _, a, b in windows)
+
+
+def _split_changes(points, name: str) -> tuple[SplitChange, ...]:
+    """Every strict change of ``name`` between consecutive candidates."""
+    changes = []
+    for index in range(1, len(points)):
+        before = getattr(points[index - 1], name)
+        after = getattr(points[index], name)
+        if before != after:
+            changes.append(SplitChange(points[index - 1].lam,
+                                       points[index].lam, before, after))
+    return tuple(changes)
+
+
+def _value_census(points, name: str) -> tuple[tuple[Fraction, int], ...]:
+    """The distinct values of ``name`` and their counts, largest first."""
+    counts: dict[Fraction, int] = {}
+    for point in points:
+        value = getattr(point, name)
+        counts[value] = counts.get(value, 0) + 1
+    return tuple((value, counts[value])
+                 for value in sorted(counts, reverse=True))
+
+
+@dataclass(frozen=True)
+class ReticuloCertificate:
+    """H_ELQ_20: observation lattice, regret split and discrete volume."""
+
+    catalogue: tuple[int, ...]
+    profile: tuple[tuple[int, ...], ...]
+    window: int
+    step: int
+    transition: int
+    window_mode: str
+    trips: tuple[tuple[int, int, int], ...]
+    bounds: tuple[int, ...]
+    denominators: tuple[int, ...]
+    candidates: tuple[Fraction, ...]
+    lattice: tuple[ObservationRow, ...]
+    points: tuple[RegretPoint, ...]
+    jumps_value: tuple[SplitChange, ...]
+    jumps_full: tuple[SplitChange, ...]
+    jumps_policy: tuple[SplitChange, ...]
+    jumps_window: tuple[SplitChange, ...]
+    jumps_causal: tuple[SplitChange, ...]
+    plateaus: tuple[PlateauReading, ...]
+    volume: tuple[VolumePoint, ...]
+    volume_prunes: int
+    box_prunes: int
+    falls: tuple[VolumeFall, ...]
+    neutral_prunes: int
+
+    @property
+    def prunes_with_fall(self) -> int:
+        return sum(1 for fall in self.falls if fall.pruned)
+
+    def as_dict(self) -> dict[str, object]:
+        means = [
+            ("valor", self.jumps_value, "value"),
+            ("valor_pleno", self.jumps_full, "full_value"),
+            ("valor_politica", self.jumps_policy, "policy_value"),
+            ("delta_ventana", self.jumps_window, "window_delta"),
+            ("delta_causal", self.jumps_causal, "causal_delta"),
+        ]
+        censuses = {}
+        for label, _, attribute in means:
+            values = _value_census(self.points, attribute)
+            censuses[label] = [
+                {"valor": _json_fraction(value), "puntos": int(count)}
+                for value, count in values]
+        return {
+            "politica": MINIMAX_POLICY,
+            "catalogo": [int(duration) for duration in self.catalogue],
+            "perfil": [list(station) for station in self.profile],
+            "ventana": int(self.window),
+            "paso": int(self.step),
+            "transicion": int(self.transition),
+            "modo_ventanas": self.window_mode,
+            "familia": {
+                "citas": [[int(duration), int(a), int(b)]
+                          for duration, a, b in self.trips],
+                "cotas": [int(bound) for bound in self.bounds],
+                "definicion": H_ELQ_20_FAMILY,
+            },
+            "reticulo_observacion": {
+                "definicion": H_ELQ_20_LATTICE,
+                "cadena": list(H_ELQ_20_CHAIN),
+                "filas": [row.as_dict() for row in self.lattice],
+            },
+            "fases_arrepentimiento": {
+                "definicion": H_ELQ_20_IDENTITY,
+                "denominadores": [int(den) for den in self.denominators],
+                "candidatos": len(self.candidates),
+                "barrido": [point.as_dict() for point in self.points],
+                "saltos": {
+                    label: [change.as_dict() for change in changes]
+                    for label, changes, _ in means},
+                "mesetas": [reading.as_dict() for reading in self.plateaus],
+                "valores": censuses,
+            },
+            "volumen": {
+                "definicion": H_ELQ_20_VOLUME,
+                "puntos": [point.as_dict() for point in self.volume],
+                "monotonia": {
+                    "decrece": True,
+                    "pasos": len(self.volume) - 1,
+                    "podas_estrictas": int(self.volume_prunes),
+                    "valores_distintos": len({point.omega
+                                              for point in self.volume}),
+                    "caja_decrece": True,
+                    "podas_caja": int(self.box_prunes),
+                },
+                "caidas": [fall.as_dict() for fall in self.falls],
+                "podas": {
+                    "estrictas": int(self.volume_prunes),
+                    "con_caida": int(self.prunes_with_fall),
+                    "neutras": int(self.neutral_prunes),
+                },
+            },
+            "hash_scope": "canonical JSON of this object without the sha256 field",
+        }
+
+
+def reticulo_certificate(catalogue=(30, 45, 60, 90), transition: int = 10,
+                         profile=((30, 45), (30, 60, 90)),
+                         window: int = 180, step: int = 30,
+                         window_mode: str = "holgada") -> ReticuloCertificate:
+    """Build the H_ELQ_20 observation lattice, split and volume sweep.
+
+    The observation chain is measured on the three H_ELQ_16c instances.  The
+    sweep then carries, for every H_ELQ_17c candidate, the full-window value,
+    the bounded value, the causal policy value and the discrete volume of the
+    calendar polytope.  The slack window ignores ``step``, so it is fixed at
+    ``30`` exactly as in the H_ELQ_19 certificate.
+    """
+    known, checked = _checked(catalogue, transition, (profile,))
+    return _reticulo_certificate(known, transition, checked[0], window, step,
+                                 window_mode)
+
+
+@lru_cache(maxsize=None)
+def _reticulo_certificate(known, transition: int, profile, window: int,
+                          step: int,
+                          window_mode: str) -> ReticuloCertificate:
+    """The cached builder; ``reticulo_certificate`` normalises its arguments."""
+    known, checked = _checked(known, transition, (profile,))
+    if len(known) < 3:
+        raise ValueError("the reticle certificate needs at least three "
+                         "durations")
+    _check_window(window)
+    _check_positive(step, "step")
+    if window_mode not in ("holgada", "ajustada"):
+        raise ValueError(f"unknown window mode {window_mode!r}")
+    if window_mode == "holgada" and step != 30:
+        raise ValueError("the slack window ignores the step; the reticle "
+                         "certificate fixes it at 30")
+    trips, bounds = _family_trips(known, transition, window)
+    candidates, denominators = _family_candidates(trips, bounds)
+    lattice = []
+    for size in (3, 4, 5):
+        windows = H_ELQ_16_CAUSAL_WINDOWS[:size]
+        bookings = tuple((known[0], a, b) for a, b in windows)
+        order = tuple(range(size))
+        game = _BoundedGame(known, transition, checked[0], window, step,
+                            window_mode, bookings, order)
+        table = bisimulation_from_bounded(bounded_window_certificate(
+            known, transition, checked[0], window, step, bookings, order,
+            window_mode))
+        bisim_of = dict(table.projection)
+        states = sorted(game.closure(), key=lambda state: (state[0], state))
+        true_value = {state: game._dp(state) for state in states}
+
+        def bisim_phi(state: tuple) -> tuple:
+            return (state[0], bisim_of[state])
+
+        olvida_value, olvida_classes, _, olvida_vc, olvida_ac = \
+            _phase_projection(game, memory_phi)
+        bisim_value, bisim_classes, _, bisim_vc, bisim_ac = \
+            _phase_projection(game, bisim_phi)
+        canonical_value, canonical_classes, _, canonical_vc, canonical_ac = \
+            _phase_projection(
+                game, lambda state: canonical_state(state, game.profile))
+        if bisim_classes != table.classes:
+            raise ValueError("the bisimulation classes are not the table's")
+        if canonical_classes != table.canonical_classes:
+            raise ValueError("the canonical classes are not the table's")
+        if bisim_vc or bisim_ac or canonical_vc or canonical_ac:
+            raise ValueError("a stable projection reports a conflict")
+        if bisim_value != game.value or canonical_value != game.value:
+            raise ValueError("a stable projection loses memory")
+        joint = {(state[0], memory_phi(state), bisim_of[state])
+                 for state in states}
+        if len(joint) != table.classes:
+            raise ValueError("the bisimulation does not refine olvida")
+        by_bisim: dict[int, set] = {}
+        for state in states:
+            by_bisim.setdefault(bisim_of[state], set()).add(memory_phi(state))
+        if any(len(values) != 1 for values in by_bisim.values()):
+            raise ValueError("the bisimulation does not refine olvida")
+        by_canonical: dict[tuple, set] = {}
+        for state in states:
+            by_canonical.setdefault(
+                canonical_state(state, game.profile), set()).add(
+                    bisim_of[state])
+        if any(len(values) != 1 for values in by_canonical.values()):
+            raise ValueError("the canonical does not refine the bisimulation")
+        key, left, right, left_value, right_value = _phase_memory_witness(
+            game, memory_phi)
+        if left_value == right_value:
+            raise ValueError("the widest fibre does not separate two values")
+        fiber_classes = len({bisim_of[state] for state in states
+                             if memory_phi(state) == key})
+        spread = left_value - right_value
+        lattice.append(ObservationRow(
+            size, bookings, order, len(states), olvida_classes, olvida_vc,
+            olvida_ac, olvida_value, game.value - olvida_value, bisim_classes,
+            bisim_vc, bisim_ac, bisim_value, game.value - bisim_value,
+            canonical_classes, canonical_vc, canonical_ac, canonical_value,
+            game.value - canonical_value, True, True,
+            ObservationFiber(key, spread, fiber_classes, left, right,
+                             left_value, right_value)))
+    points = []
+    volume = []
+    full = None
+    for lam in candidates:
+        game = _family_game(known, transition, checked[0], window, step,
+                            window_mode, trips, bounds, lam)
+        if full is None:
+            full = game.full_value
+        value = game.value
+        policy = game.policy_value
+        window_delta = full - value
+        causal_delta = value - policy
+        if full - policy != window_delta + causal_delta:
+            raise ValueError("the regret split does not telescope")
+        if value < policy or full < value:
+            raise ValueError("the value chain does not hold")
+        points.append(RegretPoint(lam, value, full, policy, window_delta,
+                                  causal_delta, _phase_policy_type(game)))
+        volume.append(VolumePoint(
+            lam,
+            _observation_volume(known, transition, checked[0], window, step,
+                                window_mode, trips, bounds, lam),
+            _observation_box(trips, bounds, lam), value))
+    plateaus = []
+    for index in range(1, len(points)):
+        before = points[index - 1]
+        after = points[index]
+        if before.policy_type == after.policy_type:
+            continue
+        if before.value != after.value:
+            continue
+        extra = before.policy_value - after.policy_value
+        plateaus.append(PlateauReading(
+            before.lam, after.lam, before.value, before.policy_value,
+            after.policy_value, before.causal_delta, after.causal_delta,
+            extra, before.policy_value == after.policy_value))
+    jumps_value = _split_changes(points, "value")
+    jumps_full = _split_changes(points, "full_value")
+    jumps_policy = _split_changes(points, "policy_value")
+    jumps_window = _split_changes(points, "window_delta")
+    jumps_causal = _split_changes(points, "causal_delta")
+    volume_prunes = sum(1 for index in range(1, len(volume))
+                        if volume[index].omega < volume[index - 1].omega)
+    box_prunes = sum(1 for index in range(1, len(volume))
+                     if volume[index].box < volume[index - 1].box)
+    if any(volume[index].omega > volume[index - 1].omega
+           for index in range(1, len(volume))):
+        raise ValueError("the discrete volume is not monotone")
+    if any(volume[index].box > volume[index - 1].box
+           for index in range(1, len(volume))):
+        raise ValueError("the linear box is not monotone")
+    falls = []
+    for index in range(1, len(points)):
+        if points[index].value < points[index - 1].value:
+            if volume[index].omega >= volume[index - 1].omega:
+                raise ValueError("a value fall is not a volumetric prune")
+            falls.append(VolumeFall(
+                points[index - 1].lam, points[index].lam,
+                points[index - 1].value - points[index].value,
+                volume[index - 1].omega, volume[index].omega))
+    if not falls:
+        raise ValueError("the sweep never falls")
+    neutral = volume_prunes - sum(1 for fall in falls if fall.pruned)
+    if neutral < 0:
+        raise ValueError("more falls than strict prunes")
+    return ReticuloCertificate(
+        known, checked[0], window, step, transition, window_mode, trips,
+        bounds, denominators, candidates, tuple(lattice), tuple(points),
+        jumps_value, jumps_full, jumps_policy, jumps_window, jumps_causal,
+        tuple(plateaus), tuple(volume), volume_prunes, box_prunes,
+        tuple(falls), neutral)
+
+
+def verify_reticulo_certificate(certificate: dict, catalogue, transition: int,
+                                profile, window: int, step: int,
+                                window_mode: str) -> int:
+    """Rebuild H_ELQ_20 and require the declared object field by field."""
+    if not isinstance(certificate, dict):
+        raise ValueError("the certificate is not an object")
+    payload = dict(certificate)
+    payload.pop("sha256", None)
+    if payload.get("politica") != MINIMAX_POLICY:
+        raise ValueError("the certificate is not a minimax certificate")
+    expected = reticulo_certificate(
+        catalogue, transition, profile, window, step, window_mode).as_dict()
+    if payload != expected:
+        raise ValueError("the certificate does not match the rebuilt model")
+    return 0

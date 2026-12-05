@@ -58,7 +58,8 @@ from .minimax import (H_ELQ_8_FLOOR, H_ELQ_9_WITNESS_WINDOW,
                       MINIMAX_POLICY, dual_minimax_certificate,
                       ladder_certificate, migration_cost_curve,
                       migration_floor, minimax_census,
-                      optimal_causal_ladder, phase_certificate, wait_floor)
+                      optimal_causal_ladder, phase_certificate,
+                      reticulo_certificate, wait_floor)
 from .lattice import (TABLE_BUDGET, MaskTableTooLarge, carriers, cell_widths,
                       grids, mask_table, median_oracle_census, period_of,
                       universe)
@@ -1792,6 +1793,34 @@ def _self_test() -> int:
           [(Fraction(0, 1), Fraction(79, 357)),
            (Fraction(0, 1), Fraction(79, 357)),
            (Fraction(0, 1), Fraction(103, 672))])
+    reticle = reticulo_certificate()
+    check("the observation lattice narrows 63/170/408 to 100/379/991 to "
+          "126/603/2396",
+          [(row.olvida_classes, row.bisim_classes, row.canonical_classes)
+           for row in reticle.lattice],
+          [(63, 100, 126), (170, 379, 603), (408, 991, 2396)])
+    check("only the coarse projection loses memory: 79/357 twice, then 103/672",
+          [(row.olvida_delta, row.bisim_delta, row.canonical_delta)
+           for row in reticle.lattice],
+          [(Fraction(79, 357), Fraction(0, 1), Fraction(0, 1)),
+           (Fraction(79, 357), Fraction(0, 1), Fraction(0, 1)),
+           (Fraction(103, 672), Fraction(0, 1), Fraction(0, 1))])
+    check("the regret splits exactly on all 211 candidates",
+          (len(reticle.points),
+           sum(1 for point in reticle.points
+               if point.full_value - point.policy_value
+               != point.window_delta + point.causal_delta)),
+          (211, 0))
+    check("the one plateau transition is not a tie-break symmetry",
+          ([(item.previous, item.current, item.extra_loss,
+             item.tie_break_symmetry) for item in reticle.plateaus]),
+          [(Fraction(2, 5), Fraction(33, 80), Fraction(13, 189), False)])
+    check("the calendar volume falls 4672 to 1008 in 64 strict prunes, "
+          "only 3 of them carrying a value fall",
+          (reticle.volume[0].omega, reticle.volume[-1].omega,
+           reticle.volume_prunes, len(reticle.falls),
+           reticle.neutral_prunes, len(reticle.falls)),
+          (4672, 1008, 64, 3, 61, 3))
     return RC_OK if ok else RC_ABOVE_CEILING
 
 
@@ -2155,7 +2184,8 @@ def _print_hetero_receipt(data: dict[str, object], name: str | None,
                          bisimulation: bool = False,
                          dual_minimax: bool = False,
                          ladder: bool = False,
-                         phase_causal: bool = False) -> int:
+                         phase_causal: bool = False,
+                         reticle: bool = False) -> int:
     """The heterogeneous receipt from a JSON case, or its three-file package."""
     case = case_from_data(data)
     label = name if name is not None else case["rotulo"]
@@ -2193,6 +2223,9 @@ def _print_hetero_receipt(data: dict[str, object], name: str | None,
         if phase_causal:
             raise ValueError("--certificado-fase-causal needs "
                              "--paquete-diagnostico")
+        if reticle:
+            raise ValueError("--certificado-reticulo-observacion needs "
+                             "--paquete-diagnostico")
         print(hetero_receipt_text(case["catalogo"], case["transicion"],
                                   case["catalogos"], case["ventana"], bookings,
                                   label, cancelled, case["cancelacion_en"]))
@@ -2201,7 +2234,7 @@ def _print_hetero_receipt(data: dict[str, object], name: str | None,
         raise ValueError("--desde-json with --paquete-diagnostico needs "
                          "--salida-dir")
     certificate = (certificate or orbit or window_certificate or bisimulation
-                   or dual_minimax or ladder or phase_causal)
+                   or dual_minimax or ladder or phase_causal or reticle)
     files = hetero_package(case["catalogo"], case["transicion"],
                            case["catalogos"], case["ventana"], bookings, label,
                            cancelled, case["cancelacion_en"],
@@ -2211,7 +2244,8 @@ def _print_hetero_receipt(data: dict[str, object], name: str | None,
                            bisimulation=bisimulation,
                            dual_minimax=dual_minimax,
                            ladder=ladder,
-                           phase_causal=phase_causal)
+                           phase_causal=phase_causal,
+                           reticle=reticle)
     for path in write_hetero_package(output_dir, files):
         print(path)
     return RC_OK
@@ -3126,6 +3160,13 @@ def build_parser() -> argparse.ArgumentParser:
              " the causal regret, the policy changes inside a plateau and the"
              " 3/4/5 memory split, with one standalone verifier; implies"
              " --certificado-bellman")
+    p_demand_receipt.add_argument(
+        "--certificado-reticulo-observacion", action="store_true",
+        help="with --paquete-diagnostico and a migration policy, add the"
+             " H_ELQ_20 observation lattice (olvida <= bisim <= canonica),"
+             " the exact split of the causal regret into a window and a"
+             " causal term, and the discrete volume of the calendar polytope,"
+             " with one standalone verifier; implies --certificado-bellman")
 
     p_demand_verify = sub.add_parser(
         "demand-verify",
@@ -3635,7 +3676,8 @@ def main(argv: list[str] | None = None) -> int:
                                              args.certificado_bisimulacion,
                                              args.certificado_dual_minimax,
                                              args.certificado_escalera,
-                                             args.certificado_fase_causal)
+                                             args.certificado_fase_causal,
+                                             args.certificado_reticulo_observacion)
             if args.certificado_bellman_orbita:
                 raise ValueError("--certificado-bellman-orbita needs "
                                  "--desde-json and --paquete-diagnostico")
@@ -3653,6 +3695,9 @@ def main(argv: list[str] | None = None) -> int:
                                  "--desde-json and --paquete-diagnostico")
             if args.certificado_fase_causal:
                 raise ValueError("--certificado-fase-causal needs "
+                                 "--desde-json and --paquete-diagnostico")
+            if args.certificado_reticulo_observacion:
+                raise ValueError("--certificado-reticulo-observacion needs "
                                  "--desde-json and --paquete-diagnostico")
             if (args.durations is None or args.window is None
                     or args.demanda is None):

@@ -84,6 +84,7 @@ from exact_lattice_quantiles.minimax import (H_ELQ_11_GAP, H_ELQ_11_VALUE,
                                              phase_certificate,
                                              prescient_gap, prescient_orbit,
                                              quotient_table,
+                                             reticulo_certificate,
                                              verify_bellman_certificate,
                                              verify_bisimulation_certificate,
                                              verify_bounded_window_certificate,
@@ -91,6 +92,7 @@ from exact_lattice_quantiles.minimax import (H_ELQ_11_GAP, H_ELQ_11_VALUE,
                                              verify_ladder_certificate,
                                              verify_phase_certificate,
                                              verify_quotient_certificate,
+                                             verify_reticulo_certificate,
                                              wait_floor, wait_witness)
 
 TRANSITION = 10
@@ -2943,6 +2945,300 @@ class PhaseTest(unittest.TestCase):
                 self.assertEqual(accepted.returncode, 0, accepted.stderr)
                 tampered = json.loads(pristine)
                 tampered["fase_causal"]["saltos"][0]["umbrales"][0]["entero"] = 111
+                tampered["sha256"] = digest(tampered)
+                certificate.write_text(
+                    canonical(tampered) + "\n", encoding="utf-8")
+                refused = subprocess.run(
+                    [python, "-B", str(verifier), str(certificate)],
+                    capture_output=True)
+                self.assertEqual(refused.returncode, 1)
+                raw = bytearray(pristine)
+                raw[len(raw) // 2] ^= 1
+                certificate.write_bytes(bytes(raw))
+                corrupted = subprocess.run(
+                    [python, "-B", str(verifier), str(certificate)],
+                    capture_output=True)
+                self.assertEqual(corrupted.returncode, 1)
+            certificate.write_bytes(pristine)
+        if not checked:
+            self.skipTest("no Python 3.9 on this machine")
+
+
+class ReticleTest(unittest.TestCase):
+    """H_ELQ_20: the observation lattice, the regret split and the volume."""
+
+    profile = ((30, 45), (30, 60, 90))
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.table = reticulo_certificate()
+        cls.data = cls.table.as_dict()
+
+    def test_the_projection_chain_refines_step_by_step(self) -> None:
+        rows = self.table.lattice
+        self.assertEqual([row.size for row in rows], [3, 4, 5])
+        self.assertEqual([row.states for row in rows], [496, 2158, 6416])
+        self.assertEqual(
+            [(row.olvida_classes, row.bisim_classes, row.canonical_classes)
+             for row in rows],
+            [(63, 100, 126), (170, 379, 603), (408, 991, 2396)])
+        self.assertEqual([row.delta_dof for row in rows], [37, 209, 583])
+        self.assertEqual([row.surcharge for row in rows], [26, 224, 1405])
+        for row in rows:
+            self.assertTrue(row.bisim_refines_olvida)
+            self.assertTrue(row.canonical_refines_bisim)
+            self.assertEqual(row.bisim_value_conflicts, 0)
+            self.assertEqual(row.bisim_action_conflicts, 0)
+            self.assertEqual(row.canonical_value_conflicts, 0)
+            self.assertEqual(row.canonical_action_conflicts, 0)
+        self.assertEqual(
+            [(row.olvida_value_conflicts, row.olvida_action_conflicts)
+             for row in rows], [(5, 20), (23, 78), (57, 207)])
+
+    def test_the_stable_cuts_keep_memory_and_olvida_loses_it(self) -> None:
+        rows = self.table.lattice
+        self.assertEqual([row.olvida_delta for row in rows],
+                         [Fraction(79, 357), Fraction(79, 357),
+                          Fraction(103, 672)])
+        self.assertEqual([row.bisim_delta for row in rows],
+                         [Fraction(0, 1), Fraction(0, 1), Fraction(0, 1)])
+        self.assertEqual([row.canonical_delta for row in rows],
+                         [Fraction(0, 1), Fraction(0, 1), Fraction(0, 1)])
+        self.assertEqual([row.bisim_value for row in rows],
+                         [Fraction(7, 17), Fraction(7, 17),
+                          Fraction(11, 32)])
+
+    def test_the_widest_fibre_separates_two_values(self) -> None:
+        keys = [row.fiber.key for row in self.table.lattice]
+        self.assertEqual(keys, [(2, 40, (1, 0, 0, 0)),
+                                (1, 80, (2, 1, 0, 0)),
+                                (1, 80, (2, 2, 0, 0))])
+        self.assertEqual(
+            [row.fiber.spread for row in self.table.lattice],
+            [Fraction(1, 3), Fraction(568, 1645), Fraction(164, 667)])
+        self.assertEqual([row.fiber.bisim_classes
+                          for row in self.table.lattice], [4, 9, 5])
+        for row in self.table.lattice:
+            self.assertNotEqual(row.fiber.left, row.fiber.right)
+            self.assertGreater(row.fiber.left_value, row.fiber.right_value)
+
+    def test_the_regret_identity_holds_over_the_sweep(self) -> None:
+        self.assertEqual(len(self.table.points), 211)
+        self.assertEqual(self.table.points[0].lam, Fraction(0, 1))
+        self.assertEqual(self.table.points[-1].lam, Fraction(1, 1))
+        for point in self.table.points:
+            self.assertEqual(
+                point.full_value - point.policy_value,
+                point.window_delta + point.causal_delta)
+            self.assertGreaterEqual(point.value, point.policy_value)
+            self.assertGreaterEqual(point.full_value, point.value)
+        self.assertEqual({point.full_value for point in self.table.points},
+                         {Fraction(14, 17)})
+        self.assertEqual(
+            [(item["valor"], item["puntos"])
+             for item in self.data["fases_arrepentimiento"]["valores"]
+             ["valor"]],
+            [("14/17", 81), ("19/30", 13), ("11/21", 44), ("7/17", 73)])
+
+    def test_the_sweep_carries_the_split_jumps(self) -> None:
+        self.assertEqual(len(self.table.jumps_value), 3)
+        self.assertEqual(len(self.table.jumps_full), 0)
+        self.assertEqual(len(self.table.jumps_policy), 6)
+        self.assertEqual(len(self.table.jumps_window), 3)
+        self.assertEqual(len(self.table.jumps_causal), 5)
+        self.assertEqual(
+            [(item.previous, item.current) for item in self.table.jumps_value],
+            [(Fraction(3, 8), Fraction(27, 70)),
+             (Fraction(31, 70), Fraction(9, 20)),
+             (Fraction(49, 75), Fraction(23, 35))])
+
+    def test_the_plateau_is_not_a_tie_break_symmetry(self) -> None:
+        self.assertEqual(len(self.table.plateaus), 1)
+        reading = self.table.plateaus[0]
+        self.assertEqual((reading.previous, reading.current),
+                         (Fraction(2, 5), Fraction(33, 80)))
+        self.assertEqual(reading.value, Fraction(19, 30))
+        self.assertEqual((reading.previous_policy, reading.current_policy),
+                         (Fraction(16, 27), Fraction(11, 21)))
+        self.assertEqual((reading.previous_causal, reading.current_causal),
+                         (Fraction(11, 270), Fraction(23, 210)))
+        self.assertEqual(reading.extra_loss, Fraction(13, 189))
+        self.assertFalse(reading.tie_break_symmetry)
+        self.assertEqual(
+            self.data["fases_arrepentimiento"]["mesetas"][0]
+            ["simetria_desempate"], False)
+
+    def test_the_volume_is_monotone_and_prunes(self) -> None:
+        self.assertEqual(len(self.table.volume), 211)
+        self.assertEqual(self.table.volume[0].omega, 4672)
+        self.assertEqual(self.table.volume[-1].omega, 1008)
+        self.assertEqual(self.table.volume_prunes, 64)
+        self.assertEqual(self.table.box_prunes, 210)
+        self.assertEqual(len({point.omega for point in self.table.volume}), 65)
+        self.assertEqual(
+            [point.box for point in self.table.volume][:3], [378, 375, 374])
+        for index in range(1, len(self.table.volume)):
+            self.assertLessEqual(self.table.volume[index].omega,
+                                 self.table.volume[index - 1].omega)
+            self.assertLess(self.table.volume[index].box,
+                            self.table.volume[index - 1].box)
+
+    def test_the_falls_are_volumetric_but_prunes_are_not_enough(self) -> None:
+        self.assertEqual(len(self.table.falls), 3)
+        self.assertEqual(
+            [(item.previous, item.current, item.loss,
+              item.previous_omega, item.current_omega)
+             for item in self.table.falls],
+            [(Fraction(3, 8), Fraction(27, 70), Fraction(97, 510), 3920, 3896),
+             (Fraction(31, 70), Fraction(9, 20), Fraction(23, 210), 3752, 3592),
+             (Fraction(49, 75), Fraction(23, 35), Fraction(40, 357), 2940,
+              2868)])
+        self.assertEqual(self.table.prunes_with_fall, 3)
+        self.assertEqual(self.table.neutral_prunes, 61)
+        self.assertEqual(
+            self.data["volumen"]["podas"],
+            {"estrictas": 64, "con_caida": 3, "neutras": 61})
+
+    def test_the_verifier_refuses_a_changed_volume(self) -> None:
+        arguments = (CATALOGUE, TRANSITION, self.profile, 180, 30, "holgada")
+        self.assertEqual(verify_reticulo_certificate(self.data, *arguments), 0)
+        tampered = json.loads(json.dumps(self.data))
+        tampered["volumen"]["puntos"][5]["volumen"] += 1
+        with self.assertRaises(ValueError):
+            verify_reticulo_certificate(tampered, *arguments)
+
+    def test_every_declared_field_is_refused(self) -> None:
+        arguments = (CATALOGUE, TRANSITION, self.profile, 180, 30, "holgada")
+
+        def leaves(node, path=()):
+            if isinstance(node, dict):
+                for key in node:
+                    yield from leaves(node[key], path + (key,))
+            elif isinstance(node, list):
+                for index, value in enumerate(node):
+                    yield from leaves(value, path + (index,))
+            else:
+                yield path
+
+        def changed(path):
+            clone = json.loads(json.dumps(self.data))
+            cursor = clone
+            for step in path[:-1]:
+                cursor = cursor[step]
+            leaf = cursor[path[-1]]
+            if isinstance(leaf, bool):
+                cursor[path[-1]] = not leaf
+            elif isinstance(leaf, int):
+                cursor[path[-1]] = leaf + 1
+            elif (isinstance(leaf, str) and "/" in leaf
+                  and leaf.split("/")[0].lstrip("-").isdigit()
+                  and leaf.split("/")[1].isdigit()):
+                num, den = leaf.split("/")
+                cursor[path[-1]] = "%d/%s" % (int(num) + 1, den)
+            else:
+                cursor[path[-1]] = str(leaf) + "x"
+            return clone
+
+        seen = set()
+        for path in leaves(self.data):
+            field = tuple(step for step in path if isinstance(step, str))
+            if field in seen:
+                continue
+            seen.add(field)
+            with self.assertRaises(ValueError, msg="field %r" % (field,)):
+                verify_reticulo_certificate(changed(path), *arguments)
+        self.assertGreaterEqual(len(seen), 100)
+
+    def test_the_flag_is_guarded_and_emits_five_files(self) -> None:
+        case = {
+            "rotulo": "demo_reticulo",
+            "catalogo": [30, 45, 60, 90],
+            "transicion": 10,
+            "ventana": 180,
+            "estaciones": [{"nombre": "a", "catalogo": [30, 45]},
+                           {"nombre": "b", "catalogo": [30, 60, 90]}],
+            "citas": [[30, 10, 60], [45, 20, 50], [60, 0, 40]],
+            "llegada": [0, 1, 2],
+            "politica": "migracion_minimo_peor_caso",
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            case_path = Path(directory) / "caso.json"
+            case_path.write_text(json.dumps(case), encoding="utf-8")
+            output = Path(directory) / "paquete"
+            rc, text = run("demand-receipt", "--desde-json", str(case_path),
+                           "--certificado-reticulo-observacion",
+                           "--salida-dir", str(output))
+            self.assertEqual(rc, 3)
+            self.assertIn("paquete-diagnostico", text)
+            rc, text = run("demand-receipt", "--desde-json", str(case_path),
+                           "--paquete-diagnostico",
+                           "--certificado-reticulo-observacion",
+                           "--salida-dir", str(output))
+            self.assertEqual(rc, 0, text)
+            self.assertEqual(
+                sorted(path.name for path in output.iterdir()),
+                ["CERTIFICADO_RETICULO_OBSERVACION.json",
+                 "HOJA_HETEROGENEA.md", "recibo_heterogeneo.json",
+                 "verificar_heterogeneo_autonomo.py",
+                 "verificar_reticulo_observacion_autonomo.py"])
+            sheet = (output / "HOJA_HETEROGENEA.md").read_text(
+                encoding="utf-8")
+            self.assertIn("Retículo de observación", sheet)
+            self.assertNotIn("/Users/", sheet)
+
+    def test_the_package_adds_the_reticle_certificate_only_on_request(self) -> None:
+        trips = ((30, 10, 60), (45, 20, 50), (60, 0, 40))
+        plain = hetero_package(
+            CATALOGUE, TRANSITION, self.profile, 180, trips, "demo",
+            order=(0, 1, 2), policy="migracion_minimo_peor_caso",
+            certificate=True)
+        self.assertNotIn("CERTIFICADO_RETICULO_OBSERVACION.json", plain)
+        extended = hetero_package(
+            CATALOGUE, TRANSITION, self.profile, 180, trips, "demo",
+            order=(0, 1, 2), policy="migracion_minimo_peor_caso",
+            certificate=True, reticle=True)
+        self.assertIn("CERTIFICADO_RETICULO_OBSERVACION.json", extended)
+        self.assertIn("verificar_reticulo_observacion_autonomo.py", extended)
+        self.assertIn("Retículo de observación", extended["HOJA_HETEROGENEA.md"])
+        self.assertNotIn("/Users/", extended["HOJA_HETEROGENEA.md"])
+        self.assertEqual(plain["recibo_heterogeneo.json"],
+                         extended["recibo_heterogeneo.json"])
+        self.assertEqual(plain["verificar_heterogeneo_autonomo.py"],
+                         extended["verificar_heterogeneo_autonomo.py"])
+        with self.assertRaises(ValueError):
+            hetero_package(
+                CATALOGUE, TRANSITION, self.profile, 180, trips, "demo",
+                order=(0, 1, 2), policy="migracion_minimo_peor_caso",
+                certificate=False, reticle=True)
+
+    def test_the_standalone_verifier_under_python_39(self) -> None:
+        trips = ((30, 10, 60), (45, 20, 50), (60, 0, 40))
+        files = hetero_package(
+            CATALOGUE, TRANSITION, self.profile, 180, trips, "demo",
+            order=(0, 1, 2), policy="migracion_minimo_peor_caso",
+            certificate=True, reticle=True)
+        candidates = [path for path in ("/usr/bin/python3", "python3")
+                      if Path(path).exists() or path == "python3"]
+        checked = False
+        with tempfile.TemporaryDirectory() as directory:
+            write_hetero_package(directory, files)
+            certificate = Path(directory) / "CERTIFICADO_RETICULO_OBSERVACION.json"
+            verifier = Path(directory) / "verificar_reticulo_observacion_autonomo.py"
+            pristine = certificate.read_bytes()
+            for python in candidates:
+                version = subprocess.run([python, "-V"],
+                                         capture_output=True, text=True)
+                text = (version.stdout + version.stderr).strip()
+                if "3.9" not in text:
+                    continue
+                checked = True
+                certificate.write_bytes(pristine)
+                accepted = subprocess.run(
+                    [python, "-B", str(verifier), str(certificate)],
+                    capture_output=True)
+                self.assertEqual(accepted.returncode, 0, accepted.stderr)
+                tampered = json.loads(pristine)
+                tampered["volumen"]["puntos"][5]["volumen"] += 1
                 tampered["sha256"] = digest(tampered)
                 certificate.write_text(
                     canonical(tampered) + "\n", encoding="utf-8")

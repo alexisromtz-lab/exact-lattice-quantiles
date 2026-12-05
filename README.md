@@ -3376,6 +3376,85 @@ The frontier is again local: these are the declared `211` candidates, this
 family and this window.  The roots are the exact crossing points of the integer
 window bounds, not a claim that every rational `lambda` changes the value.
 
+## The lattice of observations and the volume of calendars
+
+H_ELQ_20 asks what a policy can forget.  The certificate is
+`CERTIFICADO_RETICULO_OBSERVACION.json`; `--certificado-reticulo-observacion`
+emits it with its own standalone verifier, sits under
+`--paquete-diagnostico` with `--desde-json`, and implies
+`--certificado-bellman`.  It adds only files.
+
+**20a, the chain of projections.**  Three quotients are compared on `3`, `4`
+and `5` appointments, over `496`, `2158` and `6416` reachable states:
+
+| citas | `olvida_ocupacion` | `bisimulacion` | `canonical_state` | `Delta_dof` | surcharge |
+| --- | --- | --- | --- | --- | --- |
+| `3` | `63` | `100` | `126` | `37` | `26` |
+| `4` | `170` | `379` | `603` | `209` | `224` |
+| `5` | `408` | `991` | `2396` | `583` | `1405` |
+
+`olvida <= bisim <= canonica` holds in every row: each class of the finer
+partition lies inside one class of the coarser one.  Only the coarse
+projection loses memory.  `Delta_memoria` is `79/357`, `79/357` and `103/672`
+for `olvida_ocupacion` -- which forgets the occupancy and keeps `remaining`,
+`served` and the counts -- and exactly `0` for `bisimulacion` and for the
+canonical projection, whose values are `7/17`, `7/17` and `11/32`.  The
+canonical surcharge is what it costs to keep zero memory: `26`, `224` and
+`1405` classes over the bisimulation quotient.
+
+The witness is a fibre with two values.  The widest one has key
+`[2, 40, [1, 0, 0, 0]]`, `[1, 80, [2, 1, 0, 0]]` and `[1, 80, [2, 2, 0, 0]]`;
+it spans `1/3`, `568/1645` and `164/667`, and it splits into `4`, `9` and `5`
+bisimulation classes.  So forgetting occupancy is not a change of notation:
+the fibre really holds plays with different optima.
+
+**20b, the regret splits exactly.**  Over the `211` candidates the identity
+
+```
+V*_[0,B] - V^pi_[a,b] = Delta_ventana + Delta_causal
+Delta_ventana = V*_[0,B] - V*_[a,b],   Delta_causal = V*_[a,b] - V^pi_[a,b]
+```
+
+holds with `0` violations, and the chain `V*_[0,B] >= V*_[a,b] >= V^pi_[a,b]`
+never breaks.  `V*_[0,B]` is constant at `14/17` (`0` jumps).  `V*` takes four
+values in `81`, `13`, `44` and `73` points and jumps `3` times; `V^{pi*}`
+takes six values and jumps `6` times; `Delta_ventana` jumps `3` times and
+`Delta_causal` `5`.
+
+The plateau `2/5 -> 33/80` is not a tie-break symmetry.  `V*` stays at
+`19/30`, but the causal policy changes and `V^{pi*}` falls `16/27 -> 11/21`
+while `Delta_causal` rises `11/270 -> 23/210`: the plateau hides an extra loss
+of `13/189`.  A policy transition can be a real causal event even when the
+optimum does not move.
+
+**20c, the discrete volume of the calendar polytope.**  `Omega(lambda)` counts,
+over the six orders of the three appointments, the complete feasible calendars
+inside the box `[a_i(lambda), b_i(lambda)]`, with `caps[d] = window - d -
+transition` and the placement order accounted for.  It is monotone
+non-increasing on all `210` steps: `Omega(0) = 4672` falls to
+`Omega(1) = 1008` in `64` strict prunes and takes `65` distinct values.  The
+linear box `T(lambda) = sum(b_i - a_i + 1)` is strictly decreasing, `378` to
+`123`, on all `210` steps.
+
+All `3` value falls sit inside strict prunes of `Omega`, with
+`Delta_Omega = 24`, `160` and `72`; but `61` of the `64` prunes are neutral in
+value.  Volumetric pruning is necessary and not sufficient, so the narrative
+"continuous pruning, then fractures" is refuted in its strong form: the
+certificate counts the coincidence between falls and prunes instead of
+assuming it.
+
+**20d, the verifier.**  `verificar_reticulo_observacion_autonomo.py` rebuilds
+the family from the header, the `3/4/5` projection chain, every one of the
+`211` values with its policy type, the split, the jumps and the plateaus, and
+the whole volume sweep with its prunes and falls.  It imports no package, runs
+under Python 3.9, returns `0` on the pristine certificate and `1` on a changed
+byte or on any changed field with a recomputed `sha256`.
+
+The frontier is local again: this family, this window, these `211` candidates,
+and calendars that place the three appointments without cancellation.  The
+volume is an integer count of feasible complete calendars, not a continuous
+measure, and the chain is verified on `3/4/5` appointments only.
+
 ## Exactness
 
 Everything the library computes and returns is `int` or
@@ -3390,8 +3469,8 @@ located with `Fraction` and confirmed with `int`, floors included.
 ## Verification
 
 ```
-python -m unittest discover -s tests -t .     # 808 tests, 2,490 subtests
-exact-lattice-quantiles --self-test           # 186 checks, RC 0
+python -m unittest discover -s tests -t .     # 821 tests, 2,490 subtests
+exact-lattice-quantiles --self-test           # 191 checks, RC 0
 exact-lattice-quantiles median-oracle --max-period 6000    # 0 splits, RC 0
 exact-lattice-quantiles agenda-minimax --migrate --first 180 --last 360
 # no migration 4/9, rho_mig* 11/20, delta_irrev 19/180, congestion 351405, RC 0
@@ -3401,6 +3480,8 @@ python3 verificar_dual_minimax_autonomo.py CERTIFICADO_DUAL_MINIMAX.json
 # dual 14/17, memory 0, classes 1/80 before value 27/70: RC 0
 python3 verificar_fase_causal_autonomo.py CERTIFICADO_FASE_CAUSAL.json
 # 3 falls, 3 roots, 20 regrets, 2 policy changes, memory 0: RC 0
+python3 verificar_reticulo_observacion_autonomo.py CERTIFICADO_RETICULO_OBSERVACION.json
+# chain 63/100/126 at 3, split 0 violations, 64 prunes, 3 falls: RC 0
 ```
 
 The suite anchors each number quoted above to the function that produces it,
