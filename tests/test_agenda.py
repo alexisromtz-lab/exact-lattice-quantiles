@@ -85,6 +85,7 @@ from exact_lattice_quantiles.minimax import (H_ELQ_11_GAP, H_ELQ_11_VALUE,
                                              prescient_gap, prescient_orbit,
                                              quotient_table,
                                              reticulo_certificate,
+                                             suficiencia_voi_certificate,
                                              verify_bellman_certificate,
                                              verify_bisimulation_certificate,
                                              verify_bounded_window_certificate,
@@ -93,6 +94,7 @@ from exact_lattice_quantiles.minimax import (H_ELQ_11_GAP, H_ELQ_11_VALUE,
                                              verify_phase_certificate,
                                              verify_quotient_certificate,
                                              verify_reticulo_certificate,
+                                             verify_suficiencia_voi_certificate,
                                              wait_floor, wait_witness)
 
 TRANSITION = 10
@@ -3239,6 +3241,312 @@ class ReticleTest(unittest.TestCase):
                 self.assertEqual(accepted.returncode, 0, accepted.stderr)
                 tampered = json.loads(pristine)
                 tampered["volumen"]["puntos"][5]["volumen"] += 1
+                tampered["sha256"] = digest(tampered)
+                certificate.write_text(
+                    canonical(tampered) + "\n", encoding="utf-8")
+                refused = subprocess.run(
+                    [python, "-B", str(verifier), str(certificate)],
+                    capture_output=True)
+                self.assertEqual(refused.returncode, 1)
+                raw = bytearray(pristine)
+                raw[len(raw) // 2] ^= 1
+                certificate.write_bytes(bytes(raw))
+                corrupted = subprocess.run(
+                    [python, "-B", str(verifier), str(certificate)],
+                    capture_output=True)
+                self.assertEqual(corrupted.returncode, 1)
+            certificate.write_bytes(pristine)
+        if not checked:
+            self.skipTest("no Python 3.9 on this machine")
+
+
+class SufficiencyTest(unittest.TestCase):
+    """H_ELQ_21: sufficient control, value of information and fibres."""
+
+    profile = ((30, 45), (30, 60, 90))
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.table = suficiencia_voi_certificate()
+        cls.data = cls.table.as_dict()
+
+    def test_the_sufficient_cut_sits_inside_the_chain(self) -> None:
+        rows = self.table.rows
+        self.assertEqual([row.size for row in rows], [3, 4, 5])
+        self.assertEqual([row.states for row in rows], [496, 2158, 6416])
+        self.assertEqual(
+            [(row.olvida_classes, row.suf_classes, row.bisim_classes,
+              row.canonical_classes) for row in rows],
+            [(63, 84, 100, 126), (170, 263, 379, 603),
+             (408, 737, 991, 2396)])
+        self.assertEqual([row.delta_dof for row in rows], [21, 93, 329])
+        self.assertEqual([row.surcharge for row in rows], [16, 116, 254])
+        self.assertEqual([row.canonical_extra for row in rows], [26, 224, 1405])
+        self.assertEqual([row.delta_total for row in rows], [63, 433, 1988])
+        self.assertEqual([row.levels for row in rows], [4, 5, 6])
+        for row in rows:
+            self.assertEqual(row.split_bisim, 0)
+            self.assertEqual(row.suf_value_conflicts, 0)
+            self.assertEqual(row.suf_optimal_conflicts, 0)
+
+    def test_the_cut_keeps_memory_and_the_chain_refines(self) -> None:
+        self.assertEqual([row.suf_value for row in self.table.rows],
+                         [Fraction(7, 17), Fraction(7, 17), Fraction(11, 32)])
+        self.assertEqual([row.suf_value for row in self.table.rows],
+                         [row.bisim_value for row in self.table.rows])
+        self.assertEqual([row.suf_value for row in self.table.rows],
+                         [row.canonical_value for row in self.table.rows])
+        self.assertEqual(
+            [row.suf_value - row.olvida_value for row in self.table.rows],
+            [Fraction(79, 357), Fraction(79, 357), Fraction(103, 672)])
+        self.assertEqual(
+            [row.olvida_classes + row.delta_dof + row.surcharge
+             + row.canonical_extra for row in self.table.rows],
+            [row.canonical_classes for row in self.table.rows])
+
+    def test_the_degrees_of_freedom_add_up(self) -> None:
+        self.assertEqual(self.table.dof_control, (21, 93, 329))
+        self.assertEqual(self.table.dof_observation, (16, 116, 254))
+        self.assertEqual(self.table.dof_canonical, (26, 224, 1405))
+        self.assertEqual(self.table.dof_total, (63, 433, 1988))
+        for control, observation, canonical, total in zip(
+                self.table.dof_control, self.table.dof_observation,
+                self.table.dof_canonical, self.table.dof_total):
+            self.assertEqual(control + observation + canonical, total)
+        self.assertTrue(
+            self.data["suficiencia_control"]["grados_de_libertad"]
+            ["identidad"])
+
+    def test_the_control_witness_separates_inside_a_memory_fibre(self) -> None:
+        self.assertEqual(
+            [(row.witness.key, row.witness.duration, row.witness.value)
+             for row in self.table.rows],
+            [((1, 80, (2, 0, 0, 0)), 30, Fraction(4, 9)),
+             ((1, 140, (1, 0, 0, 2)), 30, Fraction(2, 3)),
+             ((1, 140, (1, 0, 0, 3)), 30, Fraction(2, 3))])
+        for row in self.table.rows:
+            witness = row.witness
+            self.assertEqual(witness.size, row.size)
+            self.assertNotEqual(witness.left, witness.right)
+            left = (witness.left[0], witness.left[2], witness.left[3])
+            right = (witness.right[0], witness.right[2], witness.right[3])
+            self.assertEqual(left, right)
+            self.assertEqual(left, witness.key)
+            self.assertNotEqual(witness.left_children, witness.right_children)
+            self.assertEqual(len(witness.left_children), 2)
+            self.assertEqual(len(witness.right_children), 1)
+
+    def test_the_plateau_holds_value_while_the_policy_falls(self) -> None:
+        plateau = self.table.plateau
+        self.assertEqual((plateau.start, plateau.finish),
+                         (Fraction(27, 70), Fraction(31, 70)))
+        self.assertEqual(plateau.value, Fraction(19, 30))
+        self.assertEqual(len(plateau.points), 13)
+        self.assertEqual((plateau.previous, plateau.previous_value),
+                         (Fraction(3, 8), Fraction(14, 17)))
+        self.assertEqual((plateau.following, plateau.following_value),
+                         (Fraction(9, 20), Fraction(11, 21)))
+        self.assertEqual((plateau.policy_start, plateau.policy_finish),
+                         (Fraction(19, 30), Fraction(11, 21)))
+        self.assertEqual(plateau.loss, Fraction(23, 210))
+        self.assertEqual(len(plateau.changes), 2)
+        self.assertEqual(
+            [(change.previous, change.current, change.loss,
+              change.type_changed) for change in plateau.changes],
+            [(Fraction(27, 70), Fraction(29, 75), Fraction(11, 270), False),
+             (Fraction(2, 5), Fraction(33, 80), Fraction(13, 189), True)])
+
+    def test_the_hedging_witness_pays_the_tie(self) -> None:
+        hedge = self.table.plateau.hedging
+        self.assertEqual((hedge.lam, hedge.duration),
+                         (Fraction(33, 80), 60))
+        self.assertEqual(hedge.chosen_span, (1, 107))
+        self.assertEqual(hedge.alternative_span, (1, 4))
+        self.assertEqual(hedge.chosen_adjusted, Fraction(11, 21))
+        self.assertEqual(hedge.alternative_adjusted, Fraction(14, 17))
+        self.assertEqual(hedge.chosen_full, Fraction(14, 17))
+        self.assertEqual(hedge.alternative_full, Fraction(14, 17))
+        self.assertEqual(hedge.loss, Fraction(107, 357))
+        self.assertTrue(hedge.full_ties)
+        self.assertEqual((hedge.alternatives, hedge.better), (1, 1))
+
+    def test_the_fibres_dissect_every_value_fall(self) -> None:
+        falls = self.table.fibers
+        self.assertEqual(len(falls), 3)
+        self.assertEqual([fall.kind for fall in falls],
+                         ["mixta", "holgura", "holgura"])
+        self.assertEqual(
+            [(fall.previous, fall.current, fall.loss)
+             for fall in falls],
+            [(Fraction(3, 8), Fraction(27, 70), Fraction(97, 510)),
+             (Fraction(31, 70), Fraction(9, 20), Fraction(23, 210)),
+             (Fraction(49, 75), Fraction(23, 35), Fraction(40, 357))])
+        self.assertEqual(
+            [fall.critical_before > 0 for fall in falls],
+            [True, True, False])
+        self.assertEqual(
+            [len(fall.vanished) for fall in falls], [1, 0, 0])
+        self.assertEqual(
+            [len(fall.thinned) for fall in falls], [3, 8, 6])
+        self.assertEqual([fall.support_before for fall in falls], [14, 13, 13])
+        self.assertEqual([fall.support_after for fall in falls], [13, 13, 13])
+        self.assertEqual(
+            self.data["fibras_volumen"]["clases"],
+            {"mixta": 1, "holgura": 2, "soporte": 0, "critica_presente": 2,
+             "critica_ausente": 1, "perdidas": "7/17"})
+
+    def test_the_fall_witness_is_the_mixed_one(self) -> None:
+        mixed = self.table.fibers[0]
+        self.assertEqual(mixed.sequence, (30, 45, 45))
+        self.assertEqual(mixed.sigma, (1, 2, 0, 0))
+        self.assertEqual(mixed.vanished[0][0], (0, 3, 0, 0))
+        self.assertEqual(mixed.vanished[0][1], 4)
+        self.assertEqual(mixed.critical_before, 196)
+        self.assertEqual(mixed.critical_after, 192)
+
+    def test_the_verifier_refuses_a_changed_field(self) -> None:
+        arguments = (CATALOGUE, TRANSITION, self.profile, 180, 30, "holgada")
+        self.assertEqual(verify_suficiencia_voi_certificate(self.data,
+                                                            *arguments), 0)
+        tampered = json.loads(json.dumps(self.data))
+        tampered["mesetas_causales"]["meseta"]["testigo_hedging"]["perdida"] \
+            = "108/357"
+        with self.assertRaises(ValueError):
+            verify_suficiencia_voi_certificate(tampered, *arguments)
+
+    def test_every_declared_field_is_refused(self) -> None:
+        arguments = (CATALOGUE, TRANSITION, self.profile, 180, 30, "holgada")
+
+        def leaves(node, path=()):
+            if isinstance(node, dict):
+                for key in node:
+                    yield from leaves(node[key], path + (key,))
+            elif isinstance(node, list):
+                for index, value in enumerate(node):
+                    yield from leaves(value, path + (index,))
+            else:
+                yield path
+
+        def changed(path):
+            clone = json.loads(json.dumps(self.data))
+            cursor = clone
+            for step in path[:-1]:
+                cursor = cursor[step]
+            leaf = cursor[path[-1]]
+            if isinstance(leaf, bool):
+                cursor[path[-1]] = not leaf
+            elif isinstance(leaf, int):
+                cursor[path[-1]] = leaf + 1
+            elif (isinstance(leaf, str) and "/" in leaf
+                  and leaf.split("/")[0].lstrip("-").isdigit()
+                  and leaf.split("/")[1].isdigit()):
+                num, den = leaf.split("/")
+                cursor[path[-1]] = "%d/%s" % (int(num) + 1, den)
+            else:
+                cursor[path[-1]] = str(leaf) + "x"
+            return clone
+
+        seen = set()
+        for path in leaves(self.data):
+            field = tuple(step for step in path if isinstance(step, str))
+            if field in seen:
+                continue
+            seen.add(field)
+            with self.assertRaises(ValueError, msg="field %r" % (field,)):
+                verify_suficiencia_voi_certificate(changed(path), *arguments)
+        self.assertGreaterEqual(len(seen), 100)
+
+    def test_the_flag_is_guarded_and_emits_six_files(self) -> None:
+        case = {
+            "rotulo": "demo_suficiencia",
+            "catalogo": [30, 45, 60, 90],
+            "transicion": 10,
+            "ventana": 180,
+            "estaciones": [{"nombre": "a", "catalogo": [30, 45]},
+                           {"nombre": "b", "catalogo": [30, 60, 90]}],
+            "citas": [[30, 10, 60], [45, 20, 50], [60, 0, 40]],
+            "llegada": [0, 1, 2],
+            "politica": "migracion_minimo_peor_caso",
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            case_path = Path(directory) / "caso.json"
+            case_path.write_text(json.dumps(case), encoding="utf-8")
+            output = Path(directory) / "paquete"
+            rc, text = run("demand-receipt", "--desde-json", str(case_path),
+                           "--certificado-suficiencia-voi",
+                           "--salida-dir", str(output))
+            self.assertEqual(rc, 3)
+            self.assertIn("paquete-diagnostico", text)
+            rc, text = run("demand-receipt", "--desde-json", str(case_path),
+                           "--paquete-diagnostico",
+                           "--certificado-suficiencia-voi",
+                           "--salida-dir", str(output))
+            self.assertEqual(rc, 0, text)
+            self.assertEqual(
+                sorted(path.name for path in output.iterdir()),
+                ["CERTIFICADO_SUFICIENCIA_Y_VOI.json",
+                 "HOJA_HETEROGENEA.md", "recibo_heterogeneo.json",
+                 "verificar_heterogeneo_autonomo.py",
+                 "verificar_suficiencia_voi_autonomo.py"])
+            sheet = (output / "HOJA_HETEROGENEA.md").read_text(
+                encoding="utf-8")
+            self.assertIn("Suficiencia de control", sheet)
+            self.assertNotIn("/Users/", sheet)
+
+    def test_the_package_adds_the_sufficiency_only_on_request(self) -> None:
+        trips = ((30, 10, 60), (45, 20, 50), (60, 0, 40))
+        plain = hetero_package(
+            CATALOGUE, TRANSITION, self.profile, 180, trips, "demo",
+            order=(0, 1, 2), policy="migracion_minimo_peor_caso",
+            certificate=True)
+        self.assertNotIn("CERTIFICADO_SUFICIENCIA_Y_VOI.json", plain)
+        extended = hetero_package(
+            CATALOGUE, TRANSITION, self.profile, 180, trips, "demo",
+            order=(0, 1, 2), policy="migracion_minimo_peor_caso",
+            certificate=True, sufficiency=True)
+        self.assertIn("CERTIFICADO_SUFICIENCIA_Y_VOI.json", extended)
+        self.assertIn("verificar_suficiencia_voi_autonomo.py", extended)
+        self.assertIn("Suficiencia de control",
+                      extended["HOJA_HETEROGENEA.md"])
+        self.assertNotIn("/Users/", extended["HOJA_HETEROGENEA.md"])
+        self.assertEqual(plain["recibo_heterogeneo.json"],
+                         extended["recibo_heterogeneo.json"])
+        self.assertEqual(plain["verificar_heterogeneo_autonomo.py"],
+                         extended["verificar_heterogeneo_autonomo.py"])
+        with self.assertRaises(ValueError):
+            hetero_package(
+                CATALOGUE, TRANSITION, self.profile, 180, trips, "demo",
+                order=(0, 1, 2), policy="migracion_minimo_peor_caso",
+                certificate=False, sufficiency=True)
+
+    def test_the_standalone_verifier_under_python_39(self) -> None:
+        trips = ((30, 10, 60), (45, 20, 50), (60, 0, 40))
+        files = hetero_package(
+            CATALOGUE, TRANSITION, self.profile, 180, trips, "demo",
+            order=(0, 1, 2), policy="migracion_minimo_peor_caso",
+            certificate=True, sufficiency=True)
+        candidates = [path for path in ("/usr/bin/python3", "python3")
+                      if Path(path).exists() or path == "python3"]
+        checked = False
+        with tempfile.TemporaryDirectory() as directory:
+            write_hetero_package(directory, files)
+            certificate = Path(directory) / "CERTIFICADO_SUFICIENCIA_Y_VOI.json"
+            verifier = Path(directory) / "verificar_suficiencia_voi_autonomo.py"
+            pristine = certificate.read_bytes()
+            for python in candidates:
+                version = subprocess.run([python, "-V"],
+                                         capture_output=True, text=True)
+                text = (version.stdout + version.stderr).strip()
+                if "3.9" not in text:
+                    continue
+                checked = True
+                certificate.write_bytes(pristine)
+                accepted = subprocess.run(
+                    [python, "-B", str(verifier), str(certificate)],
+                    capture_output=True)
+                self.assertEqual(accepted.returncode, 0, accepted.stderr)
+                tampered = json.loads(pristine)
+                tampered["fibras_volumen"]["caidas"][0]["clase"] = "soporte"
                 tampered["sha256"] = digest(tampered)
                 certificate.write_text(
                     canonical(tampered) + "\n", encoding="utf-8")

@@ -6852,3 +6852,930 @@ def verify_reticulo_certificate(certificate: dict, catalogue, transition: int,
     if payload != expected:
         raise ValueError("the certificate does not match the rebuilt model")
     return 0
+
+
+# ---------------------------------------------------------------------------
+# H_ELQ_21: the sufficient control quotient ``phi_suf``, the value of the
+# information inside a value plateau and the fibre anatomy of the discrete
+# calendar volume.  The observation chain of H_ELQ_20 is refined with a fourth
+# projection, ``olvida <= suficiencia <= bisimulacion <= canonical``:
+# ``phi_suf`` keeps ``(remaining, memory_phi, V*)`` and, for every duration,
+# the *set* of classes of the optimal children.  It loses no memory and no
+# bisimulation class is split by it, so it is the coarsest sufficient cut of
+# the observed chain.  The sweep of H_ELQ_20 is then read inside the widest
+# value plateau: the fall of ``V^pi*`` at constant ``V*`` isolates the value of
+# the position information, and the hedging witness shows the tie-break that
+# pays it.  Every value fall is finally dissected on the symmetric six-order
+# volume: ``Omega(lambda) = sum_sigma Omega_sigma(lambda)``, so a fall that
+# makes a fibre vanish is a support loss and one that only thins the fibres is
+# a slack loss.
+# ---------------------------------------------------------------------------
+
+H_ELQ_21_SUFICIENTE = "suficiencia_control"
+H_ELQ_21_CHAIN = (H_ELQ_20_OLVIDA, H_ELQ_21_SUFICIENTE, H_ELQ_20_BISIM,
+                  H_ELQ_20_CANON)
+H_ELQ_21_SUFFICIENCY = (
+    "phi_suf refina olvida_ocupacion y conserva (remaining, memory_phi, V*) "
+    "junto con el conjunto de clases de los hijos optimos de cada duracion; "
+    "es el cociente suficiente minimal de la cadena observada: no pierde "
+    "valor y ninguna clase de bisimulacion se parte")
+H_ELQ_21_VOI = (
+    "V^pi* - V* = Delta_causal mide el valor de la informacion de la ventana "
+    "bajo la politica que solo conoce la ventana plena; dentro de una meseta "
+    "de V*, el descenso de V^pi* aisla el valor de la informacion de la "
+    "posicion exacta")
+H_ELQ_21_FIBERS = (
+    "Omega(lambda) = sum_sigma Omega_sigma(lambda); Omega_sigma es el numero "
+    "de calendarios completos factibles de la composicion sigma sobre las seis "
+    "ordenes de las citas; una caida de valor es de soporte si alguna fibra "
+    "con Omega_sigma > 0 desaparece, de holgura si solo se adelgazan, y mixta "
+    "si ocurren ambas cosas")
+
+
+@dataclass(frozen=True)
+class SuficienciaPartition:
+    """The bottom-up partition of ``phi_suf`` and its conflict census."""
+
+    ids: dict
+    value: dict
+    classes: int
+    levels: int
+    optimal_conflicts: int
+    complete_conflicts: int
+
+
+@dataclass(frozen=True)
+class ControlWitness:
+    """Two states in one memory fibre, same value, different optimal cuts."""
+
+    size: int
+    key: tuple
+    duration: int
+    left: tuple
+    right: tuple
+    value: Fraction
+    left_children: tuple[tuple, ...]
+    right_children: tuple[tuple, ...]
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "citas": int(self.size),
+            "clave": [int(self.key[0]), int(self.key[1]),
+                      [int(count) for count in self.key[2]]],
+            "duracion": int(self.duration),
+            "s1": _state_json(self.left),
+            "s2": _state_json(self.right),
+            "valor": _json_fraction(self.value),
+            "s1_hijos_optimos": [_state_json(child)
+                                 for child in self.left_children],
+            "s2_hijos_optimos": [_state_json(child)
+                                 for child in self.right_children],
+        }
+
+
+@dataclass(frozen=True)
+class SuficienciaRow:
+    """One 3/4/5 instance measured across the four-term projection chain."""
+
+    size: int
+    bookings: tuple[tuple[int, int, int], ...]
+    order: tuple[int, ...]
+    states: int
+    olvida_classes: int
+    suf_classes: int
+    bisim_classes: int
+    canonical_classes: int
+    olvida_value: Fraction
+    suf_value: Fraction
+    bisim_value: Fraction
+    canonical_value: Fraction
+    suf_value_conflicts: int
+    suf_complete_conflicts: int
+    suf_optimal_conflicts: int
+    split_bisim: int
+    levels: int
+    witness: ControlWitness
+
+    @property
+    def delta_dof(self) -> int:
+        return self.suf_classes - self.olvida_classes
+
+    @property
+    def surcharge(self) -> int:
+        return self.bisim_classes - self.suf_classes
+
+    @property
+    def canonical_extra(self) -> int:
+        return self.canonical_classes - self.bisim_classes
+
+    @property
+    def delta_total(self) -> int:
+        return self.canonical_classes - self.olvida_classes
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "citas": int(self.size),
+            "ventanas": [[int(duration), int(a), int(b)]
+                         for duration, a, b in self.bookings],
+            "orden": [int(index) for index in self.order],
+            "estados": int(self.states),
+            "olvida": {
+                "phi": H_ELQ_20_OLVIDA,
+                "clases": int(self.olvida_classes),
+                "valor": _json_fraction(self.olvida_value),
+                "delta": _json_fraction(self.suf_value - self.olvida_value),
+            },
+            "suficiencia": {
+                "phi": H_ELQ_21_SUFICIENTE,
+                "clases": int(self.suf_classes),
+                "valor": _json_fraction(self.suf_value),
+                "delta_memoria": _json_fraction(
+                    self.suf_value - self.suf_value),
+                "conflictos_valor": int(self.suf_value_conflicts),
+                "conflictos_accion_completos": int(
+                    self.suf_complete_conflicts),
+                "conflictos_accion_optimos": int(self.suf_optimal_conflicts),
+                "niveles": int(self.levels),
+            },
+            "bisimulacion": {
+                "phi": H_ELQ_20_BISIM,
+                "clases": int(self.bisim_classes),
+                "valor": _json_fraction(self.bisim_value),
+                "delta": _json_fraction(self.suf_value - self.bisim_value),
+            },
+            "canonica": {
+                "phi": H_ELQ_20_CANON,
+                "clases": int(self.canonical_classes),
+                "valor": _json_fraction(self.canonical_value),
+                "delta": _json_fraction(
+                    self.suf_value - self.canonical_value),
+            },
+            "delta_dof": int(self.delta_dof),
+            "sobrecosto": int(self.surcharge),
+            "extra_canonica": int(self.canonical_extra),
+            "delta_total": int(self.delta_total),
+            "clases_bisim_partidas": int(self.split_bisim),
+            "testigo_control": self.witness.as_dict(),
+        }
+
+
+@dataclass(frozen=True)
+class PlateauChange:
+    """One strict change of ``V^pi*`` inside a value plateau."""
+
+    previous: Fraction
+    current: Fraction
+    before: Fraction
+    after: Fraction
+    type_changed: bool
+
+    @property
+    def loss(self) -> Fraction:
+        return self.before - self.after
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "desde": _json_fraction(self.previous),
+            "hacia": _json_fraction(self.current),
+            "antes": _json_fraction(self.before),
+            "despues": _json_fraction(self.after),
+            "perdida": _json_fraction(self.loss),
+            "tipo_cambia": bool(self.type_changed),
+        }
+
+
+@dataclass(frozen=True)
+class HedgingWitness:
+    """A tie in the full potential that the rule resolves against the value."""
+
+    lam: Fraction
+    duration: int
+    chosen_span: tuple[int, int]
+    chosen_adjusted: Fraction
+    chosen_full: Fraction
+    alternative_span: tuple[int, int]
+    alternative_adjusted: Fraction
+    alternative_full: Fraction
+    alternatives: int
+    better: int
+
+    @property
+    def loss(self) -> Fraction:
+        return self.alternative_adjusted - self.chosen_adjusted
+
+    @property
+    def full_ties(self) -> bool:
+        return self.chosen_full == self.alternative_full
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "lambda": _json_fraction(self.lam),
+            "duracion": int(self.duration),
+            "elegido": {
+                "tramo": [int(self.chosen_span[0]),
+                          int(self.chosen_span[1])],
+                "ajustado": _json_fraction(self.chosen_adjusted),
+                "pleno": _json_fraction(self.chosen_full),
+            },
+            "alternativa": {
+                "tramo": [int(self.alternative_span[0]),
+                          int(self.alternative_span[1])],
+                "ajustado": _json_fraction(self.alternative_adjusted),
+                "pleno": _json_fraction(self.alternative_full),
+            },
+            "perdida": _json_fraction(self.loss),
+            "pleno_empata": bool(self.full_ties),
+            "alternativas": int(self.alternatives),
+            "mejores": int(self.better),
+        }
+
+
+@dataclass(frozen=True)
+class PlateauRun:
+    """The maximal value plateau, its policy changes and the hedging test."""
+
+    anchor: Fraction
+    start: Fraction
+    finish: Fraction
+    value: Fraction
+    points: tuple[RegretPoint, ...]
+    previous: Fraction
+    previous_value: Fraction
+    following: Fraction
+    following_value: Fraction
+    changes: tuple[PlateauChange, ...]
+    hedging: HedgingWitness
+
+    @property
+    def policy_start(self) -> Fraction:
+        return self.points[0].policy_value
+
+    @property
+    def policy_finish(self) -> Fraction:
+        return self.points[-1].policy_value
+
+    @property
+    def loss(self) -> Fraction:
+        return self.points[0].policy_value - self.points[-1].policy_value
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "ancla": _json_fraction(self.anchor),
+            "desde": _json_fraction(self.start),
+            "hacia": _json_fraction(self.finish),
+            "puntos": int(len(self.points)),
+            "valor": _json_fraction(self.value),
+            "politica_desde": _json_fraction(self.policy_start),
+            "politica_hacia": _json_fraction(self.policy_finish),
+            "perdida_total": _json_fraction(self.loss),
+            "extremos": {
+                "anterior": {
+                    "lambda": _json_fraction(self.previous),
+                    "valor": _json_fraction(self.previous_value),
+                },
+                "siguiente": {
+                    "lambda": _json_fraction(self.following),
+                    "valor": _json_fraction(self.following_value),
+                },
+            },
+            "tipo_politica_desde": _phase_type_json(
+                self.points[0].policy_type),
+            "tipo_politica_hacia": _phase_type_json(
+                self.points[-1].policy_type),
+            "barrido": [point.as_dict() for point in self.points],
+            "cambios": [change.as_dict() for change in self.changes],
+            "testigo_hedging": self.hedging.as_dict(),
+        }
+
+
+@dataclass(frozen=True)
+class FiberThinning:
+    """One fibre that keeps its support but loses calendars."""
+
+    sigma: tuple[int, ...]
+    before: int
+    after: int
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "sigma": [int(count) for count in self.sigma],
+            "desde": int(self.before),
+            "hacia": int(self.after),
+        }
+
+
+@dataclass(frozen=True)
+class VolumeFiberFall:
+    """One value fall read against the fibres of the six-order volume."""
+
+    previous: Fraction
+    current: Fraction
+    loss: Fraction
+    previous_omega: int
+    current_omega: int
+    sequence: tuple[int, ...]
+    sigma: tuple[int, ...]
+    kind: str
+    critical_before: int
+    critical_after: int
+    vanished: tuple[tuple[tuple[int, ...], int], ...]
+    thinned: tuple[FiberThinning, ...]
+    born: tuple[tuple[tuple[int, ...], int], ...]
+    support_before: int
+    support_after: int
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "desde": _json_fraction(self.previous),
+            "hacia": _json_fraction(self.current),
+            "perdida": _json_fraction(self.loss),
+            "volumen_desde": int(self.previous_omega),
+            "volumen_hacia": int(self.current_omega),
+            "secuencia": [int(duration) for duration in self.sequence],
+            "sigma": [int(count) for count in self.sigma],
+            "clase": self.kind,
+            "fibra_critica": {
+                "sigma": [int(count) for count in self.sigma],
+                "presente": bool(self.critical_before > 0),
+                "volumen_desde": int(self.critical_before),
+                "volumen_hacia": int(self.critical_after),
+            },
+            "desaparecidas": [
+                {"sigma": [int(count) for count in sigma],
+                 "volumen": int(volume)}
+                for sigma, volume in self.vanished],
+            "adelgazadas": [item.as_dict() for item in self.thinned],
+            "nacidas": [
+                {"sigma": [int(count) for count in sigma],
+                 "volumen": int(volume)}
+                for sigma, volume in self.born],
+            "soporte_desde": int(self.support_before),
+            "soporte_hacia": int(self.support_after),
+        }
+
+
+def _optimal_children(game, state: tuple, duration: int,
+                      value: dict) -> tuple[tuple, ...]:
+    """The optimal children of one duration, as a deterministic tuple."""
+    children = game.placements(state, duration)
+    if not children:
+        return (game.drop(state, duration),)
+    best = max(value[child] for child in children)
+    return tuple(sorted((child for child in children if value[child] == best),
+                        key=lambda item: item))
+
+
+def _suficiencia_partition(game) -> SuficienciaPartition:
+    """``phi_suf``: bottom-up signatures of the optimal child classes.
+
+    A terminal state is classified by ``(memory_phi, V*)``; a live state by
+    ``(memory_phi, V*)`` together with, for every feasible duration, the
+    *set* of classes reached by its optimal children.  Sets, not ordered
+    tuples, because the desk only needs the set of optimal cuts: two states
+    that differ in the order of their optimal children are still
+    interchangeable.  The class identifiers follow ``remaining`` ascending and
+    then the ``repr`` of the signature, so the measurement is reproducible.
+    """
+    states = sorted(game.closure(), key=lambda state: (state[0], state))
+    value = {state: game._dp(state) for state in states}
+    by_remaining: dict[int, list[tuple]] = {}
+    for state in states:
+        by_remaining.setdefault(state[0], []).append(state)
+    ids: dict[tuple, int] = {}
+    classes = 0
+    levels = 0
+    for remaining in sorted(by_remaining):
+        signatures = {}
+        for state in by_remaining[remaining]:
+            if remaining == 0:
+                signature = ("t", memory_phi(state), value[state])
+            else:
+                parts = []
+                for duration in game.catalogue:
+                    if game.game.bounds[duration] < 0:
+                        continue
+                    children = game.placements(state, duration)
+                    if children:
+                        best = max(value[child] for child in children)
+                        parts.append((int(duration), frozenset(
+                            ids[child] for child in children
+                            if value[child] == best)))
+                    else:
+                        parts.append((int(duration), frozenset(
+                            (ids[game.drop(state, duration)],))))
+                signature = ("n", memory_phi(state), value[state],
+                             tuple(parts))
+            signatures[state] = signature
+        unique = sorted(set(signatures.values()), key=repr)
+        local = {signature: classes + index
+                 for index, signature in enumerate(unique)}
+        classes += len(unique)
+        for state in by_remaining[remaining]:
+            ids[state] = local[signatures[state]]
+        levels += 1
+    members: dict[int, list[tuple]] = {}
+    for state in states:
+        members.setdefault(ids[state], []).append(state)
+    optimal_conflicts = 0
+    complete_conflicts = 0
+    for group in members.values():
+        if group[0][0] == 0:
+            continue
+        for duration in game.catalogue:
+            if game.game.bounds[duration] < 0:
+                continue
+            optimal_sets = set()
+            complete_sets = set()
+            for state in group:
+                children = game.placements(state, duration)
+                if children:
+                    best = max(value[child] for child in children)
+                    optimal_sets.add(frozenset(
+                        ids[child] for child in children
+                        if value[child] == best))
+                    complete_sets.add(frozenset(
+                        ids[child] for child in children))
+                else:
+                    dropped = game.drop(state, duration)
+                    optimal_sets.add(frozenset((ids[dropped],)))
+                    complete_sets.add(frozenset((ids[dropped],)))
+            if len(optimal_sets) > 1:
+                optimal_conflicts += 1
+            if len(complete_sets) > 1:
+                complete_conflicts += 1
+    return SuficienciaPartition(ids, value, classes, levels,
+                                optimal_conflicts, complete_conflicts)
+
+
+def _suficiencia_control_witness(game, ids: dict,
+                                 value: dict) -> ControlWitness:
+    """The smallest pair that separates ``phi_suf`` inside one memory fibre.
+
+    The pair shares ``memory_phi`` and the true value, lies in two different
+    ``phi_suf`` classes, and for some duration its optimal children fall in
+    different class sets.  The choice is the lexicographic minimum of
+    ``(duration, left, right)``; the children are declared as states so the
+    certificate does not depend on the interpreter.
+    """
+    states = sorted(game.closure(), key=lambda state: (state[0], state))
+    fibers: dict[tuple, list[tuple]] = {}
+    for state in states:
+        fibers.setdefault(memory_phi(state), []).append(state)
+    best = None
+    for key in sorted(fibers):
+        group = fibers[key]
+        for left_index in range(len(group)):
+            for right_index in range(left_index + 1, len(group)):
+                left, right = group[left_index], group[right_index]
+                if ids[left] == ids[right] or value[left] != value[right]:
+                    continue
+                for duration in game.catalogue:
+                    if game.game.bounds[duration] < 0:
+                        continue
+                    left_children = _optimal_children(game, left, duration,
+                                                      value)
+                    right_children = _optimal_children(game, right, duration,
+                                                       value)
+                    left_classes = frozenset(ids[child]
+                                             for child in left_children)
+                    right_classes = frozenset(ids[child]
+                                              for child in right_children)
+                    if left_classes == right_classes:
+                        continue
+                    candidate = (int(duration), left, right)
+                    if best is None or candidate < best[0]:
+                        best = (candidate, left_children, right_children)
+                    break
+    if best is None:
+        raise ValueError("no control witness separates the sufficient "
+                         "quotient inside a memory fibre")
+    (duration, left, right), left_children, right_children = best
+    return ControlWitness(game.size, memory_phi(left), duration, left, right,
+                          value[left], left_children, right_children)
+
+
+def _suficiencia_hedging(game, lam: Fraction,
+                         duration: int) -> HedgingWitness:
+    """The alternative that the full-potential tie-break leaves on the table."""
+    children = game.placements(game.root, duration)
+    if not children:
+        raise ValueError("the hedging duration has no placement at the root")
+    full_best = max(game.game._dp(*child) for child in children)
+    chosen = game.policy_choice(game.root, duration)
+    chosen_adjusted = game._dp(chosen)
+    chosen_full = game.game._dp(*chosen)
+    alternatives = [child for child in children
+                    if game.game._dp(*child) == full_best
+                    and child != chosen]
+    better = [child for child in alternatives
+              if game._dp(child) > chosen_adjusted]
+    if not better:
+        raise ValueError("the plateau change has no hedging alternative")
+    alternative = max(better, key=lambda child: (game._dp(child),
+                                                 _state_key(child)))
+    return HedgingWitness(
+        lam, duration, _phase_new_span(game.root, chosen), chosen_adjusted,
+        chosen_full, _phase_new_span(game.root, alternative),
+        game._dp(alternative), game.game._dp(*alternative),
+        len(alternatives), len(better))
+
+
+def _suficiencia_plateau(points, plateaus, parts) -> PlateauRun:
+    """The maximal ``V*`` run around the H_ELQ_20 plateau, with its changes."""
+    if not plateaus:
+        raise ValueError("the sweep has no policy change inside a value "
+                         "plateau")
+    anchor = plateaus[0].previous
+    index = None
+    for position, point in enumerate(points):
+        if point.lam == anchor:
+            index = position
+            break
+    if index is None:
+        raise ValueError("the plateau anchor is not a candidate")
+    value = points[index].value
+    low = index
+    while low > 0 and points[low - 1].value == value:
+        low -= 1
+    high = index
+    while high + 1 < len(points) and points[high + 1].value == value:
+        high += 1
+    if low == 0 or high + 1 == len(points):
+        raise ValueError("the plateau touches the end of the sweep")
+    run = tuple(points[low:high + 1])
+    changes = []
+    for position in range(1, len(run)):
+        before = run[position - 1]
+        after = run[position]
+        if before.policy_value == after.policy_value:
+            continue
+        changes.append(PlateauChange(
+            before.lam, after.lam, before.policy_value, after.policy_value,
+            before.policy_type != after.policy_type))
+    typed = [change for change in changes if change.type_changed]
+    if len(typed) != 1:
+        raise ValueError("the plateau needs exactly one typed policy change")
+    change = typed[0]
+    before_game = parts(change.previous)
+    after_game = parts(change.current)
+    before_type = _phase_policy_type(before_game)
+    after_type = _phase_policy_type(after_game)
+    moved = [before[0] for before, after in zip(before_type, after_type)
+             if before != after]
+    if len(moved) != 1:
+        raise ValueError("the typed change moves one duration")
+    hedging = _suficiencia_hedging(after_game, change.current, moved[0])
+    return PlateauRun(anchor, run[0].lam, run[-1].lam, value, run,
+                      points[low - 1].lam, points[low - 1].value,
+                      points[high + 1].lam, points[high + 1].value,
+                      tuple(changes), hedging)
+
+
+def _count_calendar_fibers(catalogue, profile, window: int, transition: int,
+                           caps, windows) -> dict[tuple[int, ...], int]:
+    """Complete calendars of one order, counted by realised composition."""
+    size = len(windows)
+
+    @lru_cache(maxsize=None)
+    def count(position: int, busy: tuple) -> dict[tuple[int, ...], int]:
+        if position == size:
+            return {(): 1}
+        a, b = windows[position]
+        total: dict[tuple[int, ...], int] = {}
+        for duration in catalogue:
+            bound = caps[duration]
+            if bound < 0:
+                continue
+            high = min(b, bound)
+            if high < a:
+                continue
+            cycle = duration + transition
+            for station, offered in enumerate(profile):
+                if duration not in offered:
+                    continue
+                for start in _wait_starts(busy[station], a, high, cycle,
+                                          window):
+                    spans = tuple(sorted(busy[station]
+                                         + ((start, start + cycle),)))
+                    sub = count(position + 1,
+                                busy[:station] + (spans,)
+                                + busy[station + 1:])
+                    for tail, number in sub.items():
+                        sequence = (int(duration),) + tail
+                        total[sequence] = total.get(sequence, 0) + number
+        return total
+
+    return count(0, tuple(() for _ in profile))
+
+
+def _fiber_census(catalogue, transition, profile, window: int, step: int,
+                  window_mode: str, trips, bounds,
+                  lam: Fraction) -> dict[tuple[int, ...], int]:
+    """``Omega_sigma(lambda)`` over the six orders of the three arrivals."""
+    windows = _family_windows(trips, bounds, lam)
+    slack = step if window_mode == "ajustada" else 0
+    caps = {duration: window - duration - transition - slack
+            for duration in catalogue}
+    census: dict[tuple[int, ...], int] = {}
+    for order in permutations(range(len(trips))):
+        assigned = tuple((windows[index][1], windows[index][2])
+                         for index in order)
+        for sequence, number in _count_calendar_fibers(
+                catalogue, profile, window, transition, caps,
+                assigned).items():
+            sigma = tuple(int(sequence.count(duration))
+                          for duration in catalogue)
+            census[sigma] = census.get(sigma, 0) + number
+    return census
+
+
+def _suficiencia_fibers(catalogue, transition, profile, window: int, step: int,
+                        window_mode: str, trips, bounds, falls,
+                        values) -> tuple[VolumeFiberFall, ...]:
+    """Dissect every value fall on the symmetric six-order volume."""
+    cache: dict[Fraction, dict[tuple[int, ...], int]] = {}
+    result = []
+    for fall in falls:
+        for lam in (fall.previous, fall.current):
+            if lam not in cache:
+                cache[lam] = _fiber_census(
+                    catalogue, transition, profile, window, step,
+                    window_mode, trips, bounds, lam)
+        before = cache[fall.previous]
+        after = cache[fall.current]
+        if sum(before.values()) != fall.previous_omega:
+            raise ValueError("a fibre census does not add up to the volume")
+        if sum(after.values()) != fall.current_omega:
+            raise ValueError("a fibre census does not add up to the volume")
+        drop = _phase_drop(
+            catalogue, transition, profile, window, step, window_mode, trips,
+            bounds, fall.previous, fall.current, values[fall.previous],
+            values[fall.current])
+        sigma = tuple(int(drop.sequence.count(duration))
+                      for duration in catalogue)
+        vanished = tuple((tuple(item), before[item]) for item in sorted(before)
+                         if after.get(item, 0) == 0)
+        thinned = tuple(
+            FiberThinning(tuple(item), before[item], after[item])
+            for item in sorted(before)
+            if 0 < after.get(item, 0) < before[item])
+        born = tuple((tuple(item), after[item]) for item in sorted(after)
+                     if before.get(item, 0) == 0)
+        if vanished and thinned:
+            kind = "mixta"
+        elif vanished:
+            kind = "soporte"
+        elif thinned:
+            kind = "holgura"
+        else:
+            raise ValueError("a value fall that changes no fibre is not "
+                             "anatomised")
+        result.append(VolumeFiberFall(
+            fall.previous, fall.current, fall.loss, fall.previous_omega,
+            fall.current_omega, drop.sequence, sigma, kind,
+            before.get(sigma, 0), after.get(sigma, 0), vanished, thinned,
+            born, len(before), len(after)))
+    return tuple(result)
+
+
+@dataclass(frozen=True)
+class SuficienciaCertificate:
+    """H_ELQ_21: sufficient control, value of information and fibre anatomy."""
+
+    catalogue: tuple[int, ...]
+    profile: tuple[tuple[int, ...], ...]
+    window: int
+    step: int
+    transition: int
+    window_mode: str
+    trips: tuple[tuple[int, int, int], ...]
+    bounds: tuple[int, ...]
+    denominators: tuple[int, ...]
+    candidates: tuple[Fraction, ...]
+    rows: tuple[SuficienciaRow, ...]
+    plateau: PlateauRun
+    fibers: tuple[VolumeFiberFall, ...]
+
+    @property
+    def dof_control(self) -> tuple[int, ...]:
+        return tuple(row.delta_dof for row in self.rows)
+
+    @property
+    def dof_observation(self) -> tuple[int, ...]:
+        return tuple(row.surcharge for row in self.rows)
+
+    @property
+    def dof_canonical(self) -> tuple[int, ...]:
+        return tuple(row.canonical_extra for row in self.rows)
+
+    @property
+    def dof_total(self) -> tuple[int, ...]:
+        return tuple(row.delta_total for row in self.rows)
+
+    def as_dict(self) -> dict[str, object]:
+        kinds = {}
+        for fall in self.fibers:
+            kinds[fall.kind] = kinds.get(fall.kind, 0) + 1
+        return {
+            "politica": MINIMAX_POLICY,
+            "catalogo": [int(duration) for duration in self.catalogue],
+            "perfil": [list(station) for station in self.profile],
+            "ventana": int(self.window),
+            "paso": int(self.step),
+            "transicion": int(self.transition),
+            "modo_ventanas": self.window_mode,
+            "familia": {
+                "citas": [[int(duration), int(a), int(b)]
+                          for duration, a, b in self.trips],
+                "cotas": [int(bound) for bound in self.bounds],
+                "definicion": H_ELQ_20_FAMILY,
+            },
+            "suficiencia_control": {
+                "definicion": H_ELQ_21_SUFFICIENCY,
+                "cadena": list(H_ELQ_21_CHAIN),
+                "filas": [row.as_dict() for row in self.rows],
+                "grados_de_libertad": {
+                    "control": list(self.dof_control),
+                    "observacion": list(self.dof_observation),
+                    "canonica": list(self.dof_canonical),
+                    "total": list(self.dof_total),
+                    "identidad": all(
+                        control + observation + canonical == total
+                        for control, observation, canonical, total in zip(
+                            self.dof_control, self.dof_observation,
+                            self.dof_canonical, self.dof_total)),
+                },
+            },
+            "mesetas_causales": {
+                "definicion": H_ELQ_21_VOI,
+                "denominadores": [int(den) for den in self.denominators],
+                "candidatos": len(self.candidates),
+                "meseta": self.plateau.as_dict(),
+            },
+            "fibras_volumen": {
+                "definicion": H_ELQ_21_FIBERS,
+                "caidas": [fall.as_dict() for fall in self.fibers],
+                "clases": {
+                    "mixta": int(kinds.get("mixta", 0)),
+                    "soporte": int(kinds.get("soporte", 0)),
+                    "holgura": int(kinds.get("holgura", 0)),
+                    "critica_presente": sum(
+                        1 for fall in self.fibers if fall.critical_before > 0),
+                    "critica_ausente": sum(
+                        1 for fall in self.fibers
+                        if fall.critical_before == 0),
+                    "perdidas": _json_fraction(sum(
+                        (fall.loss for fall in self.fibers),
+                        Fraction(0, 1))),
+                },
+            },
+            "hash_scope": "canonical JSON of this object without the sha256 "
+                          "field",
+        }
+
+
+def suficiencia_voi_certificate(catalogue=(30, 45, 60, 90),
+                                transition: int = 10,
+                                profile=((30, 45), (30, 60, 90)),
+                                window: int = 180, step: int = 30,
+                                window_mode: str = "holgada"
+                                ) -> SuficienciaCertificate:
+    """Build the H_ELQ_21 sufficient-control, value-of-information and fibre
+    certificate on the H_ELQ_17c family.
+
+    The three 3/4/5 instances of H_ELQ_20 are refined with ``phi_suf``; the
+    H_ELQ_20 sweep supplies the value plateau and the value falls, and every
+    fall is read on the symmetric six-order fibre census.  The slack window
+    ignores ``step``, so it is fixed at ``30`` exactly as in H_ELQ_19/20.
+    """
+    known, checked = _checked(catalogue, transition, (profile,))
+    return _suficiencia_voi_certificate(known, transition, checked[0], window,
+                                        step, window_mode)
+
+
+@lru_cache(maxsize=None)
+def _suficiencia_voi_certificate(known, transition: int, profile,
+                                 window: int, step: int,
+                                 window_mode: str) -> SuficienciaCertificate:
+    """The cached builder; ``suficiencia_voi_certificate`` normalises."""
+    known, checked = _checked(known, transition, (profile,))
+    if len(known) < 3:
+        raise ValueError("the sufficiency certificate needs at least three "
+                         "durations")
+    _check_window(window)
+    _check_positive(step, "step")
+    if window_mode not in ("holgada", "ajustada"):
+        raise ValueError(f"unknown window mode {window_mode!r}")
+    if window_mode == "holgada" and step != 30:
+        raise ValueError("the slack window ignores the step; the sufficiency "
+                         "certificate fixes it at 30")
+    trips, bounds = _family_trips(known, transition, window)
+    candidates, denominators = _family_candidates(trips, bounds)
+    reticle = _reticulo_certificate(known, transition, checked[0], window,
+                                    step, window_mode)
+    values = {point.lam: point.value for point in reticle.points}
+    rows = []
+    for position, size in enumerate((3, 4, 5)):
+        windows = H_ELQ_16_CAUSAL_WINDOWS[:size]
+        bookings = tuple((known[0], a, b) for a, b in windows)
+        order = tuple(range(size))
+        game = _BoundedGame(known, transition, checked[0], window, step,
+                            window_mode, bookings, order)
+        table = bisimulation_from_bounded(bounded_window_certificate(
+            known, transition, checked[0], window, step, bookings, order,
+            window_mode))
+        bisim_of = dict(table.projection)
+        partition = _suficiencia_partition(game)
+        ids = partition.ids
+        states = sorted(game.closure(), key=lambda state: (state[0], state))
+        if partition.classes != _phase_projection(
+                game, lambda state: (state[0], ids[state]))[1]:
+            raise ValueError("the sufficient classes are not the projection's")
+        olvida_value, olvida_classes, _, olvida_vc, olvida_ac = \
+            _phase_projection(game, memory_phi)
+        suf_value, suf_classes, _, suf_vc, suf_ac = _phase_projection(
+            game, lambda state: (state[0], ids[state]))
+        bisim_value, bisim_classes, _, bisim_vc, bisim_ac = \
+            _phase_projection(game, lambda state: (state[0],
+                                                   bisim_of[state]))
+        canonical_value, canonical_classes, _, canonical_vc, canonical_ac = \
+            _phase_projection(
+                game, lambda state: canonical_state(state, game.profile))
+        if bisim_classes != table.classes:
+            raise ValueError("the bisimulation classes are not the table's")
+        if canonical_classes != table.canonical_classes:
+            raise ValueError("the canonical classes are not the table's")
+        if bisim_vc or bisim_ac or canonical_vc or canonical_ac:
+            raise ValueError("a stable projection reports a conflict")
+        if bisim_value != game.value or canonical_value != game.value:
+            raise ValueError("a stable projection loses memory")
+        if suf_value != game.value:
+            raise ValueError("the sufficient projection loses memory")
+        if olvida_value != reticle.lattice[position].olvida_value:
+            raise ValueError("the coarse value is not the reticle's")
+        if olvida_classes != reticle.lattice[position].olvida_classes:
+            raise ValueError("the coarse classes are not the reticle's")
+        if bisim_classes != reticle.lattice[position].bisim_classes:
+            raise ValueError("the bisimulation classes are not the reticle's")
+        if canonical_classes != reticle.lattice[position].canonical_classes:
+            raise ValueError("the canonical classes are not the reticle's")
+        if not (olvida_classes < suf_classes < bisim_classes
+                < canonical_classes):
+            raise ValueError("the sufficient cut does not sit strictly "
+                             "inside the observed chain")
+        if suf_vc or partition.optimal_conflicts:
+            raise ValueError("the sufficient cut reports an optimal conflict")
+        if suf_ac != partition.complete_conflicts:
+            raise ValueError("the complete conflict census disagrees")
+        by_suf_olvida: dict[int, set] = {}
+        by_bisim: dict[int, set] = {}
+        by_suf_bisim: dict[int, set] = {}
+        for state in states:
+            by_suf_olvida.setdefault(ids[state], set()).add(
+                memory_phi(state))
+            by_bisim.setdefault(bisim_of[state], set()).add(ids[state])
+            by_suf_bisim.setdefault(ids[state], set()).add(
+                bisim_of[state])
+        if any(len(fibers) != 1 for fibers in by_suf_olvida.values()):
+            raise ValueError("the sufficient cut does not refine the coarse "
+                             "one")
+        if any(len(classes) != 1 for classes in by_bisim.values()):
+            raise ValueError("a bisimulation class is split by the "
+                             "sufficient cut")
+        witness = _suficiencia_control_witness(game, ids, partition.value)
+        rows.append(SuficienciaRow(
+            size, bookings, order, len(states), olvida_classes, suf_classes,
+            bisim_classes, canonical_classes, olvida_value, suf_value,
+            bisim_value, canonical_value, suf_vc, partition.complete_conflicts,
+            partition.optimal_conflicts,
+            sum(1 for classes in by_bisim.values() if len(classes) > 1),
+            partition.levels, witness))
+    plateau = _suficiencia_plateau(
+        reticle.points, reticle.plateaus,
+        lambda lam: _family_game(known, transition, checked[0], window, step,
+                                 window_mode, trips, bounds, lam))
+    fibers = _suficiencia_fibers(
+        known, transition, checked[0], window, step, window_mode, trips,
+        bounds, reticle.falls, values)
+    if len(fibers) != len(reticle.falls):
+        raise ValueError("a value fall has no fibre anatomy")
+    return SuficienciaCertificate(
+        known, checked[0], window, step, transition, window_mode, trips,
+        bounds, denominators, candidates, tuple(rows), plateau, fibers)
+
+
+def verify_suficiencia_voi_certificate(certificate: dict, catalogue,
+                                       transition: int, profile, window: int,
+                                       step: int, window_mode: str) -> int:
+    """Rebuild H_ELQ_21 and require the declared object field by field."""
+    if not isinstance(certificate, dict):
+        raise ValueError("the certificate is not an object")
+    payload = dict(certificate)
+    payload.pop("sha256", None)
+    if payload.get("politica") != MINIMAX_POLICY:
+        raise ValueError("the certificate is not a minimax certificate")
+    expected = suficiencia_voi_certificate(
+        catalogue, transition, profile, window, step, window_mode).as_dict()
+    if payload != expected:
+        raise ValueError("the certificate does not match the rebuilt model")
+    return 0

@@ -59,7 +59,8 @@ from .minimax import (H_ELQ_8_FLOOR, H_ELQ_9_WITNESS_WINDOW,
                       ladder_certificate, migration_cost_curve,
                       migration_floor, minimax_census,
                       optimal_causal_ladder, phase_certificate,
-                      reticulo_certificate, wait_floor)
+                      reticulo_certificate, suficiencia_voi_certificate,
+                      wait_floor)
 from .lattice import (TABLE_BUDGET, MaskTableTooLarge, carriers, cell_widths,
                       grids, mask_table, median_oracle_census, period_of,
                       universe)
@@ -1821,6 +1822,46 @@ def _self_test() -> int:
            reticle.volume_prunes, len(reticle.falls),
            reticle.neutral_prunes, len(reticle.falls)),
           (4672, 1008, 64, 3, 61, 3))
+    suf = suficiencia_voi_certificate()
+    check("the sufficient cut sits strictly inside 84/263/737 and splits no "
+          "bisimulation class",
+          [(row.olvida_classes, row.suf_classes, row.bisim_classes,
+            row.canonical_classes, row.split_bisim) for row in suf.rows],
+          [(63, 84, 100, 126, 0), (170, 263, 379, 603, 0),
+           (408, 737, 991, 2396, 0)])
+    check("the sufficient quotient loses no memory and reports no optimal "
+          "conflict",
+          [(row.suf_value, row.suf_value_conflicts,
+            row.suf_optimal_conflicts, row.suf_complete_conflicts)
+           for row in suf.rows],
+          [(Fraction(7, 17), 0, 0, 0), (Fraction(7, 17), 0, 0, 6),
+           (Fraction(11, 32), 0, 0, 10)])
+    check("the degrees of freedom split is control 21/93/329, observation "
+          "16/116/254, canonical 26/224/1405",
+          (suf.dof_control, suf.dof_observation, suf.dof_canonical,
+           suf.dof_total),
+          ((21, 93, 329), (16, 116, 254), (26, 224, 1405),
+           (63, 433, 1988)))
+    check("the plateau 27/70 -> 31/70 holds V* 19/30 while V^pi* falls "
+          "19/30 -> 11/21",
+          (suf.plateau.start, suf.plateau.finish, suf.plateau.value,
+           suf.plateau.policy_start, suf.plateau.policy_finish,
+           len(suf.plateau.points)),
+          (Fraction(27, 70), Fraction(31, 70), Fraction(19, 30),
+           Fraction(19, 30), Fraction(11, 21), 13))
+    check("the hedging witness sacrifices 107/357 of the adjusted value",
+          (suf.plateau.hedging.lam, suf.plateau.hedging.duration,
+           suf.plateau.hedging.chosen_adjusted,
+           suf.plateau.hedging.alternative_adjusted,
+           suf.plateau.hedging.loss, suf.plateau.hedging.full_ties),
+          (Fraction(33, 80), 60, Fraction(11, 21), Fraction(14, 17),
+           Fraction(107, 357), True))
+    check("the fibre falls are one mixed, two slack, none of support",
+          ([fall.kind for fall in suf.fibers],
+           [fall.critical_before > 0 for fall in suf.fibers],
+           sum(fall.loss for fall in suf.fibers)),
+          (["mixta", "holgura", "holgura"], [True, True, False],
+           Fraction(7, 17)))
     return RC_OK if ok else RC_ABOVE_CEILING
 
 
@@ -2185,7 +2226,8 @@ def _print_hetero_receipt(data: dict[str, object], name: str | None,
                          dual_minimax: bool = False,
                          ladder: bool = False,
                          phase_causal: bool = False,
-                         reticle: bool = False) -> int:
+                         reticle: bool = False,
+                         sufficiency: bool = False) -> int:
     """The heterogeneous receipt from a JSON case, or its three-file package."""
     case = case_from_data(data)
     label = name if name is not None else case["rotulo"]
@@ -2226,6 +2268,9 @@ def _print_hetero_receipt(data: dict[str, object], name: str | None,
         if reticle:
             raise ValueError("--certificado-reticulo-observacion needs "
                              "--paquete-diagnostico")
+        if sufficiency:
+            raise ValueError("--certificado-suficiencia-voi needs "
+                             "--paquete-diagnostico")
         print(hetero_receipt_text(case["catalogo"], case["transicion"],
                                   case["catalogos"], case["ventana"], bookings,
                                   label, cancelled, case["cancelacion_en"]))
@@ -2234,7 +2279,8 @@ def _print_hetero_receipt(data: dict[str, object], name: str | None,
         raise ValueError("--desde-json with --paquete-diagnostico needs "
                          "--salida-dir")
     certificate = (certificate or orbit or window_certificate or bisimulation
-                   or dual_minimax or ladder or phase_causal or reticle)
+                   or dual_minimax or ladder or phase_causal or reticle
+                   or sufficiency)
     files = hetero_package(case["catalogo"], case["transicion"],
                            case["catalogos"], case["ventana"], bookings, label,
                            cancelled, case["cancelacion_en"],
@@ -2245,7 +2291,8 @@ def _print_hetero_receipt(data: dict[str, object], name: str | None,
                            dual_minimax=dual_minimax,
                            ladder=ladder,
                            phase_causal=phase_causal,
-                           reticle=reticle)
+                           reticle=reticle,
+                           sufficiency=sufficiency)
     for path in write_hetero_package(output_dir, files):
         print(path)
     return RC_OK
@@ -3167,6 +3214,14 @@ def build_parser() -> argparse.ArgumentParser:
              " the exact split of the causal regret into a window and a"
              " causal term, and the discrete volume of the calendar polytope,"
              " with one standalone verifier; implies --certificado-bellman")
+    p_demand_receipt.add_argument(
+        "--certificado-suficiencia-voi", action="store_true",
+        help="with --paquete-diagnostico and a migration policy, add the"
+             " H_ELQ_21 sufficient control quotient (olvida <= suficiencia"
+             " <= bisimulacion <= canonica), the value of the position"
+             " information inside the widest value plateau and the fibre"
+             " anatomy of the six-order calendar volume, with one standalone"
+             " verifier; implies --certificado-bellman")
 
     p_demand_verify = sub.add_parser(
         "demand-verify",
@@ -3677,7 +3732,8 @@ def main(argv: list[str] | None = None) -> int:
                                              args.certificado_dual_minimax,
                                              args.certificado_escalera,
                                              args.certificado_fase_causal,
-                                             args.certificado_reticulo_observacion)
+                                             args.certificado_reticulo_observacion,
+                                             args.certificado_suficiencia_voi)
             if args.certificado_bellman_orbita:
                 raise ValueError("--certificado-bellman-orbita needs "
                                  "--desde-json and --paquete-diagnostico")
@@ -3698,6 +3754,9 @@ def main(argv: list[str] | None = None) -> int:
                                  "--desde-json and --paquete-diagnostico")
             if args.certificado_reticulo_observacion:
                 raise ValueError("--certificado-reticulo-observacion needs "
+                                 "--desde-json and --paquete-diagnostico")
+            if args.certificado_suficiencia_voi:
+                raise ValueError("--certificado-suficiencia-voi needs "
                                  "--desde-json and --paquete-diagnostico")
             if (args.durations is None or args.window is None
                     or args.demanda is None):

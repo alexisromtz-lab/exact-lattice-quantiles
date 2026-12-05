@@ -3455,6 +3455,118 @@ and calendars that place the three appointments without cancellation.  The
 volume is an integer count of feasible complete calendars, not a continuous
 measure, and the chain is verified on `3/4/5` appointments only.
 
+## Sufficient control, the value of information and the fibers of volume
+
+H_ELQ_21 asks how much of the observation chain is *necessary* for control, and
+what a value plateau really hides.  The certificate is
+`CERTIFICADO_SUFICIENCIA_Y_VOI.json`; `--certificado-suficiencia-voi` emits it
+with its own standalone verifier, sits under `--paquete-diagnostico` with
+`--desde-json`, and implies `--certificado-bellman`.  It adds only files.
+
+**21a, the sufficient control quotient.**  A fourth projection,
+`phi_suf`, is inserted between the coarse one and bisimulation.  It keeps
+`(remaining, memory_phi, V*)` and, for every feasible duration, the *set* of
+classes reached by the optimal children, built bottom-up from the terminal
+states.  Sets, not ordered tuples: two states whose optimal children are the
+same set of classes are interchangeable even if they order them differently.
+On the same `496`, `2158` and `6416` states:
+
+| citas | `olvida_ocupacion` | `suficiencia_control` | `bisimulacion` | `canonical_state` |
+| --- | --- | --- | --- | --- |
+| `3` | `63` | `84` | `100` | `126` |
+| `4` | `170` | `263` | `379` | `603` |
+| `5` | `408` | `737` | `991` | `2396` |
+
+`olvida < suficiencia < bisimulacion < canonica` holds strictly in every row,
+so the sufficient cut is coarser than bisimulation: no bisimulation class is
+split by it, and bisimulation adds `16`, `116` and `254` classes over the
+sufficient quotient.  It loses no memory (`Delta_memoria = 0`): its values are
+`7/17`, `7/17` and `11/32`, the same as the stable cuts, against `4/21` for the
+coarse projection.
+
+The conflict census confirms the design.  Value conflicts are `0`; conflicts
+on the set of *optimal* children are `0`; conflicts on the complete set of
+children are `0`, `6` and `10`.  Those last ones are expected and do not
+invalidate the quotient: the desk only needs the optimal cuts, not every
+placement.  The states are grouped in `4`, `5` and `6` levels.
+
+The degrees of freedom split add up exactly in every row:
+
+| termino | `3` | `4` | `5` |
+| --- | --- | --- | --- |
+| control (`suf - olvida`) | `21` | `93` | `329` |
+| observacion (`bisim - suf`) | `16` | `116` | `254` |
+| canonica (`canon - bisim`) | `26` | `224` | `1405` |
+| total (`canon - olvida`) | `63` | `433` | `1988` |
+
+A control witness separates `phi_suf` *inside one memory fiber*: two states with
+the same `memory_phi` and the same value but different optimal-cut classes.  At
+`3` appointments the smallest one has key `[1, 80, [2, 0, 0, 0]]`, duration
+`30` and value `4/9`; the pair has `2` and `1` optimal children.  Larger
+instances give keys `[1, 140, [1, 0, 0, 2]]` and `[1, 140, [1, 0, 0, 3]]`, both
+at value `2/3`.
+
+**21b, the value of the position information.**  The H_ELQ_20 plateau
+`2/5 -> 33/80` is widened to the maximal run at constant `V*`:
+`27/70 -> 31/70`, `13` points, `V* = 19/30`.  Inside it `V^{pi*}` falls
+`19/30 -> 11/21`, so `Delta_causal` rises by `23/210` while `V*` does not move:
+this is the value of knowing the exact position, paid by a policy that only
+knows the full window.
+
+There are two internal changes of `V^{pi*}`.  The first, `27/70 -> 29/75`, drops
+`19/30 -> 16/27` (loss `11/270`) with the policy *type* unchanged.  The second,
+`2/5 -> 33/80`, drops `16/27 -> 11/21` (loss `13/189`) and *does* change the
+type.  The neighboring points are `3/8` at value `14/17` and `9/20` at
+`11/21`, so the plateau is genuinely maximal.
+
+The hedging witness lives at `lambda = 33/80`, duration `60`.  The rule picks
+the span `(1, 107)`: adjusted value `11/21`, full value `14/17`.  The
+alternative span `(1, 4)` has adjusted value `14/17` and the same full value
+`14/17`.  The tie in the full potential is real (`pleno_empata = true`), and
+the rule resolves it against the adjusted value: the loss is `107/357`, with
+one alternative and one better alternative.  The tie-break toward the larger
+occupancy sacrifices the value the desk actually attains.
+
+**21c, the fibers of the calendar volume.**  The six-order volume is decomposed
+as
+
+```
+Omega(lambda) = sum_sigma Omega_sigma(lambda)
+```
+
+where `Omega_sigma` counts the complete feasible calendars with composition
+`sigma`.  A value fall is of *support* if some fiber with `Omega_sigma > 0`
+vanishes, of *slack* if the fibers only thin, and *mixed* if both happen.  The
+three falls are one mixed and two slack, none of support; the critical fiber
+(the one realized by the adversarial sequence) is present in `2` falls and
+absent in `1`; the total loss is `7/17`.
+
+- `3/8 -> 27/70` (loss `97/510`): sequence `(30, 45, 45)`, `sigma = (1, 2, 0,
+  0)`.  The fiber `(0, 3, 0, 0)` vanishes (volume `4`) and three fibers thin --
+  `(1, 0, 2, 0)` from `152` to `144`, `(1, 2, 0, 0)` from `196` to `192`,
+  `(2, 0, 1, 0)` from `476` to `468` -- so the support falls `14 -> 13` and the
+  critical fiber falls `196 -> 192`.  Mixed.
+- `31/70 -> 9/20` (loss `23/210`): sequence `(30, 60, 90)`, `sigma = (1, 0, 1,
+  1)`.  No fiber vanishes, eight thin by `160` in total; the support stays
+  `13`, the critical fiber falls `168 -> 144`.  Slack.
+- `49/75 -> 23/35` (loss `40/357`): sequence `(60, 90, 90)`, `sigma = (0, 0, 1,
+  2)`.  The critical fiber is absent (`0 -> 0`), six fibers thin by `72`; the
+  support stays `13`.  Slack.
+
+**21d, the verifier.**  `verificar_suficiencia_voi_autonomo.py` rebuilds the
+family from the header, the `3/4/5` sufficient partition with its witness, the
+maximal value plateau with its changes and hedging witness, and the fiber
+census of every value fall over the six orders.  It imports no package, runs
+under Python 3.9, returns `0` on the pristine certificate and `1` on a changed
+byte or on any changed field with a recomputed `sha256`.
+
+The frontier is local again: this family, this window, these `211` candidates,
+`3/4/5` appointments, and calendars that place every appointment.  The
+sufficient quotient is minimal *within the observed chain* of H_ELQ_20, not
+against every conceivable projection; the value of information is read only
+inside the widest plateau at constant `V*`; and the fibre anatomy is a
+per-fall census, not a continuous measure.
+
 ## Exactness
 
 Everything the library computes and returns is `int` or
@@ -3469,8 +3581,8 @@ located with `Fraction` and confirmed with `int`, floors included.
 ## Verification
 
 ```
-python -m unittest discover -s tests -t .     # 821 tests, 2,490 subtests
-exact-lattice-quantiles --self-test           # 191 checks, RC 0
+python -m unittest discover -s tests -t .     # 834 tests, 2,490 subtests
+exact-lattice-quantiles --self-test           # 197 checks, RC 0
 exact-lattice-quantiles median-oracle --max-period 6000    # 0 splits, RC 0
 exact-lattice-quantiles agenda-minimax --migrate --first 180 --last 360
 # no migration 4/9, rho_mig* 11/20, delta_irrev 19/180, congestion 351405, RC 0
@@ -3482,6 +3594,8 @@ python3 verificar_fase_causal_autonomo.py CERTIFICADO_FASE_CAUSAL.json
 # 3 falls, 3 roots, 20 regrets, 2 policy changes, memory 0: RC 0
 python3 verificar_reticulo_observacion_autonomo.py CERTIFICADO_RETICULO_OBSERVACION.json
 # chain 63/100/126 at 3, split 0 violations, 64 prunes, 3 falls: RC 0
+python3 verificar_suficiencia_voi_autonomo.py CERTIFICADO_SUFICIENCIA_Y_VOI.json
+# sufficient 84/263/737, 0 conflicts, plateau 27/70 -> 31/70, 3 falls: RC 0
 ```
 
 The suite anchors each number quoted above to the function that produces it,
