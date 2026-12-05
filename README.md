@@ -3848,6 +3848,91 @@ calendars place every arrival, not for arbitrary cancellations; and 24c
 identifies the irreducible term with one root-level disjunction witness, not
 with a per-step decomposition of every policy.
 
+## Perfection of conflicts, the S3 symmetry and the mixed minimax saddle
+
+H_ELQ_25 reads the groups of the global minimum quotient as a covering game:
+the exact cover by transition vectors and the maximum packing of mutually
+incompatible classes coincide, the quotient chain has six strictly nested
+stages, the S3 symmetry of the family breaks the value but not the survival,
+and the covering game has a constructive mixed saddle with zero gap.  The
+certificate is `CERTIFICADO_SIMETRIA_S3_Y_MINIMAX_MIXTO.json`;
+`--certificado-simetria-s3-minimax` emits it with its own standalone verifier,
+sits under `--paquete-diagnostico` with `--desde-json`, and implies
+`--certificado-bellman`.  It adds only files.
+
+**25a, exact cover equals maximum packing.**  For each non-terminal group of
+`phi_min-global`, a transition vector *covers* a class when it is one of that
+class's optimal child labels for the announced duration.  A minimum cover is a
+smallest set of vectors whose union covers every class; a maximum packing is a
+largest set of classes sharing no vector.  In every group the two sizes agree,
+`|cover| = |packing| = k`, so colouring the cover gives `chi <= k` while the
+incompatible packing gives `omega >= k`, hence `chi = omega = k`.  A perfect
+matching pairs each cover vector with exactly one packing class that only that
+vector covers.
+
+| citas | grupos | no triviales | max. grupo | max. vectores | histograma de `k` |
+| --- | --- | --- | --- | --- | --- |
+| `3` | `20` | `12` | `3` | `8` | `{1:8, 2:6, 3:6}` |
+| `4` | `64` | `39` | `7` | `8` | `{1:25, 2:13, 3:12, 4:9, 5:2, 6:2, 7:1}` |
+| `5` | `145` | `103` | `18` | `26` | `{1:42, 2:40, 3:11, 4:19, 5:9, 6:8, 7:5, 8:2, 9:3, 10:2, 11:1, 12:1, 13:1, 18:1}` |
+
+That is `229` groups, `154` non-trivial, worst cover `18`, with `0` failures
+of `cover = packing` and `0` failures of the matching.
+
+**25b, six exact quotients.**  The chain
+
+```
+canonica > bisimulacion > suficiencia > min-global > memless > valor
+```
+
+refines strictly at every step, with class counts `126 > 100 > 84 > 68 > 66 >
+48`, `603 > 379 > 263 > 221 > 220 > 132` and `2396 > 991 > 737 > 631 > 628 >
+297`.  For each class and duration the set of optimal child classes is well
+defined on the first four quotients (`0` conflicts on `canonica`,
+`bisimulacion`, `suficiencia` and `min-global`) and ceases to be so on
+`memless` (`4`, `2`, `7` conflicts) and on `valor` (`31`, `103`, `271`).  The
+12 well-defined and 6 ill-defined stage readings are recorded per row rather
+than assumed globally.
+
+**25c, what S3 preserves and what it breaks.**  S3 permutes the three positions
+of the family, so each orbit is a multiset of durations: `20` orbits of sizes
+`{1: 4, 3: 12, 6: 4}`.  On the `211 x 64` survival atlas, survival
+(`Omega_sigma(lambda) > 0`) is invariant on all `211` lambdas with `0`
+violations, but the value is not.  The volume defect sums the max-minus-min
+over each orbit: `12` at `lambda = 0`, `0` at `lambda = 1` and `0` at the
+critical threshold, and `2293` when integrated over the whole grid.  Four
+orbits are sensitive: `[30,30,60]` (`d0 = 2`, integrated `896`, survives),
+`[30,30,90]` (`4`, `346`, survives), `[30,45,45]` (`2`, `447`, survives) and
+`[30,60,60]` (`4`, `155`, dies midway).  The orbit `[30,30,45]` has
+`d0 = 0` but integrated `449`, which is why the integrated defect is reported
+separately.  Across the grid the value breaks on `159` of `211` lambdas and
+`644` points; `14` sequences are dead at zero, `19` die midway and `31`
+survive.
+
+**25d, the mixed saddle.**  Read each group as the covering game
+`A[clase][vector] = 1` when the vector covers the class.  The uniform strategy
+on a minimum cover of size `k` covers every class at least `1/k` times; the
+uniform strategy on a maximum packing of size `k` loads every vector at most
+`1/k` times.  With `cover = packing = k` both bounds equal `1/k`, so the value
+is `1/k` and the gap is zero, with integral strategies and no linear program.
+The certificate reports `229` groups, `154` non-trivial and `k` up to `18`.
+
+**25e, the verifier.**  `verificar_simetria_s3_minimax_autonomo.py` rebuilds the
+family from the header, the conflict rows, the six-stage chain, the S3 orbits
+and the saddle rows, imports no package, runs under Python 3.9, returns `0` on
+the pristine certificate and `1` on a changed byte or on any changed field
+with a recomputed `sha256`.
+
+The frontier is local and honest.  Cover and packing are found by exhaustive
+search on groups of at most a few dozen classes, not by a general colouring
+algorithm; `cover = packing` is a measured identity of this family, not a
+theorem about arbitrary covering games.  S3 is the symmetric group on the
+three positions of this family, not a claim about larger symmetries.  The
+saddle is one constructive pair of uniform strategies, not a uniqueness or a
+total-unimodularity statement; integrality is read from the witness support.
+The value defect is computed on the `211 x 64` atlas of this calibrated grid,
+not on every possible time grid.
+
 ## Exactness
 
 Everything the library computes and returns is `int` or
@@ -3862,8 +3947,8 @@ located with `Fraction` and confirmed with `int`, floors included.
 ## Verification
 
 ```
-python -m unittest discover -s tests -t .     # 860 tests, 2,490 subtests
-exact-lattice-quantiles --self-test           # 215 checks, RC 0
+python -m unittest discover -s tests -t .     # 868 tests, 2,490 subtests
+exact-lattice-quantiles --self-test           # 221 checks, RC 0
 exact-lattice-quantiles median-oracle --max-period 6000    # 0 splits, RC 0
 exact-lattice-quantiles agenda-minimax --migrate --first 180 --last 360
 # no migration 4/9, rho_mig* 11/20, delta_irrev 19/180, congestion 351405, RC 0
@@ -3883,6 +3968,8 @@ python3 verificar_espectro_escenarios_autonomo.py CERTIFICADO_ESPECTRO_ESCENARIO
 # min-global 68/221/631, 4 strata, eta_tie 5933/9293, memory 0: RC 0
 python3 verificar_automata_transicion01_autonomo.py CERTIFICADO_AUTOMATA_Y_TRANSICION01.json
 # closure 48+18+2/132+88+1/297+331+3, 0 ratio violations, 8 disjunctions: RC 0
+python3 verificar_simetria_s3_minimax_autonomo.py CERTIFICADO_SIMETRIA_S3_Y_MINIMAX_MIXTO.json
+# cover = packing 229, chain 126>100>84>68>66>48, S3 defect 12 -> 0, gap 0: RC 0
 ```
 
 The suite anchors each number quoted above to the function that produces it,

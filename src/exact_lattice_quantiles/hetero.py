@@ -4422,6 +4422,70 @@ def _automata_sheet_lines(table) -> list[str]:
     ]
 
 
+def _simetria_s3_sheet_lines(table) -> list[str]:
+    """The H_ELQ_25 block of the sheet, from the certificate itself."""
+    conflict = "; ".join(
+        "%d citas: %d grupos (%d no triviales), maximo grupo %d, maximo de "
+        "vectores %d, histograma %s, cubierta = packing %s, emparejamiento %s"
+        % (row.size, row.groups, row.nontrivial, row.max_group,
+           row.max_vectors,
+           ",".join("%d:%d" % (cover, count)
+                    for cover, count in row.histogram),
+           "si" if row.cover_equal_packing else "no",
+           "si" if row.matching else "no")
+        for row in table.conflict)
+    chain = "; ".join(
+        "%d: %s" % (row.size, " < ".join(
+            str(number) for number in (row.canonica, row.bisimulacion,
+                                       row.suficiencia, row.min_global,
+                                       row.memless, row.valor)))
+        for row in table.chain)
+    transitions = "; ".join(
+        "%d: canonica %d, bisimulacion %d, suficiencia %d, min-global %d, "
+        "memless %d, valor %d" % (
+            row.size, row.conflictos_canonica, row.conflictos_bisimulacion,
+            row.conflictos_suficiencia, row.conflictos_min_global,
+            row.conflictos_memless, row.conflictos_valor)
+        for row in table.chain)
+    invariants = table.symmetry_invariants
+    saddle = table.saddle_invariants
+    return [
+        "",
+        "## Perfección de conflictos, ruptura de simetría S3 y punto silla "
+        "minimax mixto (H_ELQ_25)",
+        "",
+        "- Geometría de conflicto: " + conflict + ".",
+        "- Cadena exacta de cocientes: " + chain + ".",
+        "- Conflictos de transición óptima: " + transitions + ".",
+        "- Simetría S3: " + str(invariants["orbitas"]) + " orbitas con tamano "
+        + ", ".join("%s:%d" % (size, count)
+                    for size, count in invariants["tamanos"].items())
+        + "; defecto de valor en cero " + str(invariants["defecto_cero"])
+        + ", en uno " + str(invariants["defecto_uno"])
+        + ", en el umbral critico " + str(invariants["defecto_critico"])
+        + ", integrado " + str(invariants["defecto_integrado"])
+        + "; sensibles " + str(invariants["sensibles"])
+        + ", muertas en cero " + str(invariants["muertas_cero"])
+        + " secuencias, muertas intermedias "
+        + str(invariants["muertas_intermedias"])
+        + ", sobrevivientes " + str(invariants["sobrevivientes"])
+        + "; lambdas con violacion de valor "
+        + str(invariants["lambdas_violacion_valor"]) + "/"
+        + str(invariants["total_lambdas"])
+        + ", violaciones de sobrevivencia "
+        + str(invariants["violaciones_sobrevivencia"]) + ".",
+        "- Punto silla mixto: " + str(saddle["grupos"]) + " grupos ("
+        + str(saddle["no_triviales"]) + " no triviales), maximo k "
+        + str(saddle["maximo_k"]) + ", brecha cero "
+        + ("si" if saddle["brecha_cero"] else "no")
+        + ", estrategias integrales "
+        + ("si" if saddle["estrategias_integrales"] else "no")
+        + "; valor del juego 1/k en cada grupo.",
+        "- `python3 verificar_simetria_s3_minimax_autonomo.py "
+        "CERTIFICADO_SIMETRIA_S3_Y_MINIMAX_MIXTO.json` -> RC 0.",
+    ]
+
+
 def _seal(payload: dict[str, object]) -> str:
     """The canonical JSON of a certificate with its own sha256, plus newline."""
     sealed = dict(payload)
@@ -4447,7 +4511,8 @@ def hetero_package(catalogue: tuple[int, ...] | list[int], transition: int,
                    sufficiency: bool = False,
                    compression: bool = False,
                    spectrum: bool = False,
-                   transicion01: bool = False) -> dict[str, str]:
+                   transicion01: bool = False,
+                   simetria_s3: bool = False) -> dict[str, str]:
     """The deterministic artifacts of the heterogeneous diagnostic.
 
     The package carries the arrival simulation and the four-term loss cascade;
@@ -4516,6 +4581,9 @@ def hetero_package(catalogue: tuple[int, ...] | list[int], transition: int,
                          "certificate")
     if transicion01 and not certificate:
         raise ValueError("the automata transition certificate needs the "
+                         "Bellman certificate")
+    if simetria_s3 and not certificate:
+        raise ValueError("the symmetry and saddle certificate needs the "
                          "Bellman certificate")
     if certificate and policy not in MIGRATION_POLICIES:
         raise ValueError("the Bellman certificate needs a migration policy")
@@ -4692,6 +4760,20 @@ def hetero_package(catalogue: tuple[int, ...] | list[int], transition: int,
             _TRANSICION01_VERIFIER_TEXT)
         sheet = [files["HOJA_HETEROGENEA.md"].rstrip("\n")]
         sheet.extend(_automata_sheet_lines(automata_table))
+        files["HOJA_HETEROGENEA.md"] = "\n".join(sheet) + "\n"
+    if simetria_s3:
+        from .minimax import simetria_s3_minimax_certificate
+
+        known = _durations(catalogue)
+        stations = station_catalogues(known, catalogues)
+        symmetry_table = simetria_s3_minimax_certificate(
+            known, transition, stations, window, 30, "holgada")
+        files["CERTIFICADO_SIMETRIA_S3_Y_MINIMAX_MIXTO.json"] = _seal(
+            symmetry_table.as_dict())
+        files["verificar_simetria_s3_minimax_autonomo.py"] = (
+            _SIMETRIA_S3_MINIMAX_VERIFIER_TEXT)
+        sheet = [files["HOJA_HETEROGENEA.md"].rstrip("\n")]
+        sheet.extend(_simetria_s3_sheet_lines(symmetry_table))
         files["HOJA_HETEROGENEA.md"] = "\n".join(sheet) + "\n"
     return files
 
@@ -16866,6 +16948,2653 @@ def main(argv):
         with open(argv[1], "r", encoding="utf-8") as handle:
             cert = json.load(handle)
         automata_certificate_check(cert)
+    except Exception as exc:
+        print("rechazado: " + str(exc), file=sys.stderr)
+        return 1
+    print("aceptado")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
+'''
+
+
+_SIMETRIA_S3_MINIMAX_VERIFIER_TEXT = r'''#!/usr/bin/env python3
+"""Verificador autonomo de la geometria de conflicto, la cadena exacta de
+cocientes y el punto silla mixto bajo la simetria S3 H_ELQ_25.
+
+Uso: python3 verificar_simetria_s3_minimax_autonomo.py CERTIFICADO_SIMETRIA_S3_Y_MINIMAX_MIXTO.json
+Sale 0 si la cubierta y el empaquetamiento coinciden, la cadena de seis
+cocientes se refina estrictamente, la simetria S3 se mide sobre el atlas
+211 x 64 y el punto silla mixto del juego de cubrimiento tiene brecha cero, y
+si el sha256 coincide; 1 si no.  No importa el paquete: recalcula el modelo
+desde el encabezado.  La ventana holgada no usa el paso, asi que el
+certificado lo fija en 30.
+"""
+import json
+import sys
+from fractions import Fraction
+from functools import lru_cache
+from hashlib import sha256
+from itertools import combinations, permutations, product
+
+
+FAMILY_WINDOWS = ((10, 60), (20, 50), (0, 40))
+CAUSAL_WINDOWS = ((10, 60), (20, 50), (0, 40), (10, 60), (0, 40))
+FAMILY_DEFINITION = (
+    "a_i(lambda)=floor(lambda*a_i); "
+    "b_i(lambda)=floor((1-lambda)*B_i+lambda*b_i), "
+    "lambda in Q cap [0,1]")
+COMPRESSION = (
+    "pi*_suf: Im(phi_suf) x A -> Im(phi_suf) elige, para cada clase y cada "
+    "duracion anunciada, la clase del hijo optimo; el automata comprimido "
+    "resuelve la ecuacion de Bellman sobre 84/263/737 clases en lugar de "
+    "496/2158/6416 estados y conserva el valor exacto")
+TIEBREAK = (
+    "pi*_tie desempata dentro de ArgMax_a Q*_[0,B](s,a) la accion que "
+    "maximiza Q*_[a(lambda),b(lambda)](s,a); "
+    "Delta_causal = Delta_tie-break + Delta_irreducible, con "
+    "V^pi*_aj <= V^pi*_tie <= V*")
+ATLAS = (
+    "A_sigma(lambda) = Omega_sigma(lambda) es la matriz 211 x 64 del volumen "
+    "por secuencia de duraciones; N_act(lambda)=#{sigma: A_sigma>0}, "
+    "N_pleno(lambda)=#{sigma: A_sigma>0 y el calendario sirve el ratio 1}, "
+    "N_intacto(lambda)=#{sigma: A_sigma(lambda)=A_sigma(0)}")
+SURVIVAL = (
+    "tau_sigma es el ultimo lambda con A_sigma(lambda)>0 y sigma_sigma el "
+    "ultimo lambda con la fibra intacta, A_sigma(lambda)=A_sigma(0); la "
+    "matriz es no creciente en los 210 pasos consecutivos")
+DIGEST_SCOPE = ("canonical JSON of this object without the sha256 "
+                "field")
+
+
+def canon(value):
+    return json.dumps(value, sort_keys=True, separators=(",", ":"),
+                      ensure_ascii=True)
+
+
+def integer(raw, name):
+    if not isinstance(raw, int) or isinstance(raw, bool):
+        raise ValueError(name + " no es entero")
+    return raw
+
+
+def fraction_value(raw, name):
+    if not isinstance(raw, str) or raw.count("/") != 1:
+        raise ValueError(name + " no es n/d")
+    num, den = raw.split("/")
+    if (not num.lstrip("-").isdigit() or not den.isdigit()
+            or int(den) <= 0):
+        raise ValueError(name + " no es n/d con d > 0")
+    value = Fraction(int(num), int(den))
+    if "%d/%d" % (value.numerator, value.denominator) != raw:
+        raise ValueError(name + " no esta en terminos minimos")
+    return value
+
+
+def fraction_text(value):
+    return "%d/%d" % (value.numerator, value.denominator)
+
+
+def header(cert):
+    if not isinstance(cert, dict):
+        raise ValueError("el certificado no es un objeto")
+    if cert.get("politica") != "minimo_peor_caso":
+        raise ValueError("el certificado no es del juego minimax")
+    raw = cert.get("catalogo")
+    if not isinstance(raw, list) or not raw:
+        raise ValueError("el certificado no lleva catalogo")
+    catalogue = tuple(integer(value, "catalogo") for value in raw)
+    if sorted(set(catalogue)) != list(catalogue) or min(catalogue) <= 0:
+        raise ValueError("el catalogo no es entero, positivo y ordenado")
+    raw = cert.get("perfil")
+    if not isinstance(raw, list) or not raw:
+        raise ValueError("el certificado no lleva perfil")
+    stations = []
+    for station in raw:
+        if not isinstance(station, list) or not station:
+            raise ValueError("una estacion no lleva servicios")
+        offered = tuple(sorted(set(integer(value, "estacion")
+                                   for value in station)))
+        if list(offered) != station:
+            raise ValueError("los servicios de una estacion no son ordenados")
+        stations.append(offered)
+    stations = tuple(stations)
+    capacity = integer(cert.get("ventana"), "ventana")
+    step = integer(cert.get("paso"), "paso")
+    tau = integer(cert.get("transicion"), "transicion")
+    if capacity <= 0 or step <= 0 or tau < 0:
+        raise ValueError("la ventana, el paso y la transicion no son validos")
+    if cert.get("modo_ventanas") not in ("holgada", "ajustada"):
+        raise ValueError("modo de ventanas desconocido")
+    mode = cert.get("modo_ventanas")
+    if mode == "holgada" and step != 30:
+        raise ValueError("la ventana holgada no usa el paso: el certificado "
+                         "lo fija en 30")
+    for station in stations:
+        for duration in station:
+            if duration not in catalogue:
+                raise ValueError("una estacion ofrece fuera del catalogo")
+    return catalogue, stations, capacity, step, tau, mode
+
+
+def wait_starts(busy, a, b, cycle, capacity):
+    if b < a or b < 0:
+        return ()
+    seeds = {a, capacity - cycle}
+    cursor = 0
+    for left, right in busy:
+        seeds.add(cursor)
+        seeds.add(left - cycle)
+        cursor = right
+    seeds.add(cursor)
+    starts = set()
+    for seed in seeds:
+        for start in (seed, max(a, min(b, seed))):
+            if start < a or start > b or start + cycle > capacity:
+                continue
+            if all(start + cycle <= left or start >= right
+                   for left, right in busy):
+                starts.add(start)
+    return tuple(sorted(starts))
+
+
+def schedule(trips, stations, capacity, tau):
+    best = (0, 0)
+    count = len(trips)
+    cycles = [duration + tau for duration, _, _ in trips]
+    for size in range(1, count + 1):
+        for chosen in combinations(range(count), size):
+            for order in permutations(chosen):
+                for assignment in product(range(len(stations)), repeat=size):
+                    ends = [0] * len(stations)
+                    total = 0
+                    jobs = 0
+                    for index, station in zip(order, assignment):
+                        duration, a, b = trips[index]
+                        if duration not in stations[station]:
+                            break
+                        start = max(a, ends[station])
+                        if start > b or start + cycles[index] > capacity:
+                            break
+                        ends[station] = start + cycles[index]
+                        total += cycles[index]
+                        jobs += 1
+                    else:
+                        if (total, jobs) > best:
+                            best = (total, jobs)
+    return best
+
+
+class Model:
+    """One bounded game, replayed without importing the library."""
+
+    def __init__(self, catalogue, stations, capacity, tau, windows, step,
+                 mode):
+        self.catalogue = tuple(catalogue)
+        self.stations = tuple(tuple(station) for station in stations)
+        self.capacity = capacity
+        self.tau = tau
+        self.windows = tuple((int(a), int(b)) for a, b in windows)
+        self.size = len(self.windows)
+        self.step = step
+        self.mode = mode
+        slack = step if mode == "ajustada" else 0
+        self.bounds = dict((duration, capacity - duration - tau - slack)
+                           for duration in self.catalogue)
+        self.empty = tuple(() for _ in self.stations)
+        self.zero = (0,) * len(self.catalogue)
+        self.root = (self.size, self.empty, 0, self.zero)
+        self.offline_memo = {}
+        self.memo = {}
+        self.policy_memo = {}
+
+    def offline(self, counts):
+        if counts in self.offline_memo:
+            return self.offline_memo[counts]
+        demand = []
+        for duration, count in zip(self.catalogue, counts):
+            demand.extend([duration] * count)
+        if demand:
+            packed = schedule(
+                tuple((duration, 0, self.bounds[duration])
+                      for duration in demand),
+                self.stations, self.capacity, self.tau)[0]
+        else:
+            packed = 0
+        self.offline_memo[counts] = packed
+        return packed
+
+    def plays(self, state, duration):
+        remaining, busy, minutes, counts = state
+        position = self.size - remaining
+        if position < 0 or position >= self.size:
+            raise ValueError("un estado queda fuera del tamano anunciado")
+        a, b = self.windows[position]
+        bound = self.bounds[duration]
+        if bound < 0:
+            return ()
+        b = min(b, bound)
+        if b < a:
+            return ()
+        cycle = duration + self.tau
+        found = []
+        for station, offered in enumerate(self.stations):
+            if duration not in offered:
+                continue
+            for start in wait_starts(busy[station], a, b, cycle,
+                                     self.capacity):
+                spans = tuple(sorted(busy[station]
+                                     + ((start, start + cycle),)))
+                next_busy = busy[:station] + (spans,) + busy[station + 1:]
+                next_counts = list(counts)
+                next_counts[self.catalogue.index(duration)] += 1
+                found.append((remaining - 1, next_busy, minutes + cycle,
+                              tuple(next_counts)))
+        return tuple(found)
+
+    def dropped(self, state, duration):
+        remaining, busy, minutes, counts = state
+        next_counts = list(counts)
+        next_counts[self.catalogue.index(duration)] += 1
+        return (remaining - 1, busy, minutes, tuple(next_counts))
+
+    def terminal(self, state):
+        packed = self.offline(state[3])
+        return Fraction(state[2], packed) if packed else Fraction(1, 1)
+
+    def value(self, state):
+        if state in self.memo:
+            return self.memo[state]
+        if state[0] == 0:
+            result = self.terminal(state)
+        else:
+            worst = None
+            for duration in self.catalogue:
+                if self.bounds[duration] < 0:
+                    continue
+                kids = self.plays(state, duration)
+                if kids:
+                    current = max(self.value(kid) for kid in kids)
+                else:
+                    current = self.value(self.dropped(state, duration))
+                if worst is None or current < worst:
+                    worst = current
+            result = Fraction(1, 1) if worst is None else worst
+        self.memo[state] = result
+        return result
+
+    def closure(self):
+        seen = set()
+        stack = [self.root]
+        while stack:
+            state = stack.pop()
+            if state in seen:
+                continue
+            seen.add(state)
+            if state[0] == 0:
+                continue
+            for duration in self.catalogue:
+                if self.bounds[duration] < 0:
+                    continue
+                kids = self.plays(state, duration)
+                if kids:
+                    stack.extend(kids)
+                else:
+                    stack.append(self.dropped(state, duration))
+        return seen
+
+
+def state_key(state):
+    return (state[1], state[2], state[3])
+
+
+def canonical_state(state, profile):
+    remaining, busy, served, counts = state
+    if remaining == 0:
+        return (0, tuple(() for _ in profile), served, counts)
+    groups = {}
+    for index, offered in enumerate(profile):
+        groups.setdefault(tuple(offered), []).append(index)
+    canonical = list(busy)
+    for indices in groups.values():
+        if len(indices) > 1:
+            blocks = sorted(tuple(busy[index]) for index in indices)
+            for index, block in zip(indices, blocks):
+                canonical[index] = block
+    return (remaining, tuple(canonical), served, counts)
+
+
+def memory_phi(state):
+    return (int(state[0]), int(state[2]), tuple(state[3]))
+
+
+def family_trips(catalogue, capacity, tau):
+    durations = tuple(catalogue[:3])
+    trips = []
+    bounds = []
+    for duration, (a, b) in zip(durations, FAMILY_WINDOWS):
+        bound = capacity - duration - tau
+        if bound < 0:
+            raise ValueError("una cita de la familia no cabe en la ventana")
+        b = min(b, bound)
+        a = min(a, b)
+        trips.append((duration, a, b))
+        bounds.append(bound)
+    return tuple(trips), tuple(bounds)
+
+
+def family_windows(trips, bounds, lam):
+    return tuple((duration, (lam * a).__floor__(),
+                  ((1 - lam) * bounds[index] + lam * b).__floor__())
+                 for index, (duration, a, b) in enumerate(trips))
+
+
+def family_candidates(trips, bounds):
+    denominators = sorted(set(
+        [a for _, a, _ in trips if a > 0]
+        + [bounds[index] - b for index, (_, _, b) in enumerate(trips)
+           if bounds[index] - b > 0]))
+    points = {Fraction(0, 1)}
+    for denominator in denominators:
+        for numerator in range(1, denominator + 1):
+            points.add(Fraction(numerator, denominator))
+    return tuple(sorted(points)), tuple(denominators)
+
+
+def pair_windows(windows):
+    return tuple((a, b) for _, a, b in windows)
+
+
+def policy_value(model, full):
+    return policy_rec(model, full, model.root)
+
+
+def policy_rec(model, full, state):
+    if state in model.policy_memo:
+        return model.policy_memo[state]
+    if state[0] == 0:
+        result = model.terminal(state)
+    else:
+        worst = None
+        for duration in model.catalogue:
+            if model.bounds[duration] < 0:
+                continue
+            kids = model.plays(state, duration)
+            if kids:
+                child = max(kids, key=lambda kid: (full.value(kid),
+                                                   state_key(kid)))
+                current = policy_rec(model, full, child)
+            else:
+                current = policy_rec(model, full,
+                                     model.dropped(state, duration))
+            if worst is None or current < worst:
+                worst = current
+        result = Fraction(1, 1) if worst is None else worst
+    model.policy_memo[state] = result
+    return result
+
+
+def new_span(parent, child):
+    for station, (before, after) in enumerate(zip(parent[1], child[1])):
+        extra = [span for span in after if span not in before]
+        if extra:
+            if len(extra) != 1:
+                raise ValueError("una colocacion anade un solo tramo")
+            return station, extra[0][0]
+    raise ValueError("un hijo de una colocacion anade un tramo")
+
+
+def policy_type(model):
+    left, right = model.windows[0]
+    kind = []
+    for duration in model.catalogue:
+        bound = model.bounds[duration]
+        if bound < 0:
+            kind.append([int(duration), None, "fuera"])
+            continue
+        kids = model.plays(model.root, duration)
+        if not kids:
+            kind.append([int(duration), None, "descarta"])
+            continue
+        child = max(kids, key=lambda kid: (model.value(kid), state_key(kid)))
+        station, start = new_span(model.root, child)
+        effective = min(right, bound)
+        if start == left:
+            edge = "inicio"
+        elif start == effective:
+            edge = "fin"
+        else:
+            edge = "interior"
+        kind.append([int(duration), int(station), edge])
+    return kind
+
+
+def projection(model, phi):
+    states = sorted(model.closure(), key=lambda state: (state[0], state))
+    class_of = dict((state, phi(state)) for state in states)
+    true_value = dict((state, model.value(state)) for state in states)
+    members = {}
+    for state in states:
+        members.setdefault(class_of[state], []).append(state)
+    value_conflicts = 0
+    for key, group in members.items():
+        if len(set(true_value[state] for state in group)) > 1:
+            value_conflicts += 1
+    action_conflicts = 0
+    for key, group in members.items():
+        if key[0] == 0:
+            continue
+        for duration in model.catalogue:
+            if model.bounds[duration] < 0:
+                continue
+            seen = set()
+            for state in group:
+                kids = model.plays(state, duration)
+                if kids:
+                    seen.add(frozenset(class_of[kid] for kid in kids))
+                else:
+                    seen.add(frozenset((class_of[model.dropped(state,
+                                                               duration)],)))
+            if len(seen) > 1:
+                action_conflicts += 1
+    by_remaining = {}
+    for key in members:
+        by_remaining.setdefault(key[0], []).append(key)
+    values = {}
+    for remaining in sorted(by_remaining):
+        for key in sorted(by_remaining[remaining], key=lambda item: item):
+            group = members[key]
+            if remaining == 0:
+                values[key] = min(true_value[state] for state in group)
+                continue
+            worst = None
+            for duration in model.catalogue:
+                if model.bounds[duration] < 0:
+                    continue
+                floor = None
+                for state in group:
+                    kids = model.plays(state, duration)
+                    if kids:
+                        current = max(values[class_of[kid]] for kid in kids)
+                    else:
+                        current = values[class_of[model.dropped(state,
+                                                                duration)]]
+                    if floor is None or current < floor:
+                        floor = current
+                if worst is None or floor < worst:
+                    worst = floor
+            values[key] = Fraction(1, 1) if worst is None else worst
+    return (values[class_of[model.root]], len(members), len(states),
+            value_conflicts, action_conflicts)
+
+
+def bisim_signature(state, catalogue, class_of, model):
+    remaining, busy, served, counts = state
+    if remaining == 0:
+        return (0, int(served), tuple(int(count) for count in counts))
+    parts = []
+    for duration in catalogue:
+        if model.bounds[duration] < 0:
+            continue
+        children = model.plays(state, duration)
+        if children:
+            parts.append((int(duration), "coloca",
+                          tuple(sorted(class_of[child] for child in children))))
+        else:
+            parts.append((int(duration), "descarta",
+                          (class_of[model.dropped(state, duration)],)))
+    return (int(remaining), int(served), tuple(int(count) for count in counts),
+            tuple(parts))
+
+
+def bisim_partition(model):
+    values = dict((state, model.value(state)) for state in model.closure())
+    by_remaining = {}
+    for state in values:
+        by_remaining.setdefault(state[0], []).append(state)
+    class_of = {}
+    classes = 0
+    for remaining in sorted(by_remaining):
+        groups = {}
+        for state in by_remaining[remaining]:
+            signature = bisim_signature(state, model.catalogue, class_of,
+                                        model)
+            groups.setdefault(signature, []).append(state)
+        for signature in sorted(groups, key=repr):
+            members = sorted(groups[signature], key=repr)
+            seen = set(values[member] for member in members)
+            if len(seen) != 1:
+                raise ValueError("la bisimulacion mezcla dos valores")
+            for member in members:
+                class_of[member] = classes
+            classes += 1
+    return class_of, classes
+
+
+def state_json(state):
+    remaining, busy, served, counts = state
+    return [
+        int(remaining),
+        [[[int(start), int(end)] for start, end in spans] for spans in busy],
+        int(served),
+        [int(count) for count in counts],
+    ]
+
+def optimal_children(model, state, duration, value):
+    kids = model.plays(state, duration)
+    if not kids:
+        return (model.dropped(state, duration),)
+    best = max(value[child] for child in kids)
+    return tuple(sorted((child for child in kids if value[child] == best),
+                        key=lambda item: item))
+
+
+def suf_partition(model):
+    states = sorted(model.closure(), key=lambda state: (state[0], state))
+    value = dict((state, model.value(state)) for state in states)
+    by_remaining = {}
+    for state in states:
+        by_remaining.setdefault(state[0], []).append(state)
+    class_of = {}
+    classes = 0
+    levels = 0
+    for remaining in sorted(by_remaining):
+        signatures = {}
+        for state in by_remaining[remaining]:
+            if remaining == 0:
+                signature = ("t", memory_phi(state), value[state])
+            else:
+                parts = []
+                for duration in model.catalogue:
+                    if model.bounds[duration] < 0:
+                        continue
+                    kids = model.plays(state, duration)
+                    if kids:
+                        best = max(value[child] for child in kids)
+                        parts.append((int(duration), frozenset(
+                            class_of[child] for child in kids
+                            if value[child] == best)))
+                    else:
+                        parts.append((int(duration), frozenset(
+                            (class_of[model.dropped(state, duration)],))))
+                signature = ("n", memory_phi(state), value[state],
+                             tuple(parts))
+            signatures[state] = signature
+        unique = sorted(set(signatures.values()), key=repr)
+        local = dict((signature, classes + index)
+                     for index, signature in enumerate(unique))
+        classes += len(unique)
+        for state in by_remaining[remaining]:
+            class_of[state] = local[signatures[state]]
+        levels += 1
+    members = {}
+    for state in states:
+        members.setdefault(class_of[state], []).append(state)
+    optimal_conflicts = 0
+    complete_conflicts = 0
+    for group in members.values():
+        if group[0][0] == 0:
+            continue
+        for duration in model.catalogue:
+            if model.bounds[duration] < 0:
+                continue
+            optimal_sets = set()
+            complete_sets = set()
+            for state in group:
+                kids = model.plays(state, duration)
+                if kids:
+                    best = max(value[child] for child in kids)
+                    optimal_sets.add(frozenset(
+                        class_of[child] for child in kids
+                        if value[child] == best))
+                    complete_sets.add(frozenset(
+                        class_of[child] for child in kids))
+                else:
+                    dropped = model.dropped(state, duration)
+                    optimal_sets.add(frozenset((class_of[dropped],)))
+                    complete_sets.add(frozenset((class_of[dropped],)))
+            if len(optimal_sets) > 1:
+                optimal_conflicts += 1
+            if len(complete_sets) > 1:
+                complete_conflicts += 1
+    return class_of, classes, levels, optimal_conflicts, complete_conflicts
+
+
+def replay_optima(model, sequence):
+    state = model.root
+    for duration in sequence:
+        if duration not in model.catalogue:
+            raise ValueError("una secuencia usa fuera del catalogo")
+        if model.bounds[duration] < 0:
+            state = model.dropped(state, duration)
+        else:
+            kids = model.plays(state, duration)
+            if kids:
+                state = max(kids, key=lambda kid: (model.value(kid),
+                                                   state_key(kid)))
+            else:
+                state = model.dropped(state, duration)
+    remaining, busy, served, counts = state
+    if remaining != 0:
+        raise ValueError("la secuencia no consume todas las citas")
+    offline = model.offline(counts)
+    return Fraction(served, offline) if offline else Fraction(1, 1)
+
+
+def count_fibers(catalogue, stations, capacity, tau, caps, windows):
+    size = len(windows)
+
+    @lru_cache(maxsize=None)
+    def count(position, busy):
+        if position == size:
+            return {(): 1}
+        a, b = windows[position]
+        total = {}
+        for duration in catalogue:
+            bound = caps[duration]
+            if bound < 0:
+                continue
+            high = min(b, bound)
+            if high < a:
+                continue
+            cycle = duration + tau
+            for station, offered in enumerate(stations):
+                if duration not in offered:
+                    continue
+                for start in wait_starts(busy[station], a, high, cycle,
+                                         capacity):
+                    spans = tuple(sorted(busy[station]
+                                         + ((start, start + cycle),)))
+                    sub = count(position + 1,
+                                busy[:station] + (spans,)
+                                + busy[station + 1:])
+                    for tail, number in sub.items():
+                        sequence = (int(duration),) + tail
+                        total[sequence] = total.get(sequence, 0) + number
+        return total
+
+    return count(0, tuple(() for _ in stations))
+
+
+def hedging_witness(model, full, lam, duration):
+    kids = model.plays(model.root, duration)
+    if not kids:
+        raise ValueError("la duracion del hedging no se coloca en la raiz")
+    full_best = max(full.value(kid) for kid in kids)
+    chosen = max(kids, key=lambda kid: (full.value(kid), state_key(kid)))
+    chosen_adjusted = model.value(chosen)
+    chosen_full = full.value(chosen)
+    alternatives = [kid for kid in kids
+                    if full.value(kid) == full_best and kid != chosen]
+    better = [kid for kid in alternatives
+              if model.value(kid) > chosen_adjusted]
+    if not better:
+        raise ValueError("la meseta no tiene alternativa de hedging")
+    alternative = max(better, key=lambda kid: (model.value(kid),
+                                               state_key(kid)))
+    chosen_span = new_span(model.root, chosen)
+    alternative_span = new_span(model.root, alternative)
+    return {
+        "lambda": fraction_text(lam),
+        "duracion": int(duration),
+        "elegido": {
+            "tramo": [int(chosen_span[0]), int(chosen_span[1])],
+            "ajustado": fraction_text(chosen_adjusted),
+            "pleno": fraction_text(chosen_full),
+        },
+        "alternativa": {
+            "tramo": [int(alternative_span[0]), int(alternative_span[1])],
+            "ajustado": fraction_text(model.value(alternative)),
+            "pleno": fraction_text(full.value(alternative)),
+        },
+        "perdida": fraction_text(model.value(alternative)
+                                 - chosen_adjusted),
+        "pleno_empata": bool(chosen_full == full.value(alternative)),
+        "alternativas": int(len(alternatives)),
+        "mejores": int(len(better)),
+    }
+
+
+
+
+def compression_policy(model, class_of, value, members):
+    policy = {}
+    ties = 0
+    max_options = 0
+    transitions = 0
+    for class_id in sorted(members):
+        group = members[class_id]
+        if group[0][0] == 0:
+            continue
+        for duration in model.catalogue:
+            if model.bounds[duration] < 0:
+                continue
+            options = set()
+            for state in group:
+                kids = model.plays(state, duration)
+                if kids:
+                    best = max(value[kid] for kid in kids)
+                    options.add(frozenset(class_of[kid] for kid in kids
+                                          if value[kid] == best))
+                else:
+                    options.add(frozenset(
+                        (class_of[model.dropped(state, duration)],)))
+            if len(options) != 1:
+                raise ValueError("una clase suficiente informa un conflicto "
+                                 "de optimos")
+            target = next(iter(options))
+            if not target:
+                raise ValueError("un conjunto de hijos optimos esta vacio")
+            if len(target) > 1:
+                ties += 1
+            max_options = max(max_options, len(target))
+            policy[(int(class_id), int(duration))] = min(target)
+            transitions += 1
+    return policy, ties, max_options, transitions
+
+
+def compression_class_value(model, members, policy, value):
+    table = {}
+    for class_id in sorted(members, key=lambda item: (members[item][0][0],
+                                                      item)):
+        group = members[class_id]
+        if group[0][0] == 0:
+            table[class_id] = value[group[0]]
+            continue
+        worst = None
+        for duration in model.catalogue:
+            if model.bounds[duration] < 0:
+                continue
+            current = table[policy[(int(class_id), int(duration))]]
+            if worst is None or current < worst:
+                worst = current
+        table[class_id] = Fraction(1, 1) if worst is None else worst
+    return table
+
+
+def compression_replay(model, class_of, policy, value, sequence):
+    state = model.root
+    for duration in sequence:
+        if duration not in model.catalogue:
+            raise ValueError("una secuencia usa fuera del catalogo")
+        if model.bounds[duration] < 0:
+            state = model.dropped(state, duration)
+            continue
+        kids = model.plays(state, duration)
+        if not kids:
+            state = model.dropped(state, duration)
+            continue
+        target = policy[(class_of[state], int(duration))]
+        matches = [kid for kid in kids if class_of[kid] == target]
+        if not matches:
+            raise ValueError("la clase comprimida no tiene hijo concreto")
+        state = max(matches, key=lambda kid: (value[kid], state_key(kid)))
+    remaining, busy, served, counts = state
+    if remaining != 0:
+        raise ValueError("la reproduccion comprimida no consume las citas")
+    offline = model.offline(counts)
+    return Fraction(served, offline) if offline else Fraction(1, 1)
+
+
+def fusion_spectrum(class_of, bisim_of, states):
+    per_suf = {}
+    per_bisim = {}
+    for state in states:
+        per_suf.setdefault(class_of[state], set()).add(bisim_of[state])
+        per_bisim.setdefault(bisim_of[state], set()).add(class_of[state])
+    composite = sum(1 for group in per_suf.values() if len(group) > 1)
+    max_multiplicity = max((len(group) for group in per_suf.values()),
+                           default=0)
+    split = sum(1 for group in per_bisim.values() if len(group) > 1)
+    return composite, max_multiplicity, split
+
+
+def compression_rows(catalogue, stations, capacity, step, tau, mode):
+    rows = []
+    for size in (3, 4, 5):
+        windows = CAUSAL_WINDOWS[:size]
+        bookings = [(catalogue[0], a, b) for a, b in windows]
+        order = list(range(size))
+        model = Model(catalogue, stations, capacity, tau,
+                      [(a, b) for _, a, b in bookings], step, mode)
+        bisim_of, bisim_classes = bisim_partition(model)
+        states = sorted(model.closure(), key=lambda state: (state[0], state))
+        root_value = model.value(model.root)
+        value = dict((state, model.value(state)) for state in states)
+        suf_class, suf_classes, levels, opt_conf, comp_conf = suf_partition(
+            model)
+        members = {}
+        for state in states:
+            members.setdefault(suf_class[state], []).append(state)
+        policy, ties, max_options, transitions = compression_policy(
+            model, suf_class, value, members)
+        class_value = compression_class_value(model, members, policy, value)
+        suf_value = class_value[suf_class[model.root]]
+        canonical = projection(
+            model, lambda state: canonical_state(state, stations))
+        bisim = projection(
+            model, lambda state: (state[0], bisim_of[state]))
+        if bisim[1] != bisim_classes:
+            raise ValueError("las clases de bisimulacion no son las tablas")
+        if suf_value != root_value:
+            raise ValueError("el automata comprimido pierde memoria")
+        if canonical[0] != root_value:
+            raise ValueError("la proyeccion canonica pierde memoria")
+        if canonical[3] or canonical[4] or bisim[3] or bisim[4]:
+            raise ValueError("una proyeccion estable informa un conflicto")
+        composite, max_multiplicity, split = fusion_spectrum(
+            suf_class, bisim_of, states)
+        if split:
+            raise ValueError("el corte suficiente parte una clase de "
+                             "bisimulacion")
+        sequences = tuple(product(catalogue, repeat=size))
+        equal = 0
+        guaranteed = None
+        guaranteed_canonical = None
+        for sequence in sequences:
+            realized = compression_replay(
+                model, suf_class, policy, value, sequence)
+            optimal = replay_optima(model, sequence)
+            if realized == optimal:
+                equal += 1
+            if guaranteed is None or realized < guaranteed:
+                guaranteed = realized
+            if guaranteed_canonical is None or optimal < guaranteed_canonical:
+                guaranteed_canonical = optimal
+        if guaranteed != root_value:
+            raise ValueError("la politica comprimida no alcanza el valor")
+        if guaranteed_canonical != root_value:
+            raise ValueError("la politica optima no alcanza el valor")
+        rows.append({
+            "citas": int(size),
+            "ventanas": [[int(duration), int(a), int(b)]
+                         for duration, a, b in bookings],
+            "orden": [int(index) for index in order],
+            "estados": int(len(states)),
+            "clases": {
+                "suficiencia": int(suf_classes),
+                "bisimulacion": int(bisim_classes),
+                "canonica": int(canonical[1]),
+            },
+            "valores": {
+                "exacto": fraction_text(root_value),
+                "suficiencia": fraction_text(suf_value),
+                "canonica": fraction_text(canonical[0]),
+            },
+            "automata": {
+                "transiciones": int(transitions),
+                "empates": int(ties),
+                "opciones_max": int(max_options),
+                "determinista": True,
+            },
+            "fusion": {
+                "fibras_compuestas": int(composite),
+                "multiplicidad_max": int(max_multiplicity),
+                "bisim_partidas": int(split),
+                "extra_bisim": int(bisim_classes - suf_classes),
+            },
+            "secuencias": {
+                "total": int(len(sequences)),
+                "coinciden": int(equal),
+                "difieren": int(len(sequences) - equal),
+                "valor_garantizado": fraction_text(guaranteed),
+                "valor_garantizado_optimo": fraction_text(
+                    guaranteed_canonical),
+            },
+        })
+    return rows
+
+
+def tiebreak_choice(model, full, state, duration):
+    kids = model.plays(state, duration)
+    if not kids:
+        return model.dropped(state, duration)
+    full_best = max(full.value(kid) for kid in kids)
+    best = [kid for kid in kids if full.value(kid) == full_best]
+    return max(best, key=lambda kid: (model.value(kid), state_key(kid)))
+
+
+def tiebreak_value(model, full):
+    memo = {}
+
+    def walk(state):
+        if state in memo:
+            return memo[state]
+        if state[0] == 0:
+            result = model.terminal(state)
+        else:
+            worst = None
+            for duration in model.catalogue:
+                if model.bounds[duration] < 0:
+                    continue
+                kids = model.plays(state, duration)
+                if kids:
+                    current = walk(tiebreak_choice(model, full, state,
+                                                   duration))
+                else:
+                    current = walk(model.dropped(state, duration))
+                if worst is None or current < worst:
+                    worst = current
+            result = Fraction(1, 1) if worst is None else worst
+        memo[state] = result
+        return result
+
+    return walk(model.root)
+
+
+def family_model(catalogue, stations, capacity, step, tau, mode, trips,
+                 bounds, lam):
+    return Model(catalogue, stations, capacity, tau,
+                 pair_windows(family_windows(trips, bounds, lam)), step, mode)
+
+
+def full_model(catalogue, stations, capacity, step, tau, mode, size):
+    return Model(catalogue, stations, capacity, tau,
+                 [(0, capacity)] * size, step, mode)
+
+
+def tiebreak_rows(catalogue, stations, capacity, step, tau, mode, trips,
+                  bounds, candidates):
+    rows = []
+    for lam in candidates:
+        model = family_model(catalogue, stations, capacity, step, tau, mode,
+                             trips, bounds, lam)
+        full = full_model(catalogue, stations, capacity, step, tau, mode,
+                          model.size)
+        value = model.value(model.root)
+        adjusted = policy_value(model, full)
+        tie = tiebreak_value(model, full)
+        if not (adjusted <= tie <= value):
+            raise ValueError("el desempate rompe la cadena de valores")
+        rows.append({
+            "lambda": fraction_text(lam),
+            "valor": fraction_text(value),
+            "ajustado": fraction_text(adjusted),
+            "desempate": fraction_text(tie),
+            "delta_causal": fraction_text(value - adjusted),
+            "delta_desempate": fraction_text(tie - adjusted),
+            "delta_irreducible": fraction_text(value - tie),
+        })
+    return rows
+
+
+def tiebreak_runs(rows):
+    runs = []
+    start = 0
+    for index in range(1, len(rows) + 1):
+        if (index < len(rows)
+                and rows[index]["valor"] == rows[start]["valor"]):
+            continue
+        block = rows[start:index]
+        runs.append({
+            "desde": block[0]["lambda"],
+            "hacia": block[-1]["lambda"],
+            "puntos": int(len(block)),
+            "valor": block[0]["valor"],
+            "desempate": fraction_text(sum(
+                (fraction_value(row["delta_desempate"], "desempate")
+                 for row in block), Fraction(0, 1))),
+            "irreducible": fraction_text(sum(
+                (fraction_value(row["delta_irreducible"], "irreducible")
+                 for row in block), Fraction(0, 1))),
+            "causal": fraction_text(sum(
+                (fraction_value(row["delta_causal"], "causal")
+                 for row in block), Fraction(0, 1))),
+            "positivos": {
+                "desempate": sum(
+                    1 for row in block
+                    if fraction_value(row["delta_desempate"],
+                                      "desempate") > 0),
+                "irreducible": sum(
+                    1 for row in block
+                    if fraction_value(row["delta_irreducible"],
+                                      "irreducible") > 0),
+                "causal": sum(
+                    1 for row in block
+                    if fraction_value(row["delta_causal"], "causal") > 0),
+            },
+        })
+        start = index
+    return runs
+
+
+def tiebreak_witness(catalogue, stations, capacity, step, tau, mode, trips,
+                     bounds, candidates, rows):
+    best = rows[0]
+    for row in rows[1:]:
+        if (fraction_value(row["delta_desempate"], "desempate")
+                > fraction_value(best["delta_desempate"], "desempate")):
+            best = row
+    if fraction_value(best["delta_desempate"], "desempate") <= 0:
+        raise ValueError("el desempate no recupera valor")
+    lam = fraction_value(best["lambda"], "lambda")
+    index = candidates.index(lam)
+    if index == 0:
+        raise ValueError("el testigo del desempate no tiene anterior")
+    previous = candidates[index - 1]
+    before = family_model(catalogue, stations, capacity, step, tau, mode,
+                          trips, bounds, previous)
+    after = family_model(catalogue, stations, capacity, step, tau, mode,
+                         trips, bounds, lam)
+    moved = [left[0] for left, right in zip(policy_type(before),
+                                            policy_type(after))
+             if left != right]
+    if len(moved) != 1:
+        raise ValueError("el testigo mueve una sola duracion")
+    full = full_model(catalogue, stations, capacity, step, tau, mode,
+                      after.size)
+    return {
+        "lambda": best["lambda"],
+        "duracion": int(moved[0]),
+        "valor": best["valor"],
+        "ajustado": best["ajustado"],
+        "desempate": best["desempate"],
+        "ganancia": best["delta_desempate"],
+        "hedging": hedging_witness(after, full, lam, moved[0]),
+    }
+
+
+def atlas_matrix(catalogue, stations, capacity, step, tau, mode, trips,
+                 bounds, candidates):
+    sequences = tuple(product(catalogue, repeat=len(trips)))
+    slack = step if mode == "ajustada" else 0
+    caps = dict((duration, capacity - duration - tau - slack)
+                for duration in catalogue)
+    matrix = []
+    for lam in candidates:
+        windows = family_windows(trips, bounds, lam)
+        row = dict((sequence, 0) for sequence in sequences)
+        for order in permutations(range(len(trips))):
+            assigned = tuple((windows[index][1], windows[index][2])
+                             for index in order)
+            for sequence, number in count_fibers(
+                    catalogue, stations, capacity, tau, caps,
+                    assigned).items():
+                row[sequence] += number
+        matrix.append([row[sequence] for sequence in sequences])
+    return matrix, sequences
+
+
+def ratio_census(model, sequences):
+    census = []
+    for sequence in sequences:
+        counts = tuple(sequence.count(duration)
+                       for duration in model.catalogue)
+        offline = model.offline(counts)
+        total = sum((duration + model.tau) * count
+                    for duration, count in zip(model.catalogue, counts))
+        census.append(offline == total)
+    return census
+
+
+def atlas_payload(catalogue, stations, capacity, step, tau, mode, trips,
+                  bounds, candidates, tie_rows):
+    matrix, sequences = atlas_matrix(
+        catalogue, stations, capacity, step, tau, mode, trips, bounds,
+        candidates)
+    base = full_model(catalogue, stations, capacity, step, tau, mode,
+                      len(trips))
+    ratios = ratio_census(base, sequences)
+    omega_zero = matrix[0]
+    rows = []
+    for index, lam in enumerate(candidates):
+        row = matrix[index]
+        active = sum(1 for value in row if value > 0)
+        full = sum(1 for value, ratio in zip(row, ratios)
+                   if value > 0 and ratio)
+        intact = sum(1 for value, original in zip(row, omega_zero)
+                     if original > 0 and value == original)
+        if full != active:
+            raise ValueError("un escenario superviviente no se sirve entero")
+        rows.append({
+            "lambda": fraction_text(lam),
+            "volumen": int(sum(row)),
+            "activos": int(active),
+            "plenos": int(full),
+            "intactos": int(intact),
+            "minimo": int(min(row)),
+            "minimo_activo": int(min(value for value in row if value > 0)),
+            "maximo": int(max(row)),
+        })
+    survival = []
+    for position, sequence in enumerate(sequences):
+        alive = [index for index in range(len(candidates))
+                 if matrix[index][position] > 0]
+        intact = [index for index in range(len(candidates))
+                  if omega_zero[position] > 0
+                  and matrix[index][position] == omega_zero[position]]
+        survival.append({
+            "sigma": [int(count) for count in sequence],
+            "omega_cero": int(omega_zero[position]),
+            "tau": (None if not alive
+                    else fraction_text(candidates[alive[-1]])),
+            "intacto": (None if not intact
+                        else fraction_text(candidates[intact[-1]])),
+        })
+    activity_runs = []
+    start = 0
+    for index in range(1, len(rows) + 1):
+        if (index < len(rows)
+                and (rows[index]["activos"], rows[index]["plenos"])
+                == (rows[start]["activos"], rows[start]["plenos"])):
+            continue
+        block = rows[start:index]
+        activity_runs.append({
+            "desde": block[0]["lambda"],
+            "hacia": block[-1]["lambda"],
+            "puntos": int(len(block)),
+            "activos": int(block[0]["activos"]),
+            "plenos": int(block[0]["plenos"]),
+            "intactos": int(block[0]["intactos"]),
+        })
+        start = index
+    intact_runs = []
+    start = 0
+    for index in range(1, len(rows) + 1):
+        if (index < len(rows)
+                and rows[index]["intactos"] == rows[start]["intactos"]):
+            continue
+        block = rows[start:index]
+        intact_runs.append({
+            "desde": block[0]["lambda"],
+            "hacia": block[-1]["lambda"],
+            "puntos": int(len(block)),
+            "activos": int(block[0]["activos"]),
+            "plenos": int(block[0]["plenos"]),
+            "intactos": int(block[0]["intactos"]),
+        })
+        start = index
+    value_runs = []
+    start = 0
+    for index in range(1, len(tie_rows) + 1):
+        if (index < len(tie_rows)
+                and tie_rows[index]["valor"] == tie_rows[start]["valor"]):
+            continue
+        value_runs.append((start, index - 1, tie_rows[start]["valor"]))
+        start = index
+    value_atlas = []
+    for start, finish, valor in value_runs:
+        drops = 0
+        extinctions = 0
+        for index in range(start + 1, finish + 1):
+            for before, after in zip(matrix[index - 1], matrix[index]):
+                if after < before:
+                    drops += 1
+                if after == 0 and before > 0:
+                    extinctions += 1
+        value_atlas.append({
+            "desde": fraction_text(candidates[start]),
+            "hacia": fraction_text(candidates[finish]),
+            "puntos": int(finish - start + 1),
+            "valor": valor,
+            "caidas": int(drops),
+            "extinciones": int(extinctions),
+            "activos_desde": int(rows[start]["activos"]),
+            "activos_hacia": int(rows[finish]["activos"]),
+            "intactos_desde": int(rows[start]["intactos"]),
+            "intactos_hacia": int(rows[finish]["intactos"]),
+        })
+    steps = len(candidates) - 1
+    monotone = all(
+        matrix[index][position] >= matrix[index + 1][position]
+        for index in range(steps)
+        for position in range(len(sequences)))
+    identity = all(sum(row) == int(atlas["volumen"])
+                   for row, atlas in zip(matrix, rows))
+    return {
+        "filas": rows,
+        "supervivencia": survival,
+        "matriz": [[int(value) for value in row] for row in matrix],
+        "secuencias": [[int(duration) for duration in sequence]
+                       for sequence in sequences],
+        "mesetas_actividad": activity_runs,
+        "mesetas_intactas": intact_runs,
+        "mesetas_valor": value_atlas,
+        "monotonia": {
+            "pasos": int(steps),
+            "violaciones": 0 if monotone else 1,
+            "identidad_volumen": bool(identity),
+        },
+    }
+MINIMALITY = (
+    "phi_min_global: la particion estable mas gruesa de los estados "
+    "alcanzables que conserva en cada clase el rango de citas restantes y "
+    "(V*, el conjunto de clases hijas optimas por duracion) sin la "
+    "proyeccion de memoria de phi_suf; Delta_memoria(phi_min_global)=0 y "
+    "phi_suf la refina")
+BOUND = (
+    "cota inferior: toda particion compatible con el valor mantiene "
+    "constantes las citas restantes y V*, asi que "
+    "|cota| <= |phi_min_global| <= |phi_suf|")
+HORIZONS = (
+    "lambda_crit(sigma)=max{lambda_k: Omega_sigma(lambda_k)>0}; "
+    "lambda_pleno(sigma)=max{lambda_k: ratio(sigma,lambda_k)=1}; "
+    "contraccion(sigma)=Omega_sigma(1)/Omega_sigma(0) en Q cap [0,1]")
+INTEGRAL = (
+    "S_causal = sum_k Delta_causal(lambda_k) = S_desempate + "
+    "S_irreducible; eta_desempate = S_desempate/S_causal en Q cap [0,1]")
+
+
+def minimum_signature(model, state, remaining, value, class_of):
+    if remaining == 0:
+        return ("t", 0, value[state])
+    parts = []
+    for duration in model.catalogue:
+        if model.bounds[duration] < 0:
+            continue
+        kids = model.plays(state, duration)
+        if kids:
+            best = max(value[kid] for kid in kids)
+            chosen = frozenset(class_of[kid] for kid in kids
+                               if value[kid] == best)
+        else:
+            chosen = frozenset((class_of[model.dropped(state, duration)],))
+        parts.append((int(duration), chosen))
+    return ("n", int(remaining), value[state], tuple(parts))
+
+
+def minimum_partition(model, states, value):
+    by_remaining = {}
+    for state in states:
+        by_remaining.setdefault(state[0], []).append(state)
+    class_of = {}
+    signatures = {}
+    classes = 0
+    for remaining in sorted(by_remaining):
+        local = {}
+        for state in by_remaining[remaining]:
+            signature = minimum_signature(model, state, remaining, value,
+                                          class_of)
+            local.setdefault(signature, []).append(state)
+        for signature in sorted(local, key=repr):
+            for state in local[signature]:
+                class_of[state] = classes
+            signatures[classes] = signature
+            classes += 1
+    return class_of, classes, signatures
+
+
+def pair_reason(left, right):
+    if left[1] != right[1]:
+        return "profundidad"
+    if left[0] == "t":
+        return "valor"
+    if left[2] != right[2]:
+        return "valor"
+    for pair in zip(left[3], right[3]):
+        if pair[0][1] != pair[1][1]:
+            return str(int(pair[0][0]))
+    return "valor"
+
+
+def minimum_rows(catalogue, stations, capacity, step, tau, mode):
+    rows = []
+    for size in (3, 4, 5):
+        windows = CAUSAL_WINDOWS[:size]
+        order = list(range(size))
+        model = Model(catalogue, stations, capacity, tau,
+                      [(a, b) for a, b in windows], step, mode)
+        states = sorted(model.closure(), key=lambda state: (state[0], state))
+        value = dict((state, model.value(state)) for state in states)
+        class_of, classes, signatures = minimum_partition(
+            model, states, value)
+        suf_class, suf_classes, levels, opt_conf, comp_conf = suf_partition(
+            model)
+        bisim_of, bisim_classes = bisim_partition(model)
+        olvida = projection(model, memory_phi)
+        canonical = projection(
+            model, lambda state: canonical_state(state, stations))
+        bound = len(set((state[0], value[state]) for state in states))
+        members = {}
+        for state in states:
+            members.setdefault(class_of[state], []).append(state)
+        policy, ties, max_options, transitions = compression_policy(
+            model, class_of, value, members)
+        class_value = compression_class_value(model, members, policy, value)
+        min_value = class_value[class_of[model.root]]
+        if min_value != value[model.root]:
+            raise ValueError("el cociente minimo global pierde memoria")
+        mixed = sum(
+            1 for group in members.values()
+            if len(set(memory_phi(state) for state in group)) > 1)
+        suf_to_min = {}
+        for state in states:
+            suf_to_min.setdefault(suf_class[state], set()).add(
+                class_of[state])
+        suf_refines = all(len(group) == 1 for group in suf_to_min.values())
+        keys = sorted(signatures)
+        reasons = dict((str(int(duration)), 0) for duration in catalogue)
+        reasons["valor"] = 0
+        reasons["profundidad"] = 0
+        pairs = 0
+        for left_index in range(len(keys)):
+            for right_index in range(left_index + 1, len(keys)):
+                pairs += 1
+                reasons[pair_reason(signatures[keys[left_index]],
+                                    signatures[keys[right_index]])] += 1
+        if reasons["profundidad"] + reasons["valor"] + sum(
+                reasons[str(int(duration))] for duration in catalogue
+                if model.bounds[duration] >= 0) != pairs:
+            raise ValueError("un par de clases no tiene motivo")
+        rows.append({
+            "citas": int(size),
+            "ventanas": [[int(duration), int(a), int(b)]
+                         for duration, a, b in
+                         [(catalogue[0], a, b) for a, b in windows]],
+            "orden": [int(index) for index in order],
+            "estados": int(len(states)),
+            "clases": {
+                "olvida": int(olvida[1]),
+                "cota": int(bound),
+                "min_global": int(classes),
+                "suficiencia": int(suf_classes),
+                "bisimulacion": int(bisim_classes),
+                "canonica": int(canonical[1]),
+            },
+            "valores": {
+                "exacto": fraction_text(value[model.root]),
+                "min_global": fraction_text(min_value),
+            },
+            "delta_memoria": fraction_text(value[model.root] - min_value),
+            "brecha_suficiencia": int(suf_classes - classes),
+            "estabilidad": {
+                "pares": int(pairs),
+                "refutados": int(pairs),
+                "memoria_mezclada": int(mixed),
+                "suf_refina": bool(suf_refines),
+                "motivos": dict((key, int(reasons[key]))
+                                for key in reasons),
+            },
+            "automata": {
+                "transiciones": int(transitions),
+                "empates": int(ties),
+                "opciones_max": int(max_options),
+                "determinista": True,
+            },
+        })
+    return rows
+
+
+def compression_core(catalogue, stations, capacity, step, tau, mode):
+    trips, bounds = family_trips(catalogue, capacity, tau)
+    candidates, denominators = family_candidates(trips, bounds)
+    tie_rows = tiebreak_rows(catalogue, stations, capacity, step, tau, mode,
+                             trips, bounds, candidates)
+    atlas = atlas_payload(catalogue, stations, capacity, step, tau, mode,
+                          trips, bounds, candidates, tie_rows)
+    return {"tie_rows": tie_rows, "atlas": atlas}
+
+
+def horizon_payload(catalogue, stations, capacity, step, tau, mode, core):
+    atlas = core["atlas"]
+    sequences = atlas["secuencias"]
+    matrix = atlas["matriz"]
+    trips, bounds = family_trips(catalogue, capacity, tau)
+    candidates, denominators = family_candidates(trips, bounds)
+    if candidates[-1] != Fraction(1, 1):
+        raise ValueError("el ultimo candidato no es 1")
+    base = full_model(catalogue, stations, capacity, step, tau, mode,
+                      len(trips))
+    ratios = ratio_census(base, [tuple(sequence) for sequence in sequences])
+    rows = []
+    for position, sigma in enumerate(sequences):
+        omega_zero = int(matrix[0][position])
+        omega_one = int(matrix[-1][position])
+        crit = None
+        pleno = None
+        for index in range(len(candidates)):
+            if matrix[index][position] > 0:
+                crit = candidates[index]
+                if ratios[position]:
+                    pleno = candidates[index]
+        contraction = (None if omega_zero == 0
+                       else Fraction(omega_one, omega_zero))
+        rows.append({
+            "sigma": [int(count) for count in sigma],
+            "omega_cero": omega_zero,
+            "omega_uno": omega_one,
+            "critico": None if crit is None else fraction_text(crit),
+            "pleno": None if pleno is None else fraction_text(pleno),
+            "contraccion": (None if contraction is None
+                            else fraction_text(contraction)),
+        })
+    groups = {}
+    for row in rows:
+        groups.setdefault((row["critico"], row["pleno"]), []).append(row)
+
+    def stratum_key(key):
+        crit, pleno = key
+        return (crit is None, Fraction(0, 1) if crit is None
+                else fraction_value(crit, "critico"),
+                pleno is None, Fraction(0, 1) if pleno is None
+                else fraction_value(pleno, "pleno"))
+
+    strata = []
+    for key in sorted(groups, key=stratum_key):
+        group = sorted(groups[key], key=lambda row: tuple(row["sigma"]))
+        strata.append({
+            "critico": key[0],
+            "pleno": key[1],
+            "cuenta": int(len(group)),
+            "volumen_cero": int(sum(row["omega_cero"] for row in group)),
+            "volumen_uno": int(sum(row["omega_uno"] for row in group)),
+            "primer_sigma": group[0]["sigma"],
+            "ultimo_sigma": group[-1]["sigma"],
+        })
+    dead = sum(1 for row in rows if row["omega_cero"] == 0)
+    intact = sum(1 for row in rows
+                 if row["omega_cero"] > 0
+                 and row["omega_uno"] == row["omega_cero"])
+    same = all(row["critico"] == row["pleno"] for row in rows)
+    thresholds = sorted(set(row["critico"] for row in rows
+                            if row["critico"] is not None),
+                        key=lambda text: fraction_value(text, "critico"))
+    alive = [row for row in rows if row["contraccion"] is not None]
+    best = max(alive, key=lambda row: (
+        fraction_value(row["contraccion"], "contraccion"),
+        tuple(-count for count in row["sigma"])))
+    return {
+        "total": int(len(rows)),
+        "filas": rows,
+        "estratos": strata,
+        "invariantes": {
+            "muertos": int(dead),
+            "intactos": int(intact),
+            "pleno_igual_critico": bool(same),
+            "mejor_contraccion": best["contraccion"],
+            "mejor_sigma": best["sigma"],
+            "umbrales": thresholds,
+            "estratos": int(len(strata)),
+        },
+    }
+
+
+def integral_payload(core):
+    rows = core["tie_rows"]
+    tie = [fraction_value(row["delta_desempate"], "desempate")
+           for row in rows]
+    irreducible = [fraction_value(row["delta_irreducible"], "irreducible")
+                   for row in rows]
+    causal = [fraction_value(row["delta_causal"], "causal")
+              for row in rows]
+    total_tie = sum(tie, Fraction(0, 1))
+    total_irreducible = sum(irreducible, Fraction(0, 1))
+    total_causal = sum(causal, Fraction(0, 1))
+    identity = all(
+        causal[index] == tie[index] + irreducible[index]
+        for index in range(len(rows)))
+    violations = sum(
+        1 for row in rows
+        if not (fraction_value(row["ajustado"], "ajustado")
+                <= fraction_value(row["desempate"], "desempate")
+                <= fraction_value(row["valor"], "valor")))
+    eta = (Fraction(0, 1) if total_causal == 0
+           else total_tie / total_causal)
+    runs = []
+    start = 0
+    for index in range(1, len(rows) + 1):
+        if (index < len(rows)
+                and rows[index]["valor"] == rows[start]["valor"]):
+            continue
+        block = rows[start:index]
+        block_tie = sum((fraction_value(row["delta_desempate"], "desempate")
+                         for row in block), Fraction(0, 1))
+        block_irreducible = sum(
+            (fraction_value(row["delta_irreducible"], "irreducible")
+             for row in block), Fraction(0, 1))
+        block_causal = sum((fraction_value(row["delta_causal"], "causal")
+                            for row in block), Fraction(0, 1))
+        block_eta = (Fraction(0, 1) if block_causal == 0
+                     else block_tie / block_causal)
+        runs.append({
+            "desde": block[0]["lambda"],
+            "hacia": block[-1]["lambda"],
+            "puntos": int(len(block)),
+            "valor": block[0]["valor"],
+            "desempate": fraction_text(block_tie),
+            "irreducible": fraction_text(block_irreducible),
+            "causal": fraction_text(block_causal),
+            "eta": fraction_text(block_eta),
+        })
+        start = index
+    return {
+        "puntos": int(len(rows)),
+        "sumas": {
+            "desempate": fraction_text(total_tie),
+            "irreducible": fraction_text(total_irreducible),
+            "causal": fraction_text(total_causal),
+        },
+        "identidad": bool(identity),
+        "violaciones_cadena": int(violations),
+        "eta_desempate": fraction_text(eta),
+        "mesetas": runs,
+    }
+
+
+def spectrum_payload(catalogue, stations, capacity, step, tau, mode):
+    core = compression_core(catalogue, stations, capacity, step, tau, mode)
+    trips, bounds = family_trips(catalogue, capacity, tau)
+    minimum = minimum_rows(catalogue, stations, capacity, step, tau, mode)
+    horizons = horizon_payload(catalogue, stations, capacity, step, tau,
+                               mode, core)
+    integral = integral_payload(core)
+    chain = [[row["clases"]["olvida"], row["clases"]["min_global"],
+              row["clases"]["suficiencia"], row["clases"]["bisimulacion"],
+              row["clases"]["canonica"]] for row in minimum]
+    strict = all(left < middle < right < later < last
+                 for left, middle, right, later, last in chain)
+    return {
+        "politica": "minimo_peor_caso",
+        "catalogo": [int(duration) for duration in catalogue],
+        "perfil": [list(station) for station in stations],
+        "ventana": int(capacity),
+        "paso": int(step),
+        "transicion": int(tau),
+        "modo_ventanas": mode,
+        "familia": {
+            "citas": [[int(duration), int(a), int(b)]
+                      for duration, a, b in trips],
+            "cotas": [int(bound) for bound in bounds],
+            "definicion": FAMILY_DEFINITION,
+        },
+        "minimalidad_global": {
+            "definicion": MINIMALITY,
+            "cota_definicion": BOUND,
+            "filas": minimum,
+            "cadena": {
+                "orden": ["olvida_ocupacion", "minimo_global",
+                          "suficiencia_control", "bisimulacion",
+                          "canonical_state"],
+                "clases": chain,
+                "brechas": [row["brecha_suficiencia"] for row in minimum],
+                "estricta": bool(strict),
+            },
+        },
+        "horizontes_escenarios": {
+            "definicion": HORIZONS,
+            "total": horizons["total"],
+            "filas": horizons["filas"],
+            "estratos": horizons["estratos"],
+            "invariantes": horizons["invariantes"],
+        },
+        "integral_arrepentimiento": {
+            "definicion": INTEGRAL,
+            "puntos": integral["puntos"],
+            "sumas": integral["sumas"],
+            "identidad": integral["identidad"],
+            "violaciones_cadena": integral["violaciones_cadena"],
+            "eta_desempate": integral["eta_desempate"],
+            "mesetas": integral["mesetas"],
+        },
+        "hash_scope": DIGEST_SCOPE,
+    }
+
+
+def spectrum_certificate_check(cert):
+    catalogue, stations, capacity, step, tau, mode = header(cert)
+    packed = dict(cert)
+    announced = packed.pop("sha256", None)
+    if not isinstance(announced, str) or len(announced) != 64:
+        raise ValueError("el certificado no lleva un sha256")
+    digest = sha256(canon(packed).encode("utf-8")).hexdigest()
+    if announced != digest:
+        raise ValueError("el sha256 no cubre el contenido")
+    expected = spectrum_payload(catalogue, stations, capacity, step, tau,
+                                mode)
+    if canon(packed) != canon(expected):
+        raise ValueError("el espectro no se reconstruye campo a campo")
+    return 0
+
+
+MINIMAX_POLICY = "minimo_peor_caso"
+HASH_SCOPE = "canonical JSON of this object without the sha256 field"
+CAUSAL_SIZES = (3, 4, 5)
+
+MEMLESS_DEFINITION = (
+    "phi_memless: la particion mas gruesa que refina phi_valor y en la que "
+    "cada bloque B tiene, para cada duracion anunciada d, una clase hija "
+    "optima comun p_d en la interseccion de los conjuntos ArgMax de clases "
+    "hijas de todos sus estados; la transicion B -> p_d es no determinista "
+    "(basta que un hijo optimo caiga en p_d), de modo que el cociente no es "
+    "un automata deterministico pero conserva V*")
+CLOSURE_DEFINITION = (
+    "coste_incompatibilidad_accion = |Im(phi_memless)| - |Im(phi_valor)|; "
+    "coste_clausura_automata = |Im(phi_min-global)| - |Im(phi_memless)|; "
+    "su suma es |Im(phi_min-global)| - |Im(phi_valor)|")
+RATIO_DEFINITION = (
+    "para cada sigma y cada lambda, todo calendario compatible coloca todas "
+    "las llegadas, luego servidos = suma(d_i+tau) = offline(sigma) y el mejor "
+    "ratio condicional vale 1 si Omega_sigma(lambda)>0 y 0 si "
+    "Omega_sigma(lambda)=0; el conjunto vivo es un prefijo de la rejilla y "
+    "lambda_pleno(sigma)=lambda_crit(sigma)")
+DISJUNCTION_DEFINITION = (
+    "Delta_irreducible(lambda)>0 si y solo si el grafo alcanzable por "
+    "pi*_tie contiene un estado s y una duracion d con "
+    "ArgMax_full(s,d) inter ArgMax_adj(s,d) = vacio; en el caso del ejemplo "
+    "el testigo ya aparece en la raiz")
+
+
+def transition_vectors(signature):
+    out = [()]
+    for part in signature[3]:
+        out = [vector + (child,) for vector in out
+               for child in sorted(part[1])]
+    return out
+
+
+def covered_by(signature, vector):
+    parts = signature[3]
+    return all(vector[index] in parts[index][1]
+               for index in range(len(parts)))
+
+
+def minimum_cover(signatures):
+    candidates = set()
+    for signature in signatures:
+        candidates.update(transition_vectors(signature))
+    candidates = sorted(candidates)
+    coverage = {}
+    for vector in candidates:
+        mask = 0
+        for index, signature in enumerate(signatures):
+            if covered_by(signature, vector):
+                mask |= 1 << index
+        coverage[vector] = mask
+    order = sorted((vector for vector in candidates if coverage[vector]),
+                   key=lambda vector: (-bin(coverage[vector]).count("1"),
+                                       vector))
+    full = (1 << len(signatures)) - 1
+    best = {"size": len(signatures) + 1, "choice": ()}
+
+    def walk(covered, chosen):
+        if covered == full:
+            if len(chosen) < best["size"]:
+                best["size"] = len(chosen)
+                best["choice"] = chosen
+            return
+        if len(chosen) >= best["size"]:
+            return
+        remaining = full & ~covered
+        target = (remaining & -remaining).bit_length() - 1
+        for vector in order:
+            mask = coverage[vector]
+            if mask >> target & 1 and mask & remaining:
+                walk(covered | mask, chosen + (vector,))
+
+    walk(0, ())
+    if best["size"] > len(signatures):
+        raise ValueError("la cubierta de transiciones no tiene solucion")
+    return best["size"], best["choice"]
+
+
+def maximum_packing(signatures):
+    count = len(signatures)
+    vectors = [set(transition_vectors(signature))
+               for signature in signatures]
+    common = [[False] * count for _ in range(count)]
+    for left in range(count):
+        for right in range(left + 1, count):
+            shared = bool(vectors[left] & vectors[right])
+            common[left][right] = shared
+            common[right][left] = shared
+    best = [0]
+
+    def walk(chosen, start):
+        if len(chosen) + (count - start) <= best[0]:
+            return
+        if start == count:
+            if len(chosen) > best[0]:
+                best[0] = len(chosen)
+            return
+        for index in range(start, count):
+            if all(not common[index][other] for other in chosen):
+                walk(chosen + [index], index + 1)
+
+    walk([], 0)
+    return best[0]
+
+
+def vector_label(block_vector, terminal_label, vector):
+    for label, known_vector in block_vector.items():
+        if known_vector == vector:
+            return label
+    label = len(block_vector) + len(terminal_label)
+    block_vector[label] = vector
+    return label
+
+
+def closure_rows(catalogue, stations, capacity, step, tau, mode):
+    rows = []
+    for size in CAUSAL_SIZES:
+        windows = CAUSAL_WINDOWS[:size]
+        model = Model(catalogue, stations, capacity, tau,
+                      [(a, b) for a, b in windows], step, mode)
+        states = sorted(model.closure(), key=lambda state: (state[0], state))
+        value = dict((state, model.value(state)) for state in states)
+        class_of, classes, signatures = minimum_partition(
+            model, states, value)
+        suf_class, suf_classes, levels, opt_conf, comp_conf = suf_partition(
+            model)
+        class_value = dict((class_id, signatures[class_id][2])
+                           for class_id in signatures)
+        by_group = {}
+        for class_id in sorted(signatures):
+            signature = signatures[class_id]
+            by_group.setdefault((signature[1], signature[2]),
+                                []).append(class_id)
+        valor = len(by_group)
+        block_of = {}
+        block_vector = {}
+        terminal_label = {}
+        block_value = {}
+        histogram = {}
+        packing_total = 0
+        packing_equal = True
+        split_groups = 0
+        witness_group = None
+        for key in sorted(by_group, key=lambda item: (item[0], item[1])):
+            members = by_group[key]
+            terminal = key[0] == 0 or signatures[members[0]][0] == "t"
+            if terminal:
+                packing = 1
+                blocks = 1
+                vector = None
+            else:
+                group = [signatures[class_id] for class_id in members]
+                blocks, vector = minimum_cover(group)
+                packing = maximum_packing(group)
+            packing_total += packing
+            if packing != blocks:
+                packing_equal = False
+            histogram[blocks] = histogram.get(blocks, 0) + 1
+            if blocks > 1:
+                split_groups += 1
+            local_sizes = {}
+            for class_id in members:
+                signature = signatures[class_id]
+                if terminal:
+                    if key not in terminal_label:
+                        terminal_label[key] = (len(block_vector)
+                                               + len(terminal_label))
+                    label = terminal_label[key]
+                    block_value.setdefault(label, class_value[class_id])
+                else:
+                    label = None
+                    for candidate in vector:
+                        if covered_by(signature, candidate):
+                            label = vector_label(block_vector,
+                                                 terminal_label, candidate)
+                            block_value.setdefault(
+                                label, min(class_value[candidate[position]]
+                                           for position in
+                                           range(len(candidate))))
+                            break
+                    if label is None:
+                        raise ValueError("una clase minima no tiene vector "
+                                         "de transicion")
+                block_of[class_id] = label
+                local_sizes[label] = local_sizes.get(label, 0) + 1
+            if len(local_sizes) != blocks:
+                raise ValueError("la cubierta no usa todos los bloques "
+                                 "elegidos")
+            if witness_group is None or blocks > witness_group[0]:
+                witness_group = (blocks, key, len(members),
+                                 tuple(sorted(local_sizes.values())))
+        memless = len(block_vector) + len(terminal_label)
+        for class_id, label in block_of.items():
+            if block_value[label] != class_value[class_id]:
+                raise ValueError("el cociente memless pierde valor")
+        root_label = block_of[class_of[model.root]]
+        memless_value = block_value[root_label]
+        if memless_value != value[model.root]:
+            raise ValueError("la raiz memless no lleva el valor")
+        if memless < valor or memless > len(signatures):
+            raise ValueError("el cociente memless rompe la cadena")
+        suf_to_min = {}
+        for state in states:
+            suf_to_min.setdefault(suf_class[state], set()).add(
+                class_of[state])
+        suf_refines = all(len(group) == 1 for group in suf_to_min.values())
+        if not suf_refines:
+            raise ValueError("la suficiencia no refina el minimo")
+        blocks, key, members, block_sizes = witness_group
+        rows.append({
+            "citas": int(size),
+            "ventanas": [[int(catalogue[0]), int(a), int(b)]
+                         for a, b in windows],
+            "orden": [int(index) for index in range(size)],
+            "estados": int(len(states)),
+            "clases": {
+                "valor": int(valor),
+                "memless": int(memless),
+                "min_global": int(classes),
+                "suficiencia": int(suf_classes),
+            },
+            "costes": {
+                "incompatibilidad_accion": int(memless - valor),
+                "clausura_automata": int(classes - memless),
+                "total": int(classes - valor),
+            },
+            "valor_memless": fraction_text(memless_value),
+            "delta_memoria": fraction_text(value[model.root] - memless_value),
+            "grupos": {
+                "total": int(valor),
+                "divididos": int(split_groups),
+                "histograma": dict((str(count), int(number))
+                                   for count, number in
+                                   sorted(histogram.items())),
+                "packing_total": int(packing_total),
+                "packing_igual": bool(packing_equal),
+            },
+            "refina": {
+                "memless_refina_valor": True,
+                "min_global_refina_memless": True,
+                "suficiencia_refina_min_global": bool(suf_refines),
+            },
+            "testigo": {
+                "restantes": int(key[0]),
+                "valor": fraction_text(key[1]),
+                "clases": int(members),
+                "bloques": int(blocks),
+                "miembros_por_bloque": list(block_sizes),
+            },
+        })
+    return rows
+
+
+def closure_payload(catalogue, stations, capacity, step, tau, mode):
+    rows = closure_rows(catalogue, stations, capacity, step, tau, mode)
+    chain = [[row["clases"]["valor"], row["clases"]["memless"],
+              row["clases"]["min_global"], row["clases"]["suficiencia"]]
+             for row in rows]
+    strict = all(left < middle < right < later
+                 for left, middle, right, later in chain)
+    identity = all(
+        row["costes"]["incompatibilidad_accion"]
+        + row["costes"]["clausura_automata"]
+        == row["costes"]["total"] for row in rows)
+    return {
+        "definicion": MEMLESS_DEFINITION,
+        "cascada": CLOSURE_DEFINITION,
+        "filas": rows,
+        "cadena": {
+            "orden": ["valor", "memless", "min_global", "suficiencia"],
+            "clases": chain,
+            "estricta": bool(strict),
+            "identidad": bool(identity),
+        },
+    }
+
+
+def ratio_payload(catalogue, stations, capacity, step, tau, mode):
+    core = compression_core(catalogue, stations, capacity, step, tau, mode)
+    atlas = core["atlas"]
+    sequences = [tuple(sequence) for sequence in atlas["secuencias"]]
+    matrix = atlas["matriz"]
+    trips, bounds = family_trips(catalogue, capacity, tau)
+    candidates, denominators = family_candidates(trips, bounds)
+    base = full_model(catalogue, stations, capacity, step, tau, mode,
+                      len(trips))
+    ratios = ratio_census(base, sequences)
+    rows = []
+    violations = 0
+    prefixes = 0
+    alive_points = 0
+    spectrum = {}
+    for position, sigma in enumerate(sequences):
+        column = [matrix[index][position]
+                  for index in range(len(candidates))]
+        alive = [index for index in range(len(candidates))
+                 if column[index] > 0]
+        if alive == list(range(len(alive))):
+            prefixes += 1
+        critico = candidates[alive[-1]] if alive else None
+        pleno = critico if (alive and ratios[position]) else None
+        omega_zero = column[0]
+        omega_one = column[-1]
+        contraction = (None if omega_zero == 0
+                       else Fraction(omega_one, omega_zero))
+        if contraction is not None:
+            spectrum[contraction] = spectrum.get(contraction, 0) + 1
+        if omega_zero > 0 and not ratios[position]:
+            violations += 1
+        if alive:
+            alive_points += len(alive)
+        if omega_zero > 0 and not (0 <= omega_one <= omega_zero):
+            raise ValueError("la contraccion sale del intervalo unitario")
+        rows.append({
+            "sigma": [int(count) for count in sigma],
+            "omega_cero": int(omega_zero),
+            "omega_uno": int(omega_one),
+            "critico": None if critico is None else fraction_text(critico),
+            "pleno": None if pleno is None else fraction_text(pleno),
+            "contraccion": (None if contraction is None
+                            else fraction_text(contraction)),
+            "vivos": int(len(alive)),
+            "puntos": int(len(candidates)),
+            "servicio_completo": bool(ratios[position]),
+        })
+    total = len(rows)
+    alive_zero = sum(1 for row in rows if row["omega_cero"] > 0)
+    alive_one = sum(1 for row in rows if row["omega_uno"] > 0)
+    positive = sorted(value for value in spectrum if value > 0)
+    invariants = {
+        "total": int(total),
+        "vivos_cero": int(alive_zero),
+        "muertos_cero": int(total - alive_zero),
+        "vivos_uno": int(alive_one),
+        "muertos_entre": int(alive_zero - alive_one),
+        "puntos_vivos": int(alive_points),
+        "prefijos": int(prefixes),
+        "violaciones_ratio": int(violations),
+        "indicador_vivo": all(row["servicio_completo"]
+                              == (row["omega_cero"] > 0) for row in rows),
+        "pleno_igual_critico": all(row["critico"] == row["pleno"]
+                                   for row in rows),
+        "umbrales": sorted(set(row["critico"] for row in rows
+                               if row["critico"] is not None),
+                           key=lambda text: fraction_value(text, "critico")),
+        "mejor_contraccion": (fraction_text(max(positive))
+                              if positive else None),
+        "peor_contraccion_positiva": (fraction_text(min(positive))
+                                      if positive else None),
+        "volumen_cero": int(sum(row["omega_cero"] for row in rows)),
+        "volumen_uno": int(sum(row["omega_uno"] for row in rows)),
+    }
+    return {
+        "definicion": RATIO_DEFINITION,
+        "total": int(total),
+        "filas": rows,
+        "espectro": [
+            {"contraccion": fraction_text(value), "cuenta": int(count)}
+            for value, count in sorted(spectrum.items())],
+        "invariantes": invariants,
+    }
+
+
+def disjunction_payload(catalogue, stations, capacity, step, tau, mode):
+    core = compression_core(catalogue, stations, capacity, step, tau, mode)
+    tie_rows = core["tie_rows"]
+    trips, bounds = family_trips(catalogue, capacity, tau)
+    candidates, denominators = family_candidates(trips, bounds)
+    rows = []
+    positives = 0
+    disjuntos = 0
+    total = Fraction(0, 1)
+    for index, lam in enumerate(candidates):
+        model = family_model(catalogue, stations, capacity, step, tau, mode,
+                             trips, bounds, lam)
+        full = full_model(catalogue, stations, capacity, step, tau, mode,
+                          model.size)
+        root = model.root
+        witnesses = []
+        for duration in model.catalogue:
+            if model.bounds[duration] < 0:
+                continue
+            children = model.plays(root, duration)
+            if not children:
+                continue
+            full_best = max(full.value(child) for child in children)
+            chosen_full = [child for child in children
+                           if full.value(child) == full_best]
+            adjust_best = max(model.value(child) for child in children)
+            chosen_adjust = [child for child in children
+                             if model.value(child) == adjust_best]
+            if not (set(chosen_full) & set(chosen_adjust)):
+                witnesses.append({
+                    "duracion": int(duration),
+                    "plenos": int(len(chosen_full)),
+                    "ajustados": int(len(chosen_adjust)),
+                    "valor_pleno": fraction_text(full_best),
+                    "valor_ajustado": fraction_text(adjust_best),
+                })
+        delta = (fraction_value(tie_rows[index]["valor"], "valor")
+                 - fraction_value(tie_rows[index]["desempate"], "desempate"))
+        disyuncion = bool(witnesses)
+        if delta > 0:
+            positives += 1
+        if disyuncion:
+            disjuntos += 1
+        total += delta
+        rows.append({
+            "lambda": fraction_text(lam),
+            "delta_irreducible": fraction_text(delta),
+            "disyuncion": bool(disyuncion),
+            "testigos": witnesses,
+        })
+    return {
+        "definicion": DISJUNCTION_DEFINITION,
+        "total": int(len(rows)),
+        "filas": rows,
+        "invariantes": {
+            "total": int(len(rows)),
+            "positivos": int(positives),
+            "disyuntos": int(disjuntos),
+            "equivalencia": all(
+                (fraction_value(row["delta_irreducible"], "irreducible") > 0)
+                == row["disyuncion"] for row in rows),
+            "violaciones": sum(
+                1 for row in rows
+                if (fraction_value(row["delta_irreducible"], "irreducible")
+                    > 0) != row["disyuncion"]),
+            "suma_irreducible": fraction_text(total),
+        },
+    }
+
+
+def automata_payload(catalogue, stations, capacity, step, tau, mode):
+    trips, bounds = family_trips(catalogue, capacity, tau)
+    candidates, denominators = family_candidates(trips, bounds)
+    return {
+        "politica": MINIMAX_POLICY,
+        "catalogo": [int(duration) for duration in catalogue],
+        "perfil": [list(station) for station in stations],
+        "ventana": int(capacity),
+        "paso": int(step),
+        "transicion": int(tau),
+        "modo_ventanas": mode,
+        "familia": {
+            "citas": [[int(duration), int(a), int(b)]
+                      for duration, a, b in trips],
+            "cotas": [int(bound) for bound in bounds],
+            "definicion": FAMILY_DEFINITION,
+        },
+        "descomposicion_clausura": closure_payload(
+            catalogue, stations, capacity, step, tau, mode),
+        "invariancia_condicional": ratio_payload(
+            catalogue, stations, capacity, step, tau, mode),
+        "disyuncion_optimos": disjunction_payload(
+            catalogue, stations, capacity, step, tau, mode),
+        "hash_scope": HASH_SCOPE,
+    }
+
+
+def automata_certificate_check(cert):
+    catalogue, stations, capacity, step, tau, mode = header(cert)
+    packed = dict(cert)
+    announced = packed.pop("sha256", None)
+    if not isinstance(announced, str) or len(announced) != 64:
+        raise ValueError("el certificado no lleva un sha256")
+    digest = sha256(canon(packed).encode("utf-8")).hexdigest()
+    if announced != digest:
+        raise ValueError("el sha256 no cubre el contenido")
+    expected = automata_payload(catalogue, stations, capacity, step, tau,
+                                mode)
+    if canon(packed) != canon(expected):
+        raise ValueError("la clausura de automata no se reconstruye campo a "
+                         "campo")
+    return 0
+
+MINIMAX_POLICY = "minimo_peor_caso"
+HASH_SCOPE = "canonical JSON of this object without the sha256 field"
+CAUSAL_SIZES = (3, 4, 5)
+
+CONFLICT_DEFINITION = (
+    "para cada grupo no terminal de clases de phi_min-global, la cubierta "
+    "exacta por vectores de transicion y el empaquetamiento maximo de clases "
+    "incompatibles tienen el mismo tamano k; la coloracion del cover da "
+    "chi <= k y la clique incompatible da omega >= k, luego chi = omega = k y "
+    "cada vector del cover cubre exactamente una clase del packing")
+QUOTIENTS_DEFINITION = (
+    "cadena canonica -> bisimulacion -> suficiencia -> min_global -> memless "
+    "-> valor: cada etapa refina estrictamente a la siguiente; en las cuatro "
+    "primeras el conjunto de clases hijas optimas por (clase, duracion) esta "
+    "bien definido, mientras que memless y valor son cocientes no "
+    "deterministas y dejan de estarlo")
+SYMMETRY_DEFINITION = (
+    "S3 actua permutando las tres posiciones de la familia; cada orbita es un "
+    "multiconjunto de duraciones. La supervivencia (Omega_sigma(lambda)>0) es "
+    "invariante en toda la rejilla, pero el valor no lo es en lambda=0: el "
+    "defecto de volumen suma sobre orbitas max-min, es positivo en cero, nulo "
+    "en uno y en el umbral critico, e integrado sobre la rejilla completa")
+SADDLE_DEFINITION = (
+    "juego de cubrimiento A[clase][vector]=1 si el vector cubre la clase. La "
+    "estrategia uniforme sobre un cover minimo de tamano k garantiza "
+    "cobertura >= 1/k (cota inferior); la uniforme sobre un packing maximo de "
+    "clases incompatibles garantiza carga <= 1/k (cota superior). Con "
+    "cover = packing = k ambas cotas coinciden, el valor es 1/k y la brecha "
+    "es cero, con estrategias integrales y sin programacion lineal")
+
+
+def maximum_packing_set(signatures):
+    count = len(signatures)
+    vectors = [set(transition_vectors(signature))
+               for signature in signatures]
+    common = [[False] * count for _ in range(count)]
+    for left in range(count):
+        for right in range(left + 1, count):
+            shared = bool(vectors[left] & vectors[right])
+            common[left][right] = shared
+            common[right][left] = shared
+    best = []
+
+    def walk(chosen, start):
+        if len(chosen) + (count - start) <= len(best):
+            return
+        if start == count:
+            if len(chosen) > len(best):
+                best[:] = list(chosen)
+            return
+        for index in range(start, count):
+            if all(not common[index][other] for other in chosen):
+                walk(chosen + [index], index + 1)
+
+    walk([], 0)
+    return tuple(best)
+
+
+def cover_matching(group, vector, packing):
+    hits = {}
+    for candidate in vector:
+        covered = [index for index in packing
+                   if covered_by(group[index], candidate)]
+        if len(covered) != 1:
+            return False
+        hits[covered[0]] = hits.get(covered[0], 0) + 1
+    return sorted(hits) == sorted(packing) and all(
+        count == 1 for count in hits.values())
+
+
+def optimal_conflicts(model, states, part):
+    seen = {}
+    for state in states:
+        if state[0] == 0:
+            continue
+        for duration in model.catalogue:
+            if model.bounds[duration] < 0:
+                continue
+            children = model.plays(state, duration)
+            if children:
+                best = max(model.value(child) for child in children)
+                chosen = frozenset(part[child] for child in children
+                                   if model.value(child) == best)
+            else:
+                chosen = frozenset((part[model.dropped(state, duration)],))
+            seen.setdefault((part[state], duration), set()).add(chosen)
+    return sum(1 for group in seen.values() if len(group) > 1)
+
+
+def symmetry_level(catalogue, stations, capacity, step, tau, mode, size):
+    windows = CAUSAL_WINDOWS[:size]
+    bookings = [(catalogue[0], a, b) for a, b in windows]
+    order = list(range(size))
+    model = Model(catalogue, stations, capacity, tau,
+                  [(a, b) for a, b in windows], step, mode)
+    states = sorted(model.closure(), key=lambda state: (state[0], state))
+    value = dict((state, model.value(state)) for state in states)
+    suf_class, suf_classes, levels, opt_conf, comp_conf = suf_partition(model)
+    class_of, classes, signatures = minimum_partition(model, states, value)
+    canon_keys = sorted({canonical_state(state, stations) for state in states},
+                        key=repr)
+    canon_label = dict((key, index) for index, key in enumerate(canon_keys))
+    canon = dict((state, canon_label[canonical_state(state, stations)])
+                 for state in states)
+    bisim_of, bisim_classes = bisim_partition(model)
+    by_group = {}
+    for class_id in sorted(signatures):
+        signature = signatures[class_id]
+        by_group.setdefault((signature[1], signature[2]),
+                            []).append(class_id)
+    block_of = {}
+    block_vector = {}
+    terminal_label = {}
+    for key in sorted(by_group, key=lambda item: (item[0], item[1])):
+        members = by_group[key]
+        terminal = key[0] == 0 or signatures[members[0]][0] == "t"
+        if terminal:
+            if key not in terminal_label:
+                terminal_label[key] = len(block_vector) + len(terminal_label)
+            for class_id in members:
+                block_of[class_id] = terminal_label[key]
+            continue
+        group = [signatures[class_id] for class_id in members]
+        blocks, vector = minimum_cover(group)
+        for class_id in members:
+            label = None
+            for candidate in vector:
+                if covered_by(signatures[class_id], candidate):
+                    label = vector_label(block_vector, terminal_label,
+                                         candidate)
+                    break
+            if label is None:
+                raise ValueError("una clase minima no tiene vector de "
+                                 "transicion")
+            block_of[class_id] = label
+    memless = dict((state, block_of[class_of[state]]) for state in states)
+    valor_keys = sorted({(signatures[class_id][1], signatures[class_id][2])
+                         for class_id in signatures},
+                        key=lambda item: (item[0], item[1]))
+    valor_label = dict((key, index) for index, key in enumerate(valor_keys))
+    valor = dict((state,
+                  valor_label[(signatures[class_of[state]][1],
+                               signatures[class_of[state]][2])])
+                 for state in states)
+    return {
+        "size": size,
+        "bookings": bookings,
+        "order": order,
+        "model": model,
+        "states": states,
+        "signatures": signatures,
+        "ids": class_of,
+        "groups": by_group,
+        "partitions": {
+            "canonica": canon,
+            "bisimulacion": dict(bisim_of),
+            "suficiencia": dict(suf_class),
+            "min_global": dict(class_of),
+            "memless": memless,
+            "valor": valor,
+        },
+    }
+
+
+def symmetry_levels(catalogue, stations, capacity, step, tau, mode):
+    return tuple(symmetry_level(catalogue, stations, capacity, step, tau,
+                                mode, size) for size in CAUSAL_SIZES)
+
+
+def conflict_rows(levels):
+    rows = []
+    total_groups = 0
+    total_nontrivial = 0
+    max_cover = 0
+    all_equal = True
+    all_matching = True
+    for level in levels:
+        signatures = level["signatures"]
+        by_group = level["groups"]
+        groups = 0
+        nontrivial = 0
+        max_group = 0
+        max_vectors = 0
+        level_equal = True
+        level_matching = True
+        histogram = {}
+        witness = None
+        for key in sorted(by_group, key=lambda item: (item[0], item[1])):
+            members = by_group[key]
+            if key[0] == 0 or signatures[members[0]][0] == "t":
+                continue
+            group = [signatures[class_id] for class_id in members]
+            cover, vector = minimum_cover(group)
+            packing = maximum_packing_set(group)
+            vectors = set()
+            for signature in group:
+                vectors.update(transition_vectors(signature))
+            matching = cover_matching(group, vector, packing)
+            if not matching:
+                level_matching = False
+            if cover != len(packing):
+                level_equal = False
+            groups += 1
+            if cover > 1:
+                nontrivial += 1
+            max_group = max(max_group, len(group))
+            max_vectors = max(max_vectors, len(vectors))
+            max_cover = max(max_cover, cover)
+            if cover != len(packing):
+                all_equal = False
+            if not matching:
+                all_matching = False
+            histogram[cover] = histogram.get(cover, 0) + 1
+            if witness is None or cover > witness["cubierta"]:
+                witness = {
+                    "restantes": int(key[0]),
+                    "valor": fraction_text(key[1]),
+                    "clases": int(len(group)),
+                    "cubierta": int(cover),
+                    "packing": int(len(packing)),
+                    "vectores": [list(candidate) for candidate in vector],
+                    "packing_clases": [int(index) for index in packing],
+                }
+        total_groups += groups
+        total_nontrivial += nontrivial
+        rows.append({
+            "citas": int(level["size"]),
+            "grupos": int(groups),
+            "no_triviales": int(nontrivial),
+            "maximo_grupo": int(max_group),
+            "maximo_vectores": int(max_vectors),
+            "cubierta_igual_packing": bool(level_equal),
+            "emparejamiento": bool(level_matching),
+            "histograma": dict((str(cover), int(count))
+                               for cover, count in sorted(histogram.items())),
+            "testigo": witness if witness is not None else {},
+        })
+    invariants = {
+        "grupos": int(total_groups),
+        "no_triviales": int(total_nontrivial),
+        "maximo_cubierta": int(max_cover),
+        "cubierta_igual_packing": bool(all_equal),
+        "emparejamiento": bool(all_matching),
+    }
+    return rows, invariants
+
+
+def quotient_rows(levels):
+    rows = []
+    all_refine = True
+    all_strict = True
+    well_defined = 0
+    ill_defined = 0
+    order = ["canonica", "bisimulacion", "suficiencia", "min_global",
+             "memless", "valor"]
+    for level in levels:
+        partitions = level["partitions"]
+        counts = dict((name, len(set(part.values())))
+                      for name, part in partitions.items())
+        refines = []
+        for fine, coarse in zip(order, order[1:]):
+            mapping = {}
+            for state, label in partitions[fine].items():
+                mapping.setdefault(label, set()).add(
+                    partitions[coarse][state])
+            refines.append(all(len(values) == 1
+                               for values in mapping.values()))
+        conflicts = dict((name,
+                          optimal_conflicts(level["model"], level["states"],
+                                            partitions[name]))
+                         for name in order)
+        if not all(refines):
+            all_refine = False
+        strict = all(counts[left] > counts[right]
+                     for left, right in zip(order, order[1:]))
+        if not strict:
+            all_strict = False
+        well_defined += sum(1 for name in order[:4] if conflicts[name] == 0)
+        ill_defined += sum(1 for name in order[4:] if conflicts[name] > 0)
+        rows.append({
+            "citas": int(level["size"]),
+            "clases": dict((name, int(counts[name])) for name in order),
+            "refina": {
+                "canonica_refina_bisimulacion": bool(refines[0]),
+                "bisimulacion_refina_suficiencia": bool(refines[1]),
+                "suficiencia_refina_min_global": bool(refines[2]),
+                "min_global_refina_memless": bool(refines[3]),
+                "memless_refina_valor": bool(refines[4]),
+            },
+            "estricta": bool(strict),
+            "conflictos_optimos": dict((name, int(conflicts[name]))
+                                       for name in order),
+            "transiciones_bien_definidas": dict(
+                (name, conflicts[name] == 0) for name in order),
+        })
+    invariants = {
+        "estricta": bool(all_strict),
+        "refinamientos": bool(all_refine),
+        "bien_definidas": int(well_defined),
+        "no_bien_definidas": int(ill_defined),
+    }
+    return rows, invariants
+
+
+def symmetry_rows(core, candidates):
+    atlas = core["atlas"]
+    matrix = atlas["matriz"]
+    sequences = [tuple(sequence) for sequence in atlas["secuencias"]]
+    index = dict((sequence, position)
+                 for position, sequence in enumerate(sequences))
+    orbits = {}
+    for sequence in sequences:
+        orbits.setdefault(tuple(sorted(sequence)), []).append(sequence)
+    rows = []
+    sizes = {}
+    defect_zero = Fraction(0, 1)
+    defect_one = Fraction(0, 1)
+    defect_crit = Fraction(0, 1)
+    defect_integrated = 0
+    sensitive = 0
+    dead_zero = 0
+    dead_mid = 0
+    survivors = 0
+    value_lambdas = 0
+    survival_lambdas = 0
+    total_value = 0
+    total_survival = 0
+    for orbit in sorted(orbits):
+        members = orbits[orbit]
+        sizes[len(members)] = sizes.get(len(members), 0) + 1
+        zero = [matrix[0][index[member]] for member in members]
+        one = [matrix[-1][index[member]] for member in members]
+        critical = []
+        for member in members:
+            alive = [position for position in range(len(candidates))
+                     if matrix[position][index[member]] > 0]
+            critical.append(candidates[alive[-1]] if alive else None)
+        live = [value for value in critical if value is not None]
+        d_zero = Fraction(max(zero) - min(zero), 1)
+        d_one = Fraction(max(one) - min(one), 1)
+        d_crit = (Fraction(max(live) - min(live), 1)
+                  if len(live) > 1 else Fraction(0, 1))
+        d_int = 0
+        for position in range(len(candidates)):
+            column = [matrix[position][index[member]] for member in members]
+            d_int += max(column) - min(column)
+        defect_zero += d_zero
+        defect_one += d_one
+        defect_crit += d_crit
+        defect_integrated += d_int
+        is_sensitive = bool(d_zero or d_one or d_crit)
+        if is_sensitive:
+            sensitive += 1
+        if all(value == 0 for value in zero):
+            census = "muerta_cero"
+            dead_zero += len(members)
+        elif all(value == 0 for value in one):
+            census = "muerta_intermedia"
+            dead_mid += len(members)
+        else:
+            census = "sobreviviente"
+            survivors += len(members)
+        rows.append({
+            "orbita": [int(duration) for duration in orbit],
+            "tamano": int(len(members)),
+            "defecto_cero": fraction_text(d_zero),
+            "defecto_uno": fraction_text(d_one),
+            "defecto_critico": fraction_text(d_crit),
+            "defecto_integrado": int(d_int),
+            "sensible": bool(is_sensitive),
+            "censo": census,
+        })
+    for position in range(len(candidates)):
+        orbit_values = 0
+        orbit_survival = 0
+        for orbit in orbits:
+            members = orbits[orbit]
+            column = [matrix[position][index[member]] for member in members]
+            if max(column) != min(column):
+                orbit_values += 1
+            alive = [value > 0 for value in column]
+            if any(alive) and not all(alive):
+                orbit_survival += 1
+        if orbit_values:
+            value_lambdas += 1
+        if orbit_survival:
+            survival_lambdas += 1
+        total_value += orbit_values
+        total_survival += orbit_survival
+    invariants = {
+        "orbitas": int(len(orbits)),
+        "tamanos": dict((str(size), int(count))
+                        for size, count in sorted(sizes.items())),
+        "defecto_cero": fraction_text(defect_zero),
+        "defecto_uno": fraction_text(defect_one),
+        "defecto_critico": fraction_text(defect_crit),
+        "defecto_integrado": int(defect_integrated),
+        "sensibles": int(sensitive),
+        "muertas_cero": int(dead_zero),
+        "muertas_intermedias": int(dead_mid),
+        "sobrevivientes": int(survivors),
+        "lambdas_violacion_valor": int(value_lambdas),
+        "violaciones_valor": int(total_value),
+        "lambdas_violacion_sobrevivencia": int(survival_lambdas),
+        "violaciones_sobrevivencia": int(total_survival),
+        "total_lambdas": int(len(candidates)),
+        "sobrevivencia_invariante": bool(survival_lambdas == 0),
+        "valor_invariante_en_cero": bool(defect_zero == 0),
+    }
+    return rows, invariants
+
+
+def saddle_rows(levels):
+    rows = []
+    total_groups = 0
+    total_nontrivial = 0
+    max_k = 0
+    all_integral = True
+    all_zero_gap = True
+    for level in levels:
+        signatures = level["signatures"]
+        by_group = level["groups"]
+        groups = 0
+        nontrivial = 0
+        level_gap = Fraction(0, 1)
+        level_integral = True
+        level_max_k = 0
+        histogram = {}
+        witness = None
+        for key in sorted(by_group, key=lambda item: (item[0], item[1])):
+            members = by_group[key]
+            if key[0] == 0 or signatures[members[0]][0] == "t":
+                continue
+            group = [signatures[class_id] for class_id in members]
+            cover, vector = minimum_cover(group)
+            packing = maximum_packing_set(group)
+            candidates = set()
+            for signature in group:
+                candidates.update(transition_vectors(signature))
+            coverage = [sum(1 for candidate in vector
+                            if covered_by(signature, candidate))
+                        for signature in group]
+            load = [sum(1 for index in packing
+                        if covered_by(group[index], candidate))
+                    for candidate in sorted(candidates)]
+            lower = Fraction(min(coverage), cover)
+            upper = Fraction(max(load), cover)
+            level_gap += upper - lower
+            if lower != upper:
+                all_zero_gap = False
+            if lower != Fraction(1, cover) or upper != Fraction(1, cover):
+                all_integral = False
+                level_integral = False
+            groups += 1
+            if cover > 1:
+                nontrivial += 1
+            max_k = max(max_k, cover)
+            level_max_k = max(level_max_k, cover)
+            histogram[cover] = histogram.get(cover, 0) + 1
+            if witness is None or cover > witness["k"]:
+                witness = {
+                    "restantes": int(key[0]),
+                    "valor": fraction_text(key[1]),
+                    "clases": int(len(group)),
+                    "k": int(cover),
+                    "cover": [list(candidate) for candidate in vector],
+                    "packing": [int(index) for index in packing],
+                    "cobertura_minima": int(min(coverage)),
+                    "carga_maxima": int(max(load)),
+                    "cota_inferior": fraction_text(lower),
+                    "cota_superior": fraction_text(upper),
+                }
+        total_groups += groups
+        total_nontrivial += nontrivial
+        rows.append({
+            "citas": int(level["size"]),
+            "grupos": int(groups),
+            "no_triviales": int(nontrivial),
+            "maximo_k": int(level_max_k),
+            "brecha": fraction_text(level_gap),
+            "estrategias_integrales": bool(level_integral),
+            "histograma": dict((str(k), int(count))
+                               for k, count in sorted(histogram.items())),
+            "testigo": witness if witness is not None else {},
+        })
+    invariants = {
+        "grupos": int(total_groups),
+        "no_triviales": int(total_nontrivial),
+        "maximo_k": int(max_k),
+        "brecha_cero": bool(all_zero_gap),
+        "estrategias_integrales": bool(all_integral),
+    }
+    return rows, invariants
+
+
+def symmetry_payload(catalogue, stations, capacity, step, tau, mode):
+    trips, bounds = family_trips(catalogue, capacity, tau)
+    candidates, denominators = family_candidates(trips, bounds)
+    levels = symmetry_levels(catalogue, stations, capacity, step, tau, mode)
+    conflict, conflict_invariants = conflict_rows(levels)
+    chain, chain_invariants = quotient_rows(levels)
+    core = compression_core(catalogue, stations, capacity, step, tau, mode)
+    symmetry, symmetry_invariants = symmetry_rows(core, candidates)
+    saddle, saddle_invariants = saddle_rows(levels)
+    return {
+        "politica": MINIMAX_POLICY,
+        "catalogo": [int(duration) for duration in catalogue],
+        "perfil": [list(station) for station in stations],
+        "ventana": int(capacity),
+        "paso": int(step),
+        "transicion": int(tau),
+        "modo_ventanas": mode,
+        "familia": {
+            "citas": [[int(duration), int(a), int(b)]
+                      for duration, a, b in trips],
+            "cotas": [int(bound) for bound in bounds],
+            "definicion": FAMILY_DEFINITION,
+        },
+        "geometria_conflicto": {
+            "definicion": CONFLICT_DEFINITION,
+            "filas": conflict,
+            "invariantes": conflict_invariants,
+        },
+        "cadena_cocientes": {
+            "definicion": QUOTIENTS_DEFINITION,
+            "filas": chain,
+            "invariantes": chain_invariants,
+        },
+        "simetria_s3": {
+            "definicion": SYMMETRY_DEFINITION,
+            "orbitas": symmetry,
+            "invariantes": symmetry_invariants,
+        },
+        "punto_silla": {
+            "definicion": SADDLE_DEFINITION,
+            "filas": saddle,
+            "invariantes": saddle_invariants,
+        },
+        "hash_scope": HASH_SCOPE,
+    }
+
+
+def symmetry_certificate_check(cert):
+    catalogue, stations, capacity, step, tau, mode = header(cert)
+    packed = dict(cert)
+    announced = packed.pop("sha256", None)
+    if not isinstance(announced, str) or len(announced) != 64:
+        raise ValueError("el certificado no lleva un sha256")
+    digest = sha256(canon(packed).encode("utf-8")).hexdigest()
+    if announced != digest:
+        raise ValueError("el sha256 no cubre el contenido")
+    expected = symmetry_payload(catalogue, stations, capacity, step, tau,
+                                mode)
+    if canon(packed) != canon(expected):
+        raise ValueError("la simetria S3 y el punto silla no se reconstruyen "
+                         "campo a campo")
+    return 0
+
+
+def main(argv):
+    if len(argv) != 2:
+        print("uso: verificar_simetria_s3_minimax_autonomo.py "
+              "CERTIFICADO_SIMETRIA_S3_Y_MINIMAX_MIXTO.json")
+        return 2
+    try:
+        with open(argv[1], "r", encoding="utf-8") as handle:
+            cert = json.load(handle)
+        symmetry_certificate_check(cert)
     except Exception as exc:
         print("rechazado: " + str(exc), file=sys.stderr)
         return 1

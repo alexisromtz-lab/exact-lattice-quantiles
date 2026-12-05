@@ -62,8 +62,8 @@ from .minimax import (H_ELQ_8_FLOOR, H_ELQ_9_WITNESS_WINDOW,
                       ladder_certificate, migration_cost_curve,
                       migration_floor, minimax_census,
                       optimal_causal_ladder, phase_certificate,
-                      reticulo_certificate, suficiencia_voi_certificate,
-                      wait_floor)
+                      reticulo_certificate, simetria_s3_minimax_certificate,
+                      suficiencia_voi_certificate, wait_floor)
 from .lattice import (TABLE_BUDGET, MaskTableTooLarge, carriers, cell_widths,
                       grids, mask_table, median_oracle_census, period_of,
                       universe)
@@ -2024,6 +2024,54 @@ def _self_test() -> int:
            aut.disjunction_invariants["violaciones"],
            aut.disjunction_invariants["suma_irreducible"]),
           (211, 8, 8, True, 0, "32/51"))
+    sym = simetria_s3_minimax_certificate()
+    check("the exact cover equals the maximum packing in every conflict "
+          "group: 20/64/145 groups, 12/39/103 nontrivial, worst cover 3/7/18",
+          [(row.groups, row.nontrivial, row.max_group, row.max_vectors,
+            row.cover_equal_packing, row.matching) for row in sym.conflict],
+          [(20, 12, 3, 8, True, True), (64, 39, 7, 8, True, True),
+           (145, 103, 18, 26, True, True)])
+    check("the six-stage quotient chain is strict: 126>100>84>68>66>48, "
+          "603>379>263>221>220>132 and 2396>991>737>631>628>297",
+          [(row.canonica, row.bisimulacion, row.suficiencia, row.min_global,
+            row.memless, row.valor, row.strict) for row in sym.chain],
+          [(126, 100, 84, 68, 66, 48, True),
+           (603, 379, 263, 221, 220, 132, True),
+           (2396, 991, 737, 631, 628, 297, True)])
+    check("optimal transitions are well defined on the first four quotients "
+          "and fail on memless (4/2/7) and valor (31/103/271)",
+          [(row.conflictos_canonica, row.conflictos_bisimulacion,
+            row.conflictos_suficiencia, row.conflictos_min_global,
+            row.conflictos_memless, row.conflictos_valor)
+           for row in sym.chain],
+          [(0, 0, 0, 0, 4, 31), (0, 0, 0, 0, 2, 103),
+           (0, 0, 0, 0, 7, 271)])
+    check("S3 yields 20 orbits 4/12/4 with value defect 12 at zero, 0 at one "
+          "and at the critical threshold, integrated 2293 over 4 sensitive "
+          "orbits",
+          (sym.symmetry_invariants["orbitas"],
+           sym.symmetry_invariants["tamanos"],
+           sym.symmetry_invariants["defecto_cero"],
+           sym.symmetry_invariants["defecto_uno"],
+           sym.symmetry_invariants["defecto_critico"],
+           sym.symmetry_invariants["defecto_integrado"],
+           sym.symmetry_invariants["sensibles"]),
+          (20, {"1": 4, "3": 12, "6": 4}, "12/1", "0/1", "0/1", 2293, 4))
+    check("survival is S3-invariant on all 211 lambdas while value breaks on "
+          "159 lambdas and 644 points",
+          (sym.symmetry_invariants["lambdas_violacion_sobrevivencia"],
+           sym.symmetry_invariants["violaciones_sobrevivencia"],
+           sym.symmetry_invariants["lambdas_violacion_valor"],
+           sym.symmetry_invariants["violaciones_valor"],
+           sym.symmetry_invariants["total_lambdas"]),
+          (0, 0, 159, 644, 211))
+    check("the mixed saddle of the covering game has gap zero and integral "
+          "strategies with value 1/k in 20/64/145 groups",
+          [(row.groups, row.nontrivial, row.max_k, row.gap,
+            row.integral) for row in sym.saddle],
+          [(20, 12, 3, Fraction(0, 1), True),
+           (64, 39, 7, Fraction(0, 1), True),
+           (145, 103, 18, Fraction(0, 1), True)])
     return RC_OK if ok else RC_ABOVE_CEILING
 
 
@@ -2392,7 +2440,8 @@ def _print_hetero_receipt(data: dict[str, object], name: str | None,
                          sufficiency: bool = False,
                          compression: bool = False,
                          spectrum: bool = False,
-                         transicion01: bool = False) -> int:
+                         transicion01: bool = False,
+                         simetria_s3: bool = False) -> int:
     """The heterogeneous receipt from a JSON case, or its three-file package."""
     case = case_from_data(data)
     label = name if name is not None else case["rotulo"]
@@ -2445,6 +2494,9 @@ def _print_hetero_receipt(data: dict[str, object], name: str | None,
         if transicion01:
             raise ValueError("--certificado-automata-transicion01 needs "
                              "--paquete-diagnostico")
+        if simetria_s3:
+            raise ValueError("--certificado-simetria-s3-minimax needs "
+                             "--paquete-diagnostico")
         print(hetero_receipt_text(case["catalogo"], case["transicion"],
                                   case["catalogos"], case["ventana"], bookings,
                                   label, cancelled, case["cancelacion_en"]))
@@ -2454,7 +2506,8 @@ def _print_hetero_receipt(data: dict[str, object], name: str | None,
                          "--salida-dir")
     certificate = (certificate or orbit or window_certificate or bisimulation
                    or dual_minimax or ladder or phase_causal or reticle
-                   or sufficiency or compression or spectrum or transicion01)
+                   or sufficiency or compression or spectrum or transicion01
+                   or simetria_s3)
     files = hetero_package(case["catalogo"], case["transicion"],
                            case["catalogos"], case["ventana"], bookings, label,
                            cancelled, case["cancelacion_en"],
@@ -2469,7 +2522,8 @@ def _print_hetero_receipt(data: dict[str, object], name: str | None,
                            sufficiency=sufficiency,
                            compression=compression,
                            spectrum=spectrum,
-                           transicion01=transicion01)
+                           transicion01=transicion01,
+                           simetria_s3=simetria_s3)
     for path in write_hetero_package(output_dir, files):
         print(path)
     return RC_OK
@@ -3415,6 +3469,15 @@ def build_parser() -> argparse.ArgumentParser:
              " disjunction of full and adjusted optima, with one standalone"
              " verifier; implies --certificado-bellman")
     p_demand_receipt.add_argument(
+        "--certificado-simetria-s3-minimax", action="store_true",
+        help="with --paquete-diagnostico and a migration policy, add the"
+             " H_ELQ_25 exact conflict geometry (cover = packing), the"
+             " six-stage quotient chain canonica > bisimulacion > suficiencia"
+             " > min-global > memless > valor, the S3 orbit defect on the"
+             " 211 x 64 survival atlas and the constructive mixed saddle of"
+             " the covering game, with one standalone verifier; implies"
+             " --certificado-bellman")
+    p_demand_receipt.add_argument(
         "--certificado-espectro-escenarios", action="store_true",
         help="with --paquete-diagnostico and a migration policy, add the"
              " H_ELQ_23 coarsest global control quotient phi_min-global and"
@@ -3937,7 +4000,8 @@ def main(argv: list[str] | None = None) -> int:
                                              args.certificado_suficiencia_voi,
                                              args.certificado_compresion_tiebreak,
                                              args.certificado_espectro_escenarios,
-                                             args.certificado_automata_transicion01)
+                                             args.certificado_automata_transicion01,
+                                             args.certificado_simetria_s3_minimax)
             if args.certificado_bellman_orbita:
                 raise ValueError("--certificado-bellman-orbita needs "
                                  "--desde-json and --paquete-diagnostico")
@@ -3970,6 +4034,9 @@ def main(argv: list[str] | None = None) -> int:
                                  "--desde-json and --paquete-diagnostico")
             if args.certificado_automata_transicion01:
                 raise ValueError("--certificado-automata-transicion01 needs "
+                                 "--desde-json and --paquete-diagnostico")
+            if args.certificado_simetria_s3_minimax:
+                raise ValueError("--certificado-simetria-s3-minimax needs "
                                  "--desde-json and --paquete-diagnostico")
             if (args.durations is None or args.window is None
                     or args.demanda is None):

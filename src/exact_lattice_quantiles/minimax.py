@@ -9858,3 +9858,754 @@ def verify_automata_transicion_certificate(certificate: dict, catalogue,
     if payload != expected:
         raise ValueError("the certificate does not match the rebuilt model")
     return 0
+
+# ---------------------------------------------------------------------------
+# H_ELQ_25: the conflict geometry, the exact quotient chain and the mixed
+# saddle of the covering game under the S3 symmetry of the family positions.
+# ---------------------------------------------------------------------------
+
+H_ELQ_25_CONFLICT = (
+    "para cada grupo no terminal de clases de phi_min-global, la cubierta "
+    "exacta por vectores de transicion y el empaquetamiento maximo de clases "
+    "incompatibles tienen el mismo tamano k; la coloracion del cover da "
+    "chi <= k y la clique incompatible da omega >= k, luego chi = omega = k y "
+    "cada vector del cover cubre exactamente una clase del packing")
+H_ELQ_25_QUOTIENTS = (
+    "cadena canonica -> bisimulacion -> suficiencia -> min_global -> memless "
+    "-> valor: cada etapa refina estrictamente a la siguiente; en las cuatro "
+    "primeras el conjunto de clases hijas optimas por (clase, duracion) esta "
+    "bien definido, mientras que memless y valor son cocientes no "
+    "deterministas y dejan de estarlo")
+H_ELQ_25_SYMMETRY = (
+    "S3 actua permutando las tres posiciones de la familia; cada orbita es un "
+    "multiconjunto de duraciones. La supervivencia (Omega_sigma(lambda)>0) es "
+    "invariante en toda la rejilla, pero el valor no lo es en lambda=0: el "
+    "defecto de volumen suma sobre orbitas max-min, es positivo en cero, nulo "
+    "en uno y en el umbral critico, e integrado sobre la rejilla completa")
+H_ELQ_25_SADDLE = (
+    "juego de cubrimiento A[clase][vector]=1 si el vector cubre la clase. La "
+    "estrategia uniforme sobre un cover minimo de tamano k garantiza "
+    "cobertura >= 1/k (cota inferior); la uniforme sobre un packing maximo de "
+    "clases incompatibles garantiza carga <= 1/k (cota superior). Con "
+    "cover = packing = k ambas cotas coinciden, el valor es 1/k y la brecha "
+    "es cero, con estrategias integrales y sin programacion lineal")
+
+
+def _maximum_packing_set(signatures) -> tuple[int, ...]:
+    """A maximum set of pairwise incompatible class indices."""
+    count = len(signatures)
+    vectors = [set(_transition_vectors(signature))
+               for signature in signatures]
+    common = [[False] * count for _ in range(count)]
+    for left in range(count):
+        for right in range(left + 1, count):
+            shared = bool(vectors[left] & vectors[right])
+            common[left][right] = shared
+            common[right][left] = shared
+    best: list[int] = []
+
+    def walk(chosen: list, start: int) -> None:
+        nonlocal best
+        if len(chosen) + (count - start) <= len(best):
+            return
+        if start == count:
+            if len(chosen) > len(best):
+                best = list(chosen)
+            return
+        for index in range(start, count):
+            if all(not common[index][other] for other in chosen):
+                walk(chosen + [index], index + 1)
+
+    walk([], 0)
+    return tuple(best)
+
+
+def _symmetry_level(known, transition: int, profile, window: int, step: int,
+                    window_mode: str, size: int) -> dict:
+    """One 3/4/5 level with its six quotients and its minimum groups."""
+    windows = H_ELQ_16_CAUSAL_WINDOWS[:size]
+    bookings = tuple((known[0], a, b) for a, b in windows)
+    order = tuple(range(size))
+    game = _BoundedGame(known, transition, profile, window, step,
+                        window_mode, bookings, order)
+    states = sorted(game.closure(), key=lambda state: (state[0], state))
+    partition = _suficiencia_partition(game)
+    value = partition.value
+    ids, signatures = _minimum_partition(game, states, value)
+    # phi_canonica: the automorphism quotient, independent of the windows.
+    canon_keys = sorted({canonical_state(state, profile) for state in states},
+                        key=repr)
+    canon_label = {key: index for index, key in enumerate(canon_keys)}
+    canon = {state: canon_label[canonical_state(state, profile)]
+             for state in states}
+    # phi_bisimulacion: the bottom-up behavioural quotient of the bound game.
+    values = {state: game._dp(state) for state in states}
+    table = _bisimulation_partition(
+        known, profile, window, step, transition, window_mode, game.root,
+        game.value, values, game.placements, game.drop,
+        lambda duration: game.game.bounds[duration] >= 0, bookings, order)
+    bisim = dict(table.projection)
+    # phi_suf and phi_min-global were already built.
+    suf = dict(partition.ids)
+    # phi_memless: label each minimum class by the covering vector.
+    by_group: dict[tuple, list[int]] = {}
+    for class_id in sorted(signatures):
+        signature = signatures[class_id]
+        by_group.setdefault((signature[1], signature[2]),
+                            []).append(class_id)
+    block_of: dict[int, int] = {}
+    block_vector: dict[int, tuple] = {}
+    terminal_label: dict[tuple, int] = {}
+    for key in sorted(by_group, key=lambda item: (item[0], item[1])):
+        members = by_group[key]
+        terminal = key[0] == 0 or signatures[members[0]][0] == "t"
+        if terminal:
+            if key not in terminal_label:
+                terminal_label[key] = new_block_label(block_vector,
+                                                      terminal_label)
+            for class_id in members:
+                block_of[class_id] = terminal_label[key]
+            continue
+        group = [signatures[class_id] for class_id in members]
+        blocks, vector = _minimum_cover(group)
+        for class_id in members:
+            label = None
+            for candidate in vector:
+                if _covered_by(signatures[class_id], candidate):
+                    label = block_value_vector_label(block_vector,
+                                                     terminal_label, candidate)
+                    break
+            if label is None:
+                raise ValueError("a minimum class has no covering vector")
+            block_of[class_id] = label
+    memless = {state: block_of[ids[state]] for state in states}
+    # phi_valor: merge minimum classes with the same (remaining, value).
+    valor_keys = sorted({(signatures[class_id][1], signatures[class_id][2])
+                         for class_id in signatures},
+                        key=lambda item: (item[0], item[1]))
+    valor_label = {key: index for index, key in enumerate(valor_keys)}
+    valor = {state: valor_label[(signatures[ids[state]][1],
+                                 signatures[ids[state]][2])]
+             for state in states}
+    return {
+        "size": size,
+        "bookings": bookings,
+        "order": order,
+        "game": game,
+        "states": states,
+        "signatures": signatures,
+        "ids": ids,
+        "groups": by_group,
+        "partitions": {
+            "canonica": canon,
+            "bisimulacion": bisim,
+            "suficiencia": suf,
+            "min_global": dict(ids),
+            "memless": memless,
+            "valor": valor,
+        },
+    }
+
+
+def _symmetry_levels(known, transition: int, profile, window: int, step: int,
+                     window_mode: str) -> tuple[dict, ...]:
+    return tuple(_symmetry_level(known, transition, profile, window, step,
+                                 window_mode, size)
+                 for size in (3, 4, 5))
+
+
+def _optimal_conflicts(game, states, part: dict) -> int:
+    """How many (class, duration) keys carry more than one optimal child set."""
+    seen: dict[tuple, set] = {}
+    for state in states:
+        if state[0] == 0:
+            continue
+        for duration in game.catalogue:
+            if game.game.bounds[duration] < 0:
+                continue
+            children = game.placements(state, duration)
+            if children:
+                best = max(game._dp(child) for child in children)
+                chosen = frozenset(part[child] for child in children
+                                   if game._dp(child) == best)
+            else:
+                chosen = frozenset((part[game.drop(state, duration)],))
+            seen.setdefault((part[state], duration), set()).add(chosen)
+    return sum(1 for group in seen.values() if len(group) > 1)
+
+
+def _cover_matching(group, vector, packing) -> bool:
+    """Whether the cover and the packing are in exact bijection."""
+    hits: dict[int, int] = {}
+    for candidate in vector:
+        covered = [index for index in packing
+                   if _covered_by(group[index], candidate)]
+        if len(covered) != 1:
+            return False
+        hits[covered[0]] = hits.get(covered[0], 0) + 1
+    return sorted(hits) == sorted(packing) and all(
+        count == 1 for count in hits.values())
+
+
+@dataclass(frozen=True)
+class ConflictRow:
+    """H_ELQ_25a: exact cover, maximum packing and chromatic identity."""
+
+    size: int
+    groups: int
+    nontrivial: int
+    max_group: int
+    max_vectors: int
+    cover_equal_packing: bool
+    matching: bool
+    histogram: tuple[tuple[int, int], ...]
+    witness: dict
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "citas": int(self.size),
+            "grupos": int(self.groups),
+            "no_triviales": int(self.nontrivial),
+            "maximo_grupo": int(self.max_group),
+            "maximo_vectores": int(self.max_vectors),
+            "cubierta_igual_packing": bool(self.cover_equal_packing),
+            "emparejamiento": bool(self.matching),
+            "histograma": dict((str(cover), int(count))
+                               for cover, count in self.histogram),
+            "testigo": self.witness,
+        }
+
+
+@dataclass(frozen=True)
+class QuotientChainRow:
+    """H_ELQ_25b: the six-stage exact quotient chain and its transitions."""
+
+    size: int
+    canonica: int
+    bisimulacion: int
+    suficiencia: int
+    min_global: int
+    memless: int
+    valor: int
+    refina_can_bis: bool
+    refina_bis_suf: bool
+    refina_suf_min: bool
+    refina_min_memless: bool
+    refina_memless_valor: bool
+    conflictos_canonica: int
+    conflictos_bisimulacion: int
+    conflictos_suficiencia: int
+    conflictos_min_global: int
+    conflictos_memless: int
+    conflictos_valor: int
+
+    @property
+    def strict(self) -> bool:
+        return (self.canonica > self.bisimulacion > self.suficiencia
+                > self.min_global > self.memless > self.valor)
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "citas": int(self.size),
+            "clases": {
+                "canonica": int(self.canonica),
+                "bisimulacion": int(self.bisimulacion),
+                "suficiencia": int(self.suficiencia),
+                "min_global": int(self.min_global),
+                "memless": int(self.memless),
+                "valor": int(self.valor),
+            },
+            "refina": {
+                "canonica_refina_bisimulacion": bool(self.refina_can_bis),
+                "bisimulacion_refina_suficiencia": bool(self.refina_bis_suf),
+                "suficiencia_refina_min_global": bool(self.refina_suf_min),
+                "min_global_refina_memless": bool(self.refina_min_memless),
+                "memless_refina_valor": bool(self.refina_memless_valor),
+            },
+            "estricta": bool(self.strict),
+            "conflictos_optimos": {
+                "canonica": int(self.conflictos_canonica),
+                "bisimulacion": int(self.conflictos_bisimulacion),
+                "suficiencia": int(self.conflictos_suficiencia),
+                "min_global": int(self.conflictos_min_global),
+                "memless": int(self.conflictos_memless),
+                "valor": int(self.conflictos_valor),
+            },
+            "transiciones_bien_definidas": {
+                "canonica": self.conflictos_canonica == 0,
+                "bisimulacion": self.conflictos_bisimulacion == 0,
+                "suficiencia": self.conflictos_suficiencia == 0,
+                "min_global": self.conflictos_min_global == 0,
+                "memless": self.conflictos_memless == 0,
+                "valor": self.conflictos_valor == 0,
+            },
+        }
+
+
+@dataclass(frozen=True)
+class SymmetryOrbitRow:
+    """H_ELQ_25c: one S3 orbit and its value/survival defect."""
+
+    orbit: tuple[int, ...]
+    size: int
+    defecto_cero: Fraction
+    defecto_uno: Fraction
+    defecto_critico: Fraction
+    defecto_integrado: int
+    sensible: bool
+    censo: str
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "orbita": [int(duration) for duration in self.orbit],
+            "tamano": int(self.size),
+            "defecto_cero": _json_fraction(self.defecto_cero),
+            "defecto_uno": _json_fraction(self.defecto_uno),
+            "defecto_critico": _json_fraction(self.defecto_critico),
+            "defecto_integrado": int(self.defecto_integrado),
+            "sensible": bool(self.sensible),
+            "censo": self.censo,
+        }
+
+
+@dataclass(frozen=True)
+class SaddleRow:
+    """H_ELQ_25d: the constructive mixed saddle of the covering game."""
+
+    size: int
+    groups: int
+    nontrivial: int
+    max_k: int
+    gap: Fraction
+    integral: bool
+    histogram: tuple[tuple[int, int], ...]
+    witness: dict
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "citas": int(self.size),
+            "grupos": int(self.groups),
+            "no_triviales": int(self.nontrivial),
+            "maximo_k": int(self.max_k),
+            "brecha": _json_fraction(self.gap),
+            "estrategias_integrales": bool(self.integral),
+            "histograma": dict((str(k), int(count))
+                               for k, count in self.histogram),
+            "testigo": self.witness,
+        }
+
+
+def _conflict_rows(levels) -> tuple[tuple[ConflictRow, ...], dict]:
+    rows = []
+    total_groups = 0
+    total_nontrivial = 0
+    max_cover = 0
+    all_equal = True
+    all_matching = True
+    for level in levels:
+        signatures = level["signatures"]
+        by_group = level["groups"]
+        groups = 0
+        nontrivial = 0
+        max_group = 0
+        max_vectors = 0
+        level_equal = True
+        level_matching = True
+        histogram: dict[int, int] = {}
+        witness = None
+        for key in sorted(by_group, key=lambda item: (item[0], item[1])):
+            members = by_group[key]
+            if key[0] == 0 or signatures[members[0]][0] == "t":
+                continue
+            group = [signatures[class_id] for class_id in members]
+            cover, vector = _minimum_cover(group)
+            packing = _maximum_packing_set(group)
+            vectors = set()
+            for signature in group:
+                vectors.update(_transition_vectors(signature))
+            matching = _cover_matching(group, vector, packing)
+            if not matching:
+                level_matching = False
+            if cover != len(packing):
+                level_equal = False
+            groups += 1
+            if cover > 1:
+                nontrivial += 1
+            max_group = max(max_group, len(group))
+            max_vectors = max(max_vectors, len(vectors))
+            max_cover = max(max_cover, cover)
+            if cover != len(packing):
+                all_equal = False
+            if not matching:
+                all_matching = False
+            histogram[cover] = histogram.get(cover, 0) + 1
+            if witness is None or cover > witness["cubierta"]:
+                witness = {
+                    "restantes": int(key[0]),
+                    "valor": _json_fraction(key[1]),
+                    "clases": int(len(group)),
+                    "cubierta": int(cover),
+                    "packing": int(len(packing)),
+                    "vectores": [list(candidate) for candidate in vector],
+                    "packing_clases": [int(index) for index in packing],
+                }
+        total_groups += groups
+        total_nontrivial += nontrivial
+        rows.append(ConflictRow(
+            level["size"], groups, nontrivial, max_group, max_vectors,
+            level_equal, level_matching, tuple(sorted(histogram.items())),
+            witness if witness is not None else {}))
+    invariants = {
+        "grupos": int(total_groups),
+        "no_triviales": int(total_nontrivial),
+        "maximo_cubierta": int(max_cover),
+        "cubierta_igual_packing": bool(all_equal),
+        "emparejamiento": bool(all_matching),
+    }
+    return tuple(rows), invariants
+
+
+def _quotient_chain_rows(levels) -> tuple[tuple[QuotientChainRow, ...], dict]:
+    rows = []
+    all_refine = True
+    all_strict = True
+    well_defined = 0
+    ill_defined = 0
+    for level in levels:
+        partitions = level["partitions"]
+        counts = {name: len(set(part.values()))
+                  for name, part in partitions.items()}
+        order = ["canonica", "bisimulacion", "suficiencia", "min_global",
+                 "memless", "valor"]
+        refines = []
+        for fine, coarse in zip(order, order[1:]):
+            mapping: dict[int, set] = {}
+            for state, label in partitions[fine].items():
+                mapping.setdefault(label, set()).add(partitions[coarse][state])
+            refines.append(all(len(values) == 1
+                               for values in mapping.values()))
+        conflicts = {name: _optimal_conflicts(level["game"], level["states"],
+                                              partitions[name])
+                     for name in order}
+        if not all(refines):
+            all_refine = False
+        strict = all(counts[left] > counts[right]
+                     for left, right in zip(order, order[1:]))
+        if not strict:
+            all_strict = False
+        well_defined += sum(1 for name in order[:4] if conflicts[name] == 0)
+        ill_defined += sum(1 for name in order[4:] if conflicts[name] > 0)
+        rows.append(QuotientChainRow(
+            level["size"], counts["canonica"], counts["bisimulacion"],
+            counts["suficiencia"], counts["min_global"], counts["memless"],
+            counts["valor"], refines[0], refines[1], refines[2], refines[3],
+            refines[4], conflicts["canonica"], conflicts["bisimulacion"],
+            conflicts["suficiencia"], conflicts["min_global"],
+            conflicts["memless"], conflicts["valor"]))
+    invariants = {
+        "estricta": bool(all_strict),
+        "refinamientos": bool(all_refine),
+        "bien_definidas": int(well_defined),
+        "no_bien_definidas": int(ill_defined),
+    }
+    return tuple(rows), invariants
+
+
+def _symmetry_rows(comp) -> tuple[tuple[SymmetryOrbitRow, ...], dict]:
+    matrix = comp.matrix
+    sequences = comp.sequences
+    candidates = comp.candidates
+    index = {sequence: position for position, sequence in enumerate(sequences)}
+    orbits: dict[tuple, list[tuple]] = {}
+    for sequence in sequences:
+        orbits.setdefault(tuple(sorted(sequence)), []).append(sequence)
+    rows = []
+    sizes: dict[int, int] = {}
+    defect_zero = Fraction(0, 1)
+    defect_one = Fraction(0, 1)
+    defect_crit = Fraction(0, 1)
+    defect_integrated = 0
+    sensitive = 0
+    dead_zero = 0
+    dead_mid = 0
+    survivors = 0
+    value_lambdas = 0
+    survival_lambdas = 0
+    total_value = 0
+    total_survival = 0
+    for orbit in sorted(orbits):
+        members = orbits[orbit]
+        sizes[len(members)] = sizes.get(len(members), 0) + 1
+        zero = [matrix[0][index[member]] for member in members]
+        one = [matrix[-1][index[member]] for member in members]
+        critical = []
+        for member in members:
+            alive = [position for position in range(len(candidates))
+                     if matrix[position][index[member]] > 0]
+            critical.append(candidates[alive[-1]] if alive else None)
+        live = [value for value in critical if value is not None]
+        d_zero = Fraction(max(zero) - min(zero), 1)
+        d_one = Fraction(max(one) - min(one), 1)
+        d_crit = (Fraction(max(live) - min(live), 1)
+                  if len(live) > 1 else Fraction(0, 1))
+        d_int = 0
+        for position in range(len(candidates)):
+            column = [matrix[position][index[member]] for member in members]
+            d_int += max(column) - min(column)
+        defect_zero += d_zero
+        defect_one += d_one
+        defect_crit += d_crit
+        defect_integrated += d_int
+        is_sensitive = bool(d_zero or d_one or d_crit)
+        if is_sensitive:
+            sensitive += 1
+        if all(value == 0 for value in zero):
+            census = "muerta_cero"
+            dead_zero += len(members)
+        elif all(value == 0 for value in one):
+            census = "muerta_intermedia"
+            dead_mid += len(members)
+        else:
+            census = "sobreviviente"
+            survivors += len(members)
+        rows.append(SymmetryOrbitRow(
+            orbit, len(members), d_zero, d_one, d_crit, d_int,
+            is_sensitive, census))
+    for position in range(len(candidates)):
+        orbit_values = 0
+        orbit_survival = 0
+        for orbit in orbits:
+            members = orbits[orbit]
+            column = [matrix[position][index[member]] for member in members]
+            if max(column) != min(column):
+                orbit_values += 1
+            alive = [value > 0 for value in column]
+            if any(alive) and not all(alive):
+                orbit_survival += 1
+        if orbit_values:
+            value_lambdas += 1
+        if orbit_survival:
+            survival_lambdas += 1
+        total_value += orbit_values
+        total_survival += orbit_survival
+    invariants = {
+        "orbitas": int(len(orbits)),
+        "tamanos": dict((str(size), int(count))
+                        for size, count in sorted(sizes.items())),
+        "defecto_cero": _json_fraction(defect_zero),
+        "defecto_uno": _json_fraction(defect_one),
+        "defecto_critico": _json_fraction(defect_crit),
+        "defecto_integrado": int(defect_integrated),
+        "sensibles": int(sensitive),
+        "muertas_cero": int(dead_zero),
+        "muertas_intermedias": int(dead_mid),
+        "sobrevivientes": int(survivors),
+        "lambdas_violacion_valor": int(value_lambdas),
+        "violaciones_valor": int(total_value),
+        "lambdas_violacion_sobrevivencia": int(survival_lambdas),
+        "violaciones_sobrevivencia": int(total_survival),
+        "total_lambdas": int(len(candidates)),
+        "sobrevivencia_invariante": bool(survival_lambdas == 0),
+        "valor_invariante_en_cero": bool(defect_zero == 0),
+    }
+    return tuple(rows), invariants
+
+
+def _saddle_rows(levels) -> tuple[tuple[SaddleRow, ...], dict]:
+    rows = []
+    total_groups = 0
+    total_nontrivial = 0
+    max_k = 0
+    all_integral = True
+    all_zero_gap = True
+    for level in levels:
+        signatures = level["signatures"]
+        by_group = level["groups"]
+        groups = 0
+        nontrivial = 0
+        level_gap = Fraction(0, 1)
+        level_integral = True
+        level_max_k = 0
+        histogram: dict[int, int] = {}
+        witness = None
+        for key in sorted(by_group, key=lambda item: (item[0], item[1])):
+            members = by_group[key]
+            if key[0] == 0 or signatures[members[0]][0] == "t":
+                continue
+            group = [signatures[class_id] for class_id in members]
+            cover, vector = _minimum_cover(group)
+            packing = _maximum_packing_set(group)
+            candidates = set()
+            for signature in group:
+                candidates.update(_transition_vectors(signature))
+            coverage = [sum(1 for candidate in vector
+                            if _covered_by(signature, candidate))
+                        for signature in group]
+            load = [sum(1 for index in packing
+                        if _covered_by(group[index], candidate))
+                    for candidate in sorted(candidates)]
+            lower = Fraction(min(coverage), cover)
+            upper = Fraction(max(load), cover)
+            level_gap += upper - lower
+            if lower != upper:
+                all_zero_gap = False
+            if lower != Fraction(1, cover) or upper != Fraction(1, cover):
+                all_integral = False
+                level_integral = False
+            groups += 1
+            if cover > 1:
+                nontrivial += 1
+            max_k = max(max_k, cover)
+            level_max_k = max(level_max_k, cover)
+            histogram[cover] = histogram.get(cover, 0) + 1
+            if witness is None or cover > witness["k"]:
+                witness = {
+                    "restantes": int(key[0]),
+                    "valor": _json_fraction(key[1]),
+                    "clases": int(len(group)),
+                    "k": int(cover),
+                    "cover": [list(candidate) for candidate in vector],
+                    "packing": [int(index) for index in packing],
+                    "cobertura_minima": int(min(coverage)),
+                    "carga_maxima": int(max(load)),
+                    "cota_inferior": _json_fraction(lower),
+                    "cota_superior": _json_fraction(upper),
+                }
+        total_groups += groups
+        total_nontrivial += nontrivial
+        rows.append(SaddleRow(
+            level["size"], groups, nontrivial, level_max_k, level_gap,
+            level_integral, tuple(sorted(histogram.items())),
+            witness if witness is not None else {}))
+    invariants = {
+        "grupos": int(total_groups),
+        "no_triviales": int(total_nontrivial),
+        "maximo_k": int(max_k),
+        "brecha_cero": bool(all_zero_gap),
+        "estrategias_integrales": bool(all_integral),
+    }
+    return tuple(rows), invariants
+
+
+@dataclass(frozen=True)
+class SimetriaS3MinimaxCertificate:
+    """H_ELQ_25: conflict geometry, quotient chain and the mixed saddle."""
+
+    catalogue: tuple[int, ...]
+    profile: tuple[tuple[int, ...], ...]
+    window: int
+    step: int
+    transition: int
+    window_mode: str
+    trips: tuple[tuple[int, int, int], ...]
+    bounds: tuple[int, ...]
+    denominators: tuple[int, ...]
+    candidates: tuple[Fraction, ...]
+    conflict: tuple[ConflictRow, ...]
+    conflict_invariants: dict
+    chain: tuple[QuotientChainRow, ...]
+    chain_invariants: dict
+    symmetry: tuple[SymmetryOrbitRow, ...]
+    symmetry_invariants: dict
+    saddle: tuple[SaddleRow, ...]
+    saddle_invariants: dict
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "politica": MINIMAX_POLICY,
+            "catalogo": [int(duration) for duration in self.catalogue],
+            "perfil": [list(station) for station in self.profile],
+            "ventana": int(self.window),
+            "paso": int(self.step),
+            "transicion": int(self.transition),
+            "modo_ventanas": self.window_mode,
+            "familia": {
+                "citas": [[int(duration), int(a), int(b)]
+                          for duration, a, b in self.trips],
+                "cotas": [int(bound) for bound in self.bounds],
+                "definicion": H_ELQ_20_FAMILY,
+            },
+            "geometria_conflicto": {
+                "definicion": H_ELQ_25_CONFLICT,
+                "filas": [row.as_dict() for row in self.conflict],
+                "invariantes": dict(self.conflict_invariants),
+            },
+            "cadena_cocientes": {
+                "definicion": H_ELQ_25_QUOTIENTS,
+                "filas": [row.as_dict() for row in self.chain],
+                "invariantes": dict(self.chain_invariants),
+            },
+            "simetria_s3": {
+                "definicion": H_ELQ_25_SYMMETRY,
+                "orbitas": [row.as_dict() for row in self.symmetry],
+                "invariantes": dict(self.symmetry_invariants),
+            },
+            "punto_silla": {
+                "definicion": H_ELQ_25_SADDLE,
+                "filas": [row.as_dict() for row in self.saddle],
+                "invariantes": dict(self.saddle_invariants),
+            },
+            "hash_scope": "canonical JSON of this object without the sha256 "
+                          "field",
+        }
+
+
+def simetria_s3_minimax_certificate(catalogue=(30, 45, 60, 90),
+                                    transition: int = 10,
+                                    profile=((30, 45), (30, 60, 90)),
+                                    window: int = 180, step: int = 30,
+                                    window_mode: str = "holgada"
+                                    ) -> SimetriaS3MinimaxCertificate:
+    """Build the H_ELQ_25 conflict, quotient and saddle certificate."""
+    known, checked = _checked(catalogue, transition, (profile,))
+    return _simetria_s3_minimax_certificate(known, transition, checked[0],
+                                            window, step, window_mode)
+
+
+@lru_cache(maxsize=None)
+def _simetria_s3_minimax_certificate(known, transition: int, profile,
+                                     window: int, step: int, window_mode: str
+                                     ) -> SimetriaS3MinimaxCertificate:
+    known, checked = _checked(known, transition, (profile,))
+    if len(known) < 3:
+        raise ValueError("the symmetry certificate needs three durations")
+    _check_window(window)
+    _check_positive(step, "step")
+    if window_mode not in ("holgada", "ajustada"):
+        raise ValueError(f"unknown window mode {window_mode!r}")
+    if window_mode == "holgada" and step != 30:
+        raise ValueError("the slack window ignores the step; the symmetry "
+                         "certificate fixes it at 30")
+    trips, bounds = _family_trips(known, transition, window)
+    candidates, denominators = _family_candidates(trips, bounds)
+    comp = _compresion_tiebreak_certificate(known, transition, checked[0],
+                                            window, step, window_mode)
+    levels = _symmetry_levels(known, transition, checked[0], window, step,
+                              window_mode)
+    conflict, conflict_invariants = _conflict_rows(levels)
+    chain, chain_invariants = _quotient_chain_rows(levels)
+    symmetry, symmetry_invariants = _symmetry_rows(comp)
+    saddle, saddle_invariants = _saddle_rows(levels)
+    return SimetriaS3MinimaxCertificate(
+        known, checked[0], window, step, transition, window_mode, trips,
+        bounds, denominators, candidates, conflict, conflict_invariants,
+        chain, chain_invariants, symmetry, symmetry_invariants, saddle,
+        saddle_invariants)
+
+
+def verify_simetria_s3_minimax_certificate(certificate: dict, catalogue,
+                                           transition: int, profile,
+                                           window: int, step: int,
+                                           window_mode: str) -> int:
+    """Rebuild H_ELQ_25 and require the declared object field by field."""
+    if not isinstance(certificate, dict):
+        raise ValueError("the certificate is not an object")
+    payload = dict(certificate)
+    payload.pop("sha256", None)
+    if payload.get("politica") != MINIMAX_POLICY:
+        raise ValueError("the certificate is not a minimax certificate")
+    expected = simetria_s3_minimax_certificate(
+        catalogue, transition, profile, window, step, window_mode).as_dict()
+    if payload != expected:
+        raise ValueError("the certificate does not match the rebuilt model")
+    return 0
