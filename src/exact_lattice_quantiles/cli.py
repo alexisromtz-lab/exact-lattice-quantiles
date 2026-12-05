@@ -58,7 +58,7 @@ from .minimax import (H_ELQ_8_FLOOR, H_ELQ_9_WITNESS_WINDOW,
                       MINIMAX_POLICY, dual_minimax_certificate,
                       ladder_certificate, migration_cost_curve,
                       migration_floor, minimax_census,
-                      optimal_causal_ladder, wait_floor)
+                      optimal_causal_ladder, phase_certificate, wait_floor)
 from .lattice import (TABLE_BUDGET, MaskTableTooLarge, carriers, cell_widths,
                       grids, mask_table, median_oracle_census, period_of,
                       universe)
@@ -1765,6 +1765,33 @@ def _self_test() -> int:
           (33, 54, 118,
            [("clases_bajan_sin_valor", 55, 54),
             ("clases_y_valor_caen", 79, 72)]))
+    phase = phase_certificate()
+    check("the phase diagram charges every fall to a critical integer",
+          (len(phase.drops),
+           [(item.bound, item.critical, item.root)
+            for drop in phase.drops for item in drop.thresholds],
+           [drop.sequence for drop in phase.drops]),
+          (3,
+           [("superior", 110, Fraction(3, 8)),
+            ("inferior", 9, Fraction(9, 20)),
+            ("superior", 79, Fraction(31, 70)),
+            ("superior", 76, Fraction(49, 75))],
+           [(30, 45, 45), (30, 60, 90), (60, 90, 90)]))
+    check("the causal regret is never negative and peaks at 23/210",
+          (len(phase.points), phase.positive_regrets, phase.violation_count,
+           phase.maximum_regret),
+          (211, 20, 0, Fraction(23, 210)))
+    check("the root policy changes once inside a value plateau",
+          (phase.policy_types, len(phase.policy_changes),
+           sum(1 for item in phase.policy_changes if item.in_plateau)),
+          (2, 2, 1))
+    check("the canonical projection keeps memory at zero and the coarse one "
+          "loses 79/357",
+          [(row.canonical_delta, row.witness_delta)
+           for row in phase.memory_rows],
+          [(Fraction(0, 1), Fraction(79, 357)),
+           (Fraction(0, 1), Fraction(79, 357)),
+           (Fraction(0, 1), Fraction(103, 672))])
     return RC_OK if ok else RC_ABOVE_CEILING
 
 
@@ -2127,7 +2154,8 @@ def _print_hetero_receipt(data: dict[str, object], name: str | None,
                          window_certificate: bool = False,
                          bisimulation: bool = False,
                          dual_minimax: bool = False,
-                         ladder: bool = False) -> int:
+                         ladder: bool = False,
+                         phase_causal: bool = False) -> int:
     """The heterogeneous receipt from a JSON case, or its three-file package."""
     case = case_from_data(data)
     label = name if name is not None else case["rotulo"]
@@ -2162,6 +2190,9 @@ def _print_hetero_receipt(data: dict[str, object], name: str | None,
         if ladder:
             raise ValueError("--certificado-escalera needs "
                              "--paquete-diagnostico")
+        if phase_causal:
+            raise ValueError("--certificado-fase-causal needs "
+                             "--paquete-diagnostico")
         print(hetero_receipt_text(case["catalogo"], case["transicion"],
                                   case["catalogos"], case["ventana"], bookings,
                                   label, cancelled, case["cancelacion_en"]))
@@ -2170,7 +2201,7 @@ def _print_hetero_receipt(data: dict[str, object], name: str | None,
         raise ValueError("--desde-json with --paquete-diagnostico needs "
                          "--salida-dir")
     certificate = (certificate or orbit or window_certificate or bisimulation
-                   or dual_minimax or ladder)
+                   or dual_minimax or ladder or phase_causal)
     files = hetero_package(case["catalogo"], case["transicion"],
                            case["catalogos"], case["ventana"], bookings, label,
                            cancelled, case["cancelacion_en"],
@@ -2179,7 +2210,8 @@ def _print_hetero_receipt(data: dict[str, object], name: str | None,
                            window_certificate=window_certificate,
                            bisimulation=bisimulation,
                            dual_minimax=dual_minimax,
-                           ladder=ladder)
+                           ladder=ladder,
+                           phase_causal=phase_causal)
     for path in write_hetero_package(output_dir, files):
         print(path)
     return RC_OK
@@ -3086,6 +3118,14 @@ def build_parser() -> argparse.ArgumentParser:
              " witness, the telescoping identity and the non-monotone class"
              " profile, with one standalone verifier; implies"
              " --certificado-bellman")
+    p_demand_receipt.add_argument(
+        "--certificado-fase-causal", action="store_true",
+        help="with --paquete-diagnostico and a migration policy, add the"
+             " H_ELQ_19 causal phase diagram: the critical integer and exact"
+             " root of every fall, an adversarial sequence that attains it,"
+             " the causal regret, the policy changes inside a plateau and the"
+             " 3/4/5 memory split, with one standalone verifier; implies"
+             " --certificado-bellman")
 
     p_demand_verify = sub.add_parser(
         "demand-verify",
@@ -3594,7 +3634,8 @@ def main(argv: list[str] | None = None) -> int:
                                              args.certificado_bellman_ventana,
                                              args.certificado_bisimulacion,
                                              args.certificado_dual_minimax,
-                                             args.certificado_escalera)
+                                             args.certificado_escalera,
+                                             args.certificado_fase_causal)
             if args.certificado_bellman_orbita:
                 raise ValueError("--certificado-bellman-orbita needs "
                                  "--desde-json and --paquete-diagnostico")
@@ -3609,6 +3650,9 @@ def main(argv: list[str] | None = None) -> int:
                                  "--desde-json and --paquete-diagnostico")
             if args.certificado_escalera:
                 raise ValueError("--certificado-escalera needs "
+                                 "--desde-json and --paquete-diagnostico")
+            if args.certificado_fase_causal:
+                raise ValueError("--certificado-fase-causal needs "
                                  "--desde-json and --paquete-diagnostico")
             if (args.durations is None or args.window is None
                     or args.demanda is None):

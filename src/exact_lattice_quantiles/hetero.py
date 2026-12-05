@@ -3946,6 +3946,68 @@ def _ladder_sheet_lines(table) -> list[str]:
     ]
 
 
+def _phase_threshold_text(item) -> str:
+    """One critical integer of the phase fall, in the sheet's notation."""
+    return "p%d %s t=%d raiz %s" % (item.position, item.bound,
+                                    item.critical,
+                                    _fraction_text(item.root))
+
+
+def _phase_sheet_lines(table) -> list[str]:
+    """The H_ELQ_19 block of the sheet, from the certificate itself."""
+    falls = "; ".join(
+        "%s -> %s pierde %s; umbrales: %s; testigo (%s): %d/%d -> %d/%d" % (
+            _fraction_text(item.previous), _fraction_text(item.current),
+            _fraction_text(item.loss),
+            ", ".join(_phase_threshold_text(item2)
+                      for item2 in item.thresholds),
+            ",".join(str(duration) for duration in item.sequence),
+            item.previous_replay.served, item.previous_replay.offline,
+            item.current_replay.served, item.current_replay.offline)
+        for item in table.drops)
+    changes = "; ".join(
+        "%s -> %s (%s)" % (_fraction_text(item.previous),
+                           _fraction_text(item.current),
+                           "meseta" if item.in_plateau else "caida")
+        for item in table.policy_changes)
+    rows = "; ".join(
+        "%d: phi %s, testigo %s" % (
+            row.size, _fraction_text(row.canonical_delta),
+            _fraction_text(row.witness_delta))
+        for row in table.memory_rows)
+    witness = table.memory_witness
+    return [
+        "",
+        "## Fase causal (H_ELQ_19)",
+        "",
+        "- Familia: " + ", ".join(
+            "%d[%d,%d]" % (duration, a, b)
+            for duration, a, b in table.trips)
+        + "; cotas " + ", ".join(str(bound) for bound in table.bounds)
+        + "; denominadores " + ", ".join(
+            str(den) for den in table.denominators)
+        + "; " + str(len(table.candidates)) + " candidatos.",
+        "- Caidas: " + falls + "; suma de perdidas "
+        + _fraction_text(table.loss_sum) + ".",
+        "- Arrepentimiento causal: " + str(table.positive_regrets)
+        + " puntos con Delta > 0 de " + str(len(table.points))
+        + ", maximo " + _fraction_text(table.maximum_regret)
+        + ", " + str(table.violation_count) + " violaciones.",
+        "- Politica: " + str(table.policy_types) + " tipos, "
+        + str(len(table.policy_changes)) + " transiciones ("
+        + changes + "); "
+        + str(sum(1 for item in table.policy_changes if item.in_plateau))
+        + " dentro de meseta.",
+        "- Memoria: phi canonico estable en 3/4/5 (" + rows
+        + "); el testigo `" + witness.as_dict()["phi"] + "` separa "
+        + _fraction_text(witness.left_value) + " y "
+        + _fraction_text(witness.right_value) + " en la misma fibra, con "
+        + "Delta_memoria " + _fraction_text(witness.delta) + ".",
+        "- `python3 verificar_fase_causal_autonomo.py "
+        "CERTIFICADO_FASE_CAUSAL.json` → RC 0.",
+    ]
+
+
 def _seal(payload: dict[str, object]) -> str:
     """The canonical JSON of a certificate with its own sha256, plus newline."""
     sealed = dict(payload)
@@ -3965,7 +4027,8 @@ def hetero_package(catalogue: tuple[int, ...] | list[int], transition: int,
                    window_certificate: bool = False,
                    bisimulation: bool = False,
                    dual_minimax: bool = False,
-                   ladder: bool = False) -> dict[str, str]:
+                   ladder: bool = False,
+                   phase_causal: bool = False) -> dict[str, str]:
     """The deterministic artifacts of the heterogeneous diagnostic.
 
     The package carries the arrival simulation and the four-term loss cascade;
@@ -3986,6 +4049,11 @@ def hetero_package(catalogue: tuple[int, ...] | list[int], transition: int,
     adds the H_ELQ_18 static-comparative ladder of the H_ELQ_17c family: the
     nested-window monotonicity, the exact plateaus and falls with a witness
     per fall, the telescoping identity and the non-monotone class profile.
+    With ``phase_causal`` it adds the H_ELQ_19 causal phase diagram: the
+    critical integer and exact root behind every fall, an adversarial sequence
+    that attains it, the causal regret over the whole sweep, the policy
+    changes inside a value plateau and the exact memory split for 3/4/5
+    appointments, again with its own standalone verifier.
     """
     if orbit and not certificate:
         raise ValueError("the orbit certificate needs the Bellman certificate")
@@ -3996,6 +4064,9 @@ def hetero_package(catalogue: tuple[int, ...] | list[int], transition: int,
                          "certificate")
     if ladder and not certificate:
         raise ValueError("the ladder certificate needs the Bellman "
+                         "certificate")
+    if phase_causal and not certificate:
+        raise ValueError("the phase certificate needs the Bellman "
                          "certificate")
     if certificate and policy not in MIGRATION_POLICIES:
         raise ValueError("the Bellman certificate needs a migration policy")
@@ -4089,6 +4160,19 @@ def hetero_package(catalogue: tuple[int, ...] | list[int], transition: int,
         files["verificar_escalera_autonomo.py"] = _LADDER_VERIFIER_TEXT
         sheet = [files["HOJA_HETEROGENEA.md"].rstrip("\n")]
         sheet.extend(_ladder_sheet_lines(ladder_table))
+        files["HOJA_HETEROGENEA.md"] = "\n".join(sheet) + "\n"
+    if phase_causal:
+        from .minimax import phase_certificate
+
+        known = _durations(catalogue)
+        stations = station_catalogues(known, catalogues)
+        phase_table = phase_certificate(
+            known, transition, stations, window, 30, "holgada")
+        files["CERTIFICADO_FASE_CAUSAL.json"] = _seal(
+            phase_table.as_dict())
+        files["verificar_fase_causal_autonomo.py"] = _PHASE_VERIFIER_TEXT
+        sheet = [files["HOJA_HETEROGENEA.md"].rstrip("\n")]
+        sheet.extend(_phase_sheet_lines(phase_table))
         files["HOJA_HETEROGENEA.md"] = "\n".join(sheet) + "\n"
     return files
 
@@ -8323,6 +8407,818 @@ def main(argv):
         with open(argv[1], "r", encoding="utf-8") as handle:
             cert = json.load(handle)
         ladder_certificate_check(cert)
+    except Exception as exc:
+        print("rechazado: " + str(exc), file=sys.stderr)
+        return 1
+    print("aceptado")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
+'''
+
+
+_PHASE_VERIFIER_TEXT = r'''#!/usr/bin/env python3
+"""Verificador autonomo del diagrama de fases causales H_ELQ_19.
+
+Uso: python3 verificar_fase_causal_autonomo.py CERTIFICADO_FASE_CAUSAL.json
+Sale 0 si los umbrales criticos, las caidas con su secuencia adversaria, el
+barrido de 211 candidatos con V*, V^{pi*} y arrepentimiento, los cambios de
+politica dentro de meseta y la separacion de memoria 3/4/5 se reconstruyen
+exactamente, y si el sha256 coincide; 1 si no.  No importa el paquete:
+recalcula el modelo desde el encabezado.  La ventana holgada no usa el paso,
+asi que el certificado lo fija en 30 para que todos los campos declarados
+sean observables en la reconstruccion.
+"""
+import json
+import sys
+from fractions import Fraction
+from hashlib import sha256
+from itertools import combinations, permutations, product
+
+
+FAMILY_WINDOWS = ((10, 60), (20, 50), (0, 40))
+CAUSAL_WINDOWS = ((10, 60), (20, 50), (0, 40), (10, 60), (0, 40))
+
+
+def canon(value):
+    return json.dumps(value, sort_keys=True, separators=(",", ":"),
+                      ensure_ascii=True)
+
+
+def integer(raw, name):
+    if not isinstance(raw, int) or isinstance(raw, bool):
+        raise ValueError(name + " no es entero")
+    return raw
+
+
+def fraction_value(raw, name):
+    if not isinstance(raw, str) or raw.count("/") != 1:
+        raise ValueError(name + " no es n/d")
+    num, den = raw.split("/")
+    if (not num.lstrip("-").isdigit() or not den.isdigit()
+            or int(den) <= 0):
+        raise ValueError(name + " no es n/d con d > 0")
+    value = Fraction(int(num), int(den))
+    if "%d/%d" % (value.numerator, value.denominator) != raw:
+        raise ValueError(name + " no esta en terminos minimos")
+    return value
+
+
+def fraction_text(value):
+    return "%d/%d" % (value.numerator, value.denominator)
+
+
+def header(cert):
+    if not isinstance(cert, dict):
+        raise ValueError("el certificado no es un objeto")
+    if cert.get("politica") != "minimo_peor_caso":
+        raise ValueError("el certificado no es del juego minimax")
+    raw = cert.get("catalogo")
+    if not isinstance(raw, list) or not raw:
+        raise ValueError("el certificado no lleva catalogo")
+    catalogue = tuple(integer(value, "catalogo") for value in raw)
+    if sorted(set(catalogue)) != list(catalogue) or min(catalogue) <= 0:
+        raise ValueError("el catalogo no es entero, positivo y ordenado")
+    raw = cert.get("perfil")
+    if not isinstance(raw, list) or not raw:
+        raise ValueError("el certificado no lleva perfil")
+    stations = []
+    for station in raw:
+        if not isinstance(station, list) or not station:
+            raise ValueError("una estacion no lleva servicios")
+        offered = tuple(sorted(set(integer(value, "estacion")
+                                   for value in station)))
+        if list(offered) != station:
+            raise ValueError("los servicios de una estacion no son ordenados")
+        stations.append(offered)
+    stations = tuple(stations)
+    capacity = integer(cert.get("ventana"), "ventana")
+    step = integer(cert.get("paso"), "paso")
+    tau = integer(cert.get("transicion"), "transicion")
+    if capacity <= 0 or step <= 0 or tau < 0:
+        raise ValueError("la ventana, el paso y la transicion no son validos")
+    if cert.get("modo_ventanas") not in ("holgada", "ajustada"):
+        raise ValueError("modo de ventanas desconocido")
+    mode = cert.get("modo_ventanas")
+    if mode == "holgada" and step != 30:
+        raise ValueError("la ventana holgada no usa el paso: el certificado "
+                         "lo fija en 30")
+    for station in stations:
+        for duration in station:
+            if duration not in catalogue:
+                raise ValueError("una estacion ofrece fuera del catalogo")
+    return catalogue, stations, capacity, step, tau, mode
+
+
+def wait_starts(busy, a, b, cycle, capacity):
+    if b < a or b < 0:
+        return ()
+    seeds = {a, capacity - cycle}
+    cursor = 0
+    for left, right in busy:
+        seeds.add(cursor)
+        seeds.add(left - cycle)
+        cursor = right
+    seeds.add(cursor)
+    starts = set()
+    for seed in seeds:
+        for start in (seed, max(a, min(b, seed))):
+            if start < a or start > b or start + cycle > capacity:
+                continue
+            if all(start + cycle <= left or start >= right
+                   for left, right in busy):
+                starts.add(start)
+    return tuple(sorted(starts))
+
+
+def schedule(trips, stations, capacity, tau):
+    best = (0, 0)
+    count = len(trips)
+    cycles = [duration + tau for duration, _, _ in trips]
+    for size in range(1, count + 1):
+        for chosen in combinations(range(count), size):
+            for order in permutations(chosen):
+                for assignment in product(range(len(stations)), repeat=size):
+                    ends = [0] * len(stations)
+                    total = 0
+                    jobs = 0
+                    for index, station in zip(order, assignment):
+                        duration, a, b = trips[index]
+                        if duration not in stations[station]:
+                            break
+                        start = max(a, ends[station])
+                        if start > b or start + cycles[index] > capacity:
+                            break
+                        ends[station] = start + cycles[index]
+                        total += cycles[index]
+                        jobs += 1
+                    else:
+                        if (total, jobs) > best:
+                            best = (total, jobs)
+    return best
+
+
+class Model:
+    """One bounded game, replayed without importing the library."""
+
+    def __init__(self, catalogue, stations, capacity, tau, windows, step,
+                 mode):
+        self.catalogue = tuple(catalogue)
+        self.stations = tuple(tuple(station) for station in stations)
+        self.capacity = capacity
+        self.tau = tau
+        self.windows = tuple((int(a), int(b)) for a, b in windows)
+        self.size = len(self.windows)
+        self.step = step
+        self.mode = mode
+        slack = step if mode == "ajustada" else 0
+        self.bounds = dict((duration, capacity - duration - tau - slack)
+                           for duration in self.catalogue)
+        self.empty = tuple(() for _ in self.stations)
+        self.zero = (0,) * len(self.catalogue)
+        self.root = (self.size, self.empty, 0, self.zero)
+        self.offline_memo = {}
+        self.memo = {}
+        self.policy_memo = {}
+
+    def offline(self, counts):
+        if counts in self.offline_memo:
+            return self.offline_memo[counts]
+        demand = []
+        for duration, count in zip(self.catalogue, counts):
+            demand.extend([duration] * count)
+        if demand:
+            packed = schedule(
+                tuple((duration, 0, self.bounds[duration])
+                      for duration in demand),
+                self.stations, self.capacity, self.tau)[0]
+        else:
+            packed = 0
+        self.offline_memo[counts] = packed
+        return packed
+
+    def plays(self, state, duration):
+        remaining, busy, minutes, counts = state
+        position = self.size - remaining
+        if position < 0 or position >= self.size:
+            raise ValueError("un estado queda fuera del tamano anunciado")
+        a, b = self.windows[position]
+        bound = self.bounds[duration]
+        if bound < 0:
+            return ()
+        b = min(b, bound)
+        if b < a:
+            return ()
+        cycle = duration + self.tau
+        found = []
+        for station, offered in enumerate(self.stations):
+            if duration not in offered:
+                continue
+            for start in wait_starts(busy[station], a, b, cycle,
+                                     self.capacity):
+                spans = tuple(sorted(busy[station]
+                                     + ((start, start + cycle),)))
+                next_busy = busy[:station] + (spans,) + busy[station + 1:]
+                next_counts = list(counts)
+                next_counts[self.catalogue.index(duration)] += 1
+                found.append((remaining - 1, next_busy, minutes + cycle,
+                              tuple(next_counts)))
+        return tuple(found)
+
+    def dropped(self, state, duration):
+        remaining, busy, minutes, counts = state
+        next_counts = list(counts)
+        next_counts[self.catalogue.index(duration)] += 1
+        return (remaining - 1, busy, minutes, tuple(next_counts))
+
+    def terminal(self, state):
+        packed = self.offline(state[3])
+        return Fraction(state[2], packed) if packed else Fraction(1, 1)
+
+    def value(self, state):
+        if state in self.memo:
+            return self.memo[state]
+        if state[0] == 0:
+            result = self.terminal(state)
+        else:
+            worst = None
+            for duration in self.catalogue:
+                if self.bounds[duration] < 0:
+                    continue
+                kids = self.plays(state, duration)
+                if kids:
+                    current = max(self.value(kid) for kid in kids)
+                else:
+                    current = self.value(self.dropped(state, duration))
+                if worst is None or current < worst:
+                    worst = current
+            result = Fraction(1, 1) if worst is None else worst
+        self.memo[state] = result
+        return result
+
+    def closure(self):
+        seen = set()
+        stack = [self.root]
+        while stack:
+            state = stack.pop()
+            if state in seen:
+                continue
+            seen.add(state)
+            if state[0] == 0:
+                continue
+            for duration in self.catalogue:
+                if self.bounds[duration] < 0:
+                    continue
+                kids = self.plays(state, duration)
+                if kids:
+                    stack.extend(kids)
+                else:
+                    stack.append(self.dropped(state, duration))
+        return seen
+
+
+def state_key(state):
+    return (state[1], state[2], state[3])
+
+
+def canonical_state(state, profile):
+    remaining, busy, served, counts = state
+    if remaining == 0:
+        return (0, tuple(() for _ in profile), served, counts)
+    groups = {}
+    for index, offered in enumerate(profile):
+        groups.setdefault(tuple(offered), []).append(index)
+    canonical = list(busy)
+    for indices in groups.values():
+        if len(indices) > 1:
+            blocks = sorted(tuple(busy[index]) for index in indices)
+            for index, block in zip(indices, blocks):
+                canonical[index] = block
+    return (remaining, tuple(canonical), served, counts)
+
+
+def memory_phi(state):
+    return (int(state[0]), int(state[2]), tuple(state[3]))
+
+
+def family_trips(catalogue, capacity, tau):
+    durations = tuple(catalogue[:3])
+    trips = []
+    bounds = []
+    for duration, (a, b) in zip(durations, FAMILY_WINDOWS):
+        bound = capacity - duration - tau
+        if bound < 0:
+            raise ValueError("una cita de la familia no cabe en la ventana")
+        b = min(b, bound)
+        a = min(a, b)
+        trips.append((duration, a, b))
+        bounds.append(bound)
+    return tuple(trips), tuple(bounds)
+
+
+def family_windows(trips, bounds, lam):
+    return tuple((duration, (lam * a).__floor__(),
+                  ((1 - lam) * bounds[index] + lam * b).__floor__())
+                 for index, (duration, a, b) in enumerate(trips))
+
+
+def family_candidates(trips, bounds):
+    denominators = sorted(set(
+        [a for _, a, _ in trips if a > 0]
+        + [bounds[index] - b for index, (_, _, b) in enumerate(trips)
+           if bounds[index] - b > 0]))
+    points = {Fraction(0, 1)}
+    for denominator in denominators:
+        for numerator in range(1, denominator + 1):
+            points.add(Fraction(numerator, denominator))
+    return tuple(sorted(points)), tuple(denominators)
+
+
+def pair_windows(windows):
+    return tuple((a, b) for _, a, b in windows)
+
+
+def policy_value(model, full):
+    return policy_rec(model, full, model.root)
+
+
+def policy_rec(model, full, state):
+    if state in model.policy_memo:
+        return model.policy_memo[state]
+    if state[0] == 0:
+        result = model.terminal(state)
+    else:
+        worst = None
+        for duration in model.catalogue:
+            if model.bounds[duration] < 0:
+                continue
+            kids = model.plays(state, duration)
+            if kids:
+                child = max(kids, key=lambda kid: (full.value(kid),
+                                                   state_key(kid)))
+                current = policy_rec(model, full, child)
+            else:
+                current = policy_rec(model, full,
+                                     model.dropped(state, duration))
+            if worst is None or current < worst:
+                worst = current
+        result = Fraction(1, 1) if worst is None else worst
+    model.policy_memo[state] = result
+    return result
+
+
+def new_span(parent, child):
+    for station, (before, after) in enumerate(zip(parent[1], child[1])):
+        extra = [span for span in after if span not in before]
+        if extra:
+            if len(extra) != 1:
+                raise ValueError("una colocacion anade un solo tramo")
+            return station, extra[0][0]
+    raise ValueError("un hijo de una colocacion anade un tramo")
+
+
+def policy_type(model):
+    left, right = model.windows[0]
+    kind = []
+    for duration in model.catalogue:
+        bound = model.bounds[duration]
+        if bound < 0:
+            kind.append([int(duration), None, "fuera"])
+            continue
+        kids = model.plays(model.root, duration)
+        if not kids:
+            kind.append([int(duration), None, "descarta"])
+            continue
+        child = max(kids, key=lambda kid: (model.value(kid), state_key(kid)))
+        station, start = new_span(model.root, child)
+        effective = min(right, bound)
+        if start == left:
+            edge = "inicio"
+        elif start == effective:
+            edge = "fin"
+        else:
+            edge = "interior"
+        kind.append([int(duration), int(station), edge])
+    return kind
+
+
+def thresholds(previous_windows, current_windows, trips, bounds):
+    items = []
+    for position, (before, after) in enumerate(zip(previous_windows,
+                                                   current_windows)):
+        duration, low, high = trips[position]
+        bound = bounds[position]
+        if after[1] != before[1]:
+            if after[1] != before[1] + 1 or low == 0:
+                raise ValueError("una cota inferior no se mueve de a uno")
+            critical = after[1]
+            items.append({"posicion": int(position), "cota": "inferior",
+                          "entero": int(critical),
+                          "raiz": fraction_text(Fraction(critical, low))})
+        if after[2] != before[2]:
+            if after[2] != before[2] - 1 or bound == high:
+                raise ValueError("una cota superior no se mueve de a uno")
+            critical = before[2]
+            items.append({"posicion": int(position), "cota": "superior",
+                          "entero": int(critical),
+                          "raiz": fraction_text(Fraction(bound - critical,
+                                                         bound - high))})
+    if not items:
+        raise ValueError("una caida estricta mueve un entero critico")
+    return items
+
+
+def projection(model, phi):
+    states = sorted(model.closure(), key=lambda state: (state[0], state))
+    class_of = dict((state, phi(state)) for state in states)
+    true_value = dict((state, model.value(state)) for state in states)
+    members = {}
+    for state in states:
+        members.setdefault(class_of[state], []).append(state)
+    value_conflicts = 0
+    for key, group in members.items():
+        if len(set(true_value[state] for state in group)) > 1:
+            value_conflicts += 1
+    action_conflicts = 0
+    for key, group in members.items():
+        if key[0] == 0:
+            continue
+        for duration in model.catalogue:
+            if model.bounds[duration] < 0:
+                continue
+            seen = set()
+            for state in group:
+                kids = model.plays(state, duration)
+                if kids:
+                    seen.add(frozenset(class_of[kid] for kid in kids))
+                else:
+                    seen.add(frozenset((class_of[model.dropped(state,
+                                                               duration)],)))
+            if len(seen) > 1:
+                action_conflicts += 1
+    by_remaining = {}
+    for key in members:
+        by_remaining.setdefault(key[0], []).append(key)
+    values = {}
+    for remaining in sorted(by_remaining):
+        for key in sorted(by_remaining[remaining], key=lambda item: item):
+            group = members[key]
+            if remaining == 0:
+                values[key] = min(true_value[state] for state in group)
+                continue
+            worst = None
+            for duration in model.catalogue:
+                if model.bounds[duration] < 0:
+                    continue
+                floor = None
+                for state in group:
+                    kids = model.plays(state, duration)
+                    if kids:
+                        current = max(values[class_of[kid]] for kid in kids)
+                    else:
+                        current = values[class_of[model.dropped(state,
+                                                                duration)]]
+                    if floor is None or current < floor:
+                        floor = current
+                if worst is None or floor < worst:
+                    worst = floor
+            values[key] = Fraction(1, 1) if worst is None else worst
+    return (values[class_of[model.root]], len(members), len(states),
+            value_conflicts, action_conflicts)
+
+
+def memory_witness(model, phi):
+    states = sorted(model.closure(), key=lambda state: (state[0], state))
+    class_of = dict((state, phi(state)) for state in states)
+    true_value = dict((state, model.value(state)) for state in states)
+    members = {}
+    for state in states:
+        members.setdefault(class_of[state], []).append(state)
+    best = None
+    for key, group in members.items():
+        spread = (max(true_value[state] for state in group)
+                  - min(true_value[state] for state in group))
+        if spread <= 0:
+            continue
+        if best is None or spread > best[0] or (
+                spread == best[0] and key < best[1]):
+            best = (spread, key, group)
+    if best is None:
+        raise ValueError("la proyeccion basta no tiene conflicto de valor")
+    key, group = best[1], best[2]
+    left = max(group, key=lambda state: (true_value[state], state))
+    right = min(group, key=lambda state: (true_value[state], state))
+    return key, left, right, true_value[left], true_value[right]
+
+
+def state_json(state):
+    remaining, busy, served, counts = state
+    return [
+        int(remaining),
+        [[[int(start), int(end)] for start, end in spans] for spans in busy],
+        int(served),
+        [int(count) for count in counts],
+    ]
+
+
+def phase_check(catalogue, stations, capacity, step, tau, mode, block):
+    if not isinstance(block, dict):
+        raise ValueError("la fase causal no es un objeto")
+    family = block.get("familia")
+    if not isinstance(family, dict):
+        raise ValueError("la fase causal no lleva familia")
+    trips, bounds = family_trips(catalogue, capacity, tau)
+    declared = family.get("citas")
+    if not isinstance(declared, list):
+        raise ValueError("la familia no lleva citas")
+    expected_trips = [[int(duration), int(a), int(b)]
+                      for duration, a, b in trips]
+    if canon(declared) != canon(expected_trips):
+        raise ValueError("las citas de la familia no son las exactas")
+    if family.get("cotas") != [int(bound) for bound in bounds]:
+        raise ValueError("las cotas de la familia no son las fisicas")
+    if family.get("definicion") != (
+            "a_i(lambda)=floor(lambda*a_i); "
+            "b_i(lambda)=floor((1-lambda)*B_i+lambda*b_i), "
+            "lambda in Q cap [0,1]"):
+        raise ValueError("la definicion de la familia no es la exacta")
+    candidates, denominators = family_candidates(trips, bounds)
+    if block.get("denominadores") != [int(den) for den in denominators]:
+        raise ValueError("los denominadores de la familia no son exactos")
+    if integer(block.get("candidatos"), "candidatos") != len(candidates):
+        raise ValueError("el numero de candidatos no es exacto")
+    raw = block.get("barrido")
+    if not isinstance(raw, list) or len(raw) != len(candidates):
+        raise ValueError("el barrido no cubre los candidatos")
+    points = []
+    for lam, item in zip(candidates, raw):
+        if not isinstance(item, dict):
+            raise ValueError("un punto del barrido no es un objeto")
+        if fraction_value(item.get("lambda"), "lambda") != lam:
+            raise ValueError("un punto del barrido no es su lambda")
+        windows = family_windows(trips, bounds, lam)
+        model = Model(catalogue, stations, capacity, tau,
+                      pair_windows(windows), step, mode)
+        full = Model(catalogue, stations, capacity, tau,
+                     [(0, capacity)] * model.size, step, mode)
+        value = model.value(model.root)
+        policy = policy_value(model, full)
+        regret = value - policy
+        if fraction_value(item.get("valor"), "valor") != value:
+            raise ValueError("un valor del barrido no es exacto")
+        if fraction_value(item.get("valor_politica"),
+                          "valor_politica") != policy:
+            raise ValueError("un valor de politica no es exacto")
+        if fraction_value(item.get("arrepentimiento"),
+                          "arrepentimiento") != regret:
+            raise ValueError("un arrepentimiento no es exacto")
+        kind = policy_type(model)
+        if canon(item.get("tipo_politica")) != canon(kind):
+            raise ValueError("un tipo de politica no es el exacto")
+        points.append(item)
+    if not points:
+        raise ValueError("el barrido esta vacio")
+    positives = [point for point in points
+                 if fraction_value(point["arrepentimiento"],
+                                   "arrepentimiento") > 0]
+    violaciones = sum(1 for point in points
+                      if fraction_value(point["arrepentimiento"],
+                                        "arrepentimiento") < 0)
+    maxima = max([fraction_value(point["arrepentimiento"], "arrepentimiento")
+                  for point in points] or [Fraction(0, 1)])
+    values = sorted(set(fraction_value(point["arrepentimiento"],
+                                       "arrepentimiento")
+                        for point in positives), reverse=True)
+    regret_block = {
+        "positivos": int(len(positives)),
+        "maximo": fraction_text(maxima),
+        "violaciones": int(violaciones),
+        "valores": [
+            {"delta": fraction_text(value),
+             "puntos": sum(1 for point in points
+                           if fraction_value(point["arrepentimiento"],
+                                             "arrepentimiento") == value)}
+            for value in values],
+    }
+    if canon(block.get("arrepentimiento")) != canon(regret_block):
+        raise ValueError("el censo de arrepentimiento no es el exacto")
+    changes = []
+    for index in range(1, len(points)):
+        before = points[index - 1]
+        after = points[index]
+        if canon(before["tipo_politica"]) != canon(after["tipo_politica"]):
+            changes.append({
+                "desde": before["lambda"],
+                "hacia": after["lambda"],
+                "valor_desde": before["valor"],
+                "valor_hacia": after["valor"],
+                "en_meseta": (fraction_value(before["valor"], "valor")
+                              == fraction_value(after["valor"], "valor")),
+                "tipo_desde": before["tipo_politica"],
+                "tipo_hacia": after["tipo_politica"],
+            })
+    types = len(set(canon(point["tipo_politica"]) for point in points))
+    internal = [item for item in changes if item["en_meseta"]]
+    policy_block = {
+        "tipos": int(types),
+        "transiciones": int(len(changes)),
+        "en_meseta": int(len(internal)),
+        "cambios": changes,
+    }
+    if canon(block.get("politica")) != canon(policy_block):
+        raise ValueError("los cambios de politica no son los exactos")
+    drops = []
+    values = [fraction_value(point["valor"], "valor") for point in points]
+    for index in range(1, len(points)):
+        if values[index] < values[index - 1]:
+            previous = candidates[index - 1]
+            current = candidates[index]
+            previous_windows = family_windows(trips, bounds, previous)
+            current_windows = family_windows(trips, bounds, current)
+            before = Model(catalogue, stations, capacity, tau,
+                           pair_windows(previous_windows), step, mode)
+            after = Model(catalogue, stations, capacity, tau,
+                          pair_windows(current_windows), step, mode)
+            chosen = None
+            for sequence in product(catalogue, repeat=len(trips)):
+                if any(before.bounds[duration] < 0 for duration in sequence):
+                    continue
+                ps, po, pr = replay(before, sequence)
+                cs, co, cr = replay(after, sequence)
+                if pr >= values[index - 1] and cr == values[index]:
+                    chosen = (sequence, ps, po, pr, cs, co, cr)
+                    break
+            if chosen is None:
+                raise ValueError("ninguna secuencia adversaria alcanza la "
+                                 "caida")
+            sequence, ps, po, pr, cs, co, cr = chosen
+            drops.append({
+                "desde": fraction_text(previous),
+                "hacia": fraction_text(current),
+                "valor_desde": fraction_text(values[index - 1]),
+                "valor_hacia": fraction_text(values[index]),
+                "perdida": fraction_text(values[index - 1] - values[index]),
+                "umbrales": thresholds(previous_windows, current_windows,
+                                       trips, bounds),
+                "secuencia": [int(duration) for duration in sequence],
+                "desde_replay": {"servidos": int(ps), "offline": int(po),
+                                 "valor": fraction_text(pr)},
+                "hacia_replay": {"servidos": int(cs), "offline": int(co),
+                                 "valor": fraction_text(cr)},
+            })
+    if canon(block.get("saltos")) != canon(drops):
+        raise ValueError("las caidas declaradas no son las exactas")
+    loss_sum = sum((fraction_value(item["perdida"], "perdida")
+                    for item in drops), Fraction(0, 1))
+    if fraction_value(block.get("suma_perdidas"),
+                      "suma_perdidas") != loss_sum:
+        raise ValueError("la suma de perdidas no es la exacta")
+    memory = block.get("memoria")
+    if not isinstance(memory, dict):
+        raise ValueError("la fase causal no lleva memoria")
+    if memory.get("definicion") != (
+            "V^phi(K) = min_d min_{m en F(K)} "
+            "max_{c en hijos(m,d)} V^phi(phi(c)); "
+            "delta_memoria(phi) = V* - V^phi(raiz)"):
+        raise ValueError("la definicion de memoria no es la exacta")
+    rows = []
+    three = None
+    for size in (3, 4, 5):
+        windows = CAUSAL_WINDOWS[:size]
+        bookings = [(catalogue[0], a, b) for a, b in windows]
+        order = list(range(size))
+        model = Model(catalogue, stations, capacity, tau,
+                      [(a, b) for _, a, b in bookings], step, mode)
+        canonical_value, canonical_classes, states, canonical_vc, \
+            canonical_ac = projection(
+                model, lambda state: canonical_state(state, stations))
+        canonical_delta = model.value(model.root) - canonical_value
+        witness_value, witness_classes, _, witness_vc, witness_ac = projection(
+            model, memory_phi)
+        witness_delta = model.value(model.root) - witness_value
+        rows.append({
+            "citas": int(size),
+            "ventanas": [[int(duration), int(a), int(b)]
+                         for duration, a, b in bookings],
+            "orden": [int(index) for index in order],
+            "estados": int(states),
+            "canonica": {
+                "phi": "canonical_state",
+                "clases": int(canonical_classes),
+                "conflictos_valor": int(canonical_vc),
+                "conflictos_accion": int(canonical_ac),
+                "estable": bool(canonical_vc == 0 and canonical_ac == 0),
+                "valor": fraction_text(canonical_value),
+                "delta": fraction_text(canonical_delta),
+            },
+            "testigo": {
+                "phi": "olvida_ocupacion",
+                "clases": int(witness_classes),
+                "conflictos_valor": int(witness_vc),
+                "conflictos_accion": int(witness_ac),
+                "valor": fraction_text(witness_value),
+                "delta": fraction_text(witness_delta),
+            },
+        })
+        if size == 3:
+            three = (model, witness_delta)
+    if canon(memory.get("filas")) != canon(rows):
+        raise ValueError("las filas de memoria no son las exactas")
+    if three is None:
+        raise ValueError("falta el juego de tres citas")
+    model, witness_delta = three
+    key, left, right, left_value, right_value = memory_witness(model,
+                                                               memory_phi)
+    if left_value == right_value:
+        raise ValueError("el testigo de memoria no separa dos valores")
+    if witness_delta <= 0:
+        raise ValueError("la proyeccion basta no pierde memoria")
+    witness = {
+        "phi": "olvida_ocupacion",
+        "citas": 3,
+        "clave": [int(key[0]), int(key[1]),
+                  [int(count) for count in key[2]]],
+        "s1": state_json(left),
+        "s2": state_json(right),
+        "s1_valor": fraction_text(left_value),
+        "s2_valor": fraction_text(right_value),
+        "misma_clase": True,
+        "bisimilares": False,
+        "delta_memoria": fraction_text(witness_delta),
+    }
+    if canon(memory.get("testigo")) != canon(witness):
+        raise ValueError("el testigo de memoria no es el exacto")
+    expected = {
+        "familia": family,
+        "denominadores": [int(den) for den in denominators],
+        "candidatos": len(candidates),
+        "barrido": points,
+        "arrepentimiento": regret_block,
+        "politica": policy_block,
+        "saltos": drops,
+        "suma_perdidas": fraction_text(loss_sum),
+        "memoria": {
+            "definicion": memory.get("definicion"),
+            "filas": rows,
+            "testigo": witness,
+        },
+    }
+    if canon(block) != canon(expected):
+        raise ValueError("la fase causal no se reconstruye campo a campo")
+    return 0
+
+
+def replay(model, sequence):
+    state = model.root
+    for duration in sequence:
+        if duration not in model.catalogue:
+            raise ValueError("una secuencia usa una duracion fuera del "
+                             "catalogo")
+        if model.bounds[duration] < 0:
+            state = model.dropped(state, duration)
+            continue
+        kids = model.plays(state, duration)
+        if kids:
+            state = max(kids, key=lambda kid: (model.value(kid),
+                                               state_key(kid)))
+        else:
+            state = model.dropped(state, duration)
+    remaining, busy, served, counts = state
+    if remaining != 0:
+        raise ValueError("la secuencia no consume todas las citas")
+    offline = model.offline(counts)
+    ratio = Fraction(served, offline) if offline else Fraction(1, 1)
+    return served, offline, ratio
+
+
+def phase_certificate_check(cert):
+    catalogue, stations, capacity, step, tau, mode = header(cert)
+    packed = dict(cert)
+    announced = packed.pop("sha256", None)
+    if not isinstance(announced, str) or len(announced) != 64:
+        raise ValueError("el certificado no lleva un sha256")
+    phase_check(catalogue, stations, capacity, step, tau, mode,
+                cert.get("fase_causal"))
+    if cert.get("hash_scope") != (
+            "canonical JSON of this object without the sha256 field"):
+        raise ValueError("el alcance del hash no es el exacto")
+    expected = sha256(canon(packed).encode("utf-8")).hexdigest()
+    if announced != expected:
+        raise ValueError("el sha256 no cubre el contenido")
+    return 0
+
+
+def main(argv):
+    if len(argv) != 2:
+        print("uso: verificar_fase_causal_autonomo.py "
+              "CERTIFICADO_FASE_CAUSAL.json")
+        return 2
+    try:
+        with open(argv[1], "r", encoding="utf-8") as handle:
+            cert = json.load(handle)
+        phase_certificate_check(cert)
     except Exception as exc:
         print("rechazado: " + str(exc), file=sys.stderr)
         return 1

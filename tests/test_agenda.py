@@ -39,6 +39,7 @@ from fractions import Fraction
 from itertools import permutations
 from pathlib import Path
 
+from exact_lattice_quantiles.capacity import canonical, digest
 from exact_lattice_quantiles.cli import main
 from exact_lattice_quantiles.hetero import (capacity_oracle_package,
                                             capacity_oracle_sheet,
@@ -80,6 +81,7 @@ from exact_lattice_quantiles.minimax import (H_ELQ_11_GAP, H_ELQ_11_VALUE,
                                              minimo_peor_caso_migracion,
                                              minimo_peor_caso_migracion_tabla,
                                              optimal_causal_ladder,
+                                             phase_certificate,
                                              prescient_gap, prescient_orbit,
                                              quotient_table,
                                              verify_bellman_certificate,
@@ -87,6 +89,7 @@ from exact_lattice_quantiles.minimax import (H_ELQ_11_GAP, H_ELQ_11_VALUE,
                                              verify_bounded_window_certificate,
                                              verify_dual_minimax_certificate,
                                              verify_ladder_certificate,
+                                             verify_phase_certificate,
                                              verify_quotient_certificate,
                                              wait_floor, wait_witness)
 
@@ -2760,6 +2763,200 @@ class LadderTest(unittest.TestCase):
                     [python, "-B", str(verifier), str(certificate)],
                     capture_output=True)
                 self.assertEqual(refused.returncode, 1)
+            certificate.write_bytes(pristine)
+        if not checked:
+            self.skipTest("no Python 3.9 on this machine")
+
+
+class PhaseTest(unittest.TestCase):
+    """H_ELQ_19: the causal phase diagram, its falls and its memory split."""
+
+    profile = ((30, 45), (30, 60, 90))
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.table = phase_certificate()
+        cls.data = cls.table.as_dict()
+
+    def test_every_fall_carries_its_critical_integer_and_root(self) -> None:
+        expected = [
+            ((3, 8), (27, 70), (97, 510), (30, 45, 45),
+             [(0, "superior", 110, (3, 8))], (150, 150), (95, 150)),
+            ((31, 70), (9, 20), (23, 210), (30, 60, 90),
+             [(1, "inferior", 9, (9, 20)), (2, "superior", 79, (31, 70))],
+             (210, 210), (110, 210)),
+            ((49, 75), (23, 35), (40, 357), (60, 90, 90),
+             [(1, "superior", 76, (49, 75))], (170, 170), (70, 170)),
+        ]
+        self.assertEqual(len(self.table.drops), len(expected))
+        for drop, row in zip(self.table.drops, expected):
+            (previous, current, loss, sequence, thresholds,
+             previous_served, current_served) = row
+            self.assertEqual((drop.previous, drop.current),
+                             (Fraction(*previous), Fraction(*current)))
+            self.assertEqual(drop.loss, Fraction(*loss))
+            self.assertEqual(drop.sequence, sequence)
+            self.assertEqual(
+                [(item.position, item.bound, item.critical, item.root)
+                 for item in drop.thresholds],
+                [(position, bound, critical, Fraction(*root))
+                 for position, bound, critical, root in thresholds])
+            self.assertEqual(
+                (drop.previous_replay.served, drop.previous_replay.offline,
+                 drop.current_replay.served, drop.current_replay.offline),
+                previous_served + current_served)
+            self.assertGreaterEqual(drop.previous_replay.value,
+                                    drop.previous_value)
+            self.assertEqual(drop.current_replay.value, drop.current_value)
+        self.assertEqual(self.table.loss_sum, Fraction(7, 17))
+        self.assertEqual(self.data["fase_causal"]["suma_perdidas"], "7/17")
+
+    def test_the_sweep_has_211_points_and_20_positive_regrets(self) -> None:
+        self.assertEqual(len(self.table.points), 211)
+        self.assertEqual(self.table.points[0].lam, Fraction(0, 1))
+        self.assertEqual(self.table.points[-1].lam, Fraction(1, 1))
+        self.assertEqual(self.table.points[0].value, Fraction(14, 17))
+        self.assertEqual(self.table.points[-1].value, Fraction(7, 17))
+        self.assertEqual(self.table.positive_regrets, 20)
+        self.assertEqual(self.table.violation_count, 0)
+        self.assertEqual(self.table.maximum_regret, Fraction(23, 210))
+        self.assertEqual(
+            [(item["delta"], item["puntos"])
+             for item in self.data["fase_causal"]["arrepentimiento"]
+             ["valores"]],
+            [("23/210", 9), ("4/51", 8), ("11/270", 3)])
+        for point in self.table.points:
+            self.assertEqual(point.regret,
+                             point.value - point.policy_value)
+            self.assertGreaterEqual(point.regret, 0)
+
+    def test_the_root_policy_changes_once_inside_a_plateau(self) -> None:
+        self.assertEqual(self.table.policy_types, 2)
+        self.assertEqual(
+            [(item.previous, item.current, item.in_plateau)
+             for item in self.table.policy_changes],
+            [(Fraction(2, 5), Fraction(33, 80), True),
+             (Fraction(49, 75), Fraction(23, 35), False)])
+        self.assertEqual(
+            [(item["desde"], item["hacia"], item["en_meseta"])
+             for item in self.data["fase_causal"]["politica"]["cambios"]],
+            [("2/5", "33/80", True), ("49/75", "23/35", False)])
+        plateau = [item for item in self.table.policy_changes
+                   if item.in_plateau][0]
+        self.assertEqual(plateau.previous_value, plateau.current_value)
+        self.assertNotEqual(plateau.previous_type, plateau.current_type)
+
+    def test_the_canonical_projection_keeps_memory_at_zero(self) -> None:
+        self.assertEqual([row.size for row in self.table.memory_rows],
+                         [3, 4, 5])
+        self.assertEqual([row.states for row in self.table.memory_rows],
+                         [496, 2158, 6416])
+        for row in self.table.memory_rows:
+            self.assertTrue(row.canonical_stable)
+            self.assertEqual(row.canonical_value_conflicts, 0)
+            self.assertEqual(row.canonical_action_conflicts, 0)
+            self.assertEqual(row.canonical_delta, 0)
+            self.assertGreater(row.witness_delta, 0)
+        self.assertEqual([row.witness_delta for row in self.table.memory_rows],
+                         [Fraction(79, 357), Fraction(79, 357),
+                          Fraction(103, 672)])
+        self.assertEqual([row.witness_value_conflicts
+                          for row in self.table.memory_rows], [5, 23, 57])
+        self.assertEqual([row.canonical_value for row in self.table.memory_rows],
+                         [Fraction(7, 17), Fraction(7, 17),
+                          Fraction(11, 32)])
+
+    def test_the_memory_witness_separates_two_values_in_one_fibre(self) -> None:
+        witness = self.table.memory_witness
+        self.assertEqual(witness.size, 3)
+        self.assertEqual(witness.key, (2, 40, (1, 0, 0, 0)))
+        self.assertEqual((witness.left_value, witness.right_value),
+                         (Fraction(11, 21), Fraction(4, 21)))
+        self.assertEqual(witness.delta, Fraction(79, 357))
+        self.assertNotEqual(witness.left, witness.right)
+        self.assertEqual(witness.left[0], witness.right[0])
+        self.assertEqual(witness.left[2], witness.right[2])
+        self.assertEqual(witness.left[3], witness.right[3])
+        self.assertEqual(self.data["fase_causal"]["memoria"]["testigo"]
+                         ["misma_clase"], True)
+        self.assertEqual(self.data["fase_causal"]["memoria"]["testigo"]
+                         ["bisimilares"], False)
+
+    def test_the_verifier_refuses_a_changed_critical_integer(self) -> None:
+        arguments = (CATALOGUE, TRANSITION, self.profile, 180, 30, "holgada")
+        self.assertEqual(verify_phase_certificate(self.data, *arguments), 0)
+        tampered = json.loads(json.dumps(self.data))
+        tampered["fase_causal"]["saltos"][0]["umbrales"][0]["entero"] = 111
+        with self.assertRaises(ValueError):
+            verify_phase_certificate(tampered, *arguments)
+
+    def test_the_package_adds_the_phase_certificate_only_on_request(self) -> None:
+        trips = ((30, 10, 60), (45, 20, 50), (60, 0, 40))
+        plain = hetero_package(
+            CATALOGUE, TRANSITION, self.profile, 180, trips, "demo",
+            order=(0, 1, 2), policy="migracion_minimo_peor_caso",
+            certificate=True)
+        self.assertNotIn("CERTIFICADO_FASE_CAUSAL.json", plain)
+        extended = hetero_package(
+            CATALOGUE, TRANSITION, self.profile, 180, trips, "demo",
+            order=(0, 1, 2), policy="migracion_minimo_peor_caso",
+            certificate=True, phase_causal=True)
+        self.assertIn("CERTIFICADO_FASE_CAUSAL.json", extended)
+        self.assertIn("verificar_fase_causal_autonomo.py", extended)
+        self.assertIn("Fase causal (H_ELQ_19)",
+                      extended["HOJA_HETEROGENEA.md"])
+        self.assertEqual(plain["recibo_heterogeneo.json"],
+                         extended["recibo_heterogeneo.json"])
+        self.assertEqual(plain["verificar_heterogeneo_autonomo.py"],
+                         extended["verificar_heterogeneo_autonomo.py"])
+        with self.assertRaises(ValueError):
+            hetero_package(
+                CATALOGUE, TRANSITION, self.profile, 180, trips, "demo",
+                order=(0, 1, 2), policy="migracion_minimo_peor_caso",
+                certificate=False, phase_causal=True)
+
+    def test_the_standalone_verifier_under_python_39(self) -> None:
+        trips = ((30, 10, 60), (45, 20, 50), (60, 0, 40))
+        files = hetero_package(
+            CATALOGUE, TRANSITION, self.profile, 180, trips, "demo",
+            order=(0, 1, 2), policy="migracion_minimo_peor_caso",
+            certificate=True, phase_causal=True)
+        candidates = [path for path in ("/usr/bin/python3", "python3")
+                      if Path(path).exists() or path == "python3"]
+        checked = False
+        with tempfile.TemporaryDirectory() as directory:
+            write_hetero_package(directory, files)
+            certificate = Path(directory) / "CERTIFICADO_FASE_CAUSAL.json"
+            verifier = Path(directory) / "verificar_fase_causal_autonomo.py"
+            pristine = certificate.read_bytes()
+            for python in candidates:
+                version = subprocess.run([python, "-V"],
+                                         capture_output=True, text=True)
+                text = (version.stdout + version.stderr).strip()
+                if "3.9" not in text:
+                    continue
+                checked = True
+                certificate.write_bytes(pristine)
+                accepted = subprocess.run(
+                    [python, "-B", str(verifier), str(certificate)],
+                    capture_output=True)
+                self.assertEqual(accepted.returncode, 0, accepted.stderr)
+                tampered = json.loads(pristine)
+                tampered["fase_causal"]["saltos"][0]["umbrales"][0]["entero"] = 111
+                tampered["sha256"] = digest(tampered)
+                certificate.write_text(
+                    canonical(tampered) + "\n", encoding="utf-8")
+                refused = subprocess.run(
+                    [python, "-B", str(verifier), str(certificate)],
+                    capture_output=True)
+                self.assertEqual(refused.returncode, 1)
+                raw = bytearray(pristine)
+                raw[len(raw) // 2] ^= 1
+                certificate.write_bytes(bytes(raw))
+                corrupted = subprocess.run(
+                    [python, "-B", str(verifier), str(certificate)],
+                    capture_output=True)
+                self.assertEqual(corrupted.returncode, 1)
             certificate.write_bytes(pristine)
         if not checked:
             self.skipTest("no Python 3.9 on this machine")

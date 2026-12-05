@@ -5609,3 +5609,633 @@ def verify_ladder_certificate(certificate: dict, catalogue,
     if payload != expected:
         raise ValueError("the certificate does not match the rebuilt ladder")
     return 0
+
+
+# ---------------------------------------------------------------------------
+# H_ELQ_19: the causal phase diagram.  Each strict fall of the H_ELQ_18
+# ladder is charged to a critical integer of one appointment's window, with its
+# exact rational root and an adversarial sequence that attains the previous
+# value and drops to the next one.  The full sweep also carries the causal
+# regret V* - V^{pi*} and the policy changes that happen while the value stays
+# constant.  Finally, the canonical projection is shown to be a bisimulation
+# on 3/4/5 appointments, while a coarser projection that forgets the occupancy
+# is not, and its exact memory defect is measured.
+# ---------------------------------------------------------------------------
+
+H_ELQ_19_PHI = "canonical_state"
+H_ELQ_19_PHI_WITNESS = "olvida_ocupacion"
+H_ELQ_19_EDGES = ("inicio", "fin", "interior", "descarta", "fuera")
+
+
+@dataclass(frozen=True)
+class PhaseThreshold:
+    """One critical integer of one appointment window, with its exact root."""
+
+    position: int
+    bound: str
+    critical: int
+    root: Fraction
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "posicion": int(self.position),
+            "cota": self.bound,
+            "entero": int(self.critical),
+            "raiz": _json_fraction(self.root),
+        }
+
+
+@dataclass(frozen=True)
+class PhaseReplay:
+    """The exact replay of the adversarial sequence at one ``lambda``."""
+
+    served: int
+    offline: int
+    value: Fraction
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "servidos": int(self.served),
+            "offline": int(self.offline),
+            "valor": _json_fraction(self.value),
+        }
+
+
+@dataclass(frozen=True)
+class PhaseDrop:
+    """One strict fall, its critical thresholds and its adversarial sequence."""
+
+    previous: Fraction
+    current: Fraction
+    previous_value: Fraction
+    current_value: Fraction
+    loss: Fraction
+    thresholds: tuple[PhaseThreshold, ...]
+    sequence: tuple[int, ...]
+    previous_replay: PhaseReplay
+    current_replay: PhaseReplay
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "desde": _json_fraction(self.previous),
+            "hacia": _json_fraction(self.current),
+            "valor_desde": _json_fraction(self.previous_value),
+            "valor_hacia": _json_fraction(self.current_value),
+            "perdida": _json_fraction(self.loss),
+            "umbrales": [item.as_dict() for item in self.thresholds],
+            "secuencia": [int(duration) for duration in self.sequence],
+            "desde_replay": self.previous_replay.as_dict(),
+            "hacia_replay": self.current_replay.as_dict(),
+        }
+
+
+@dataclass(frozen=True)
+class PhasePolicyChange:
+    """A change of the root policy type between two consecutive candidates."""
+
+    previous: Fraction
+    current: Fraction
+    previous_value: Fraction
+    current_value: Fraction
+    in_plateau: bool
+    previous_type: tuple
+    current_type: tuple
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "desde": _json_fraction(self.previous),
+            "hacia": _json_fraction(self.current),
+            "valor_desde": _json_fraction(self.previous_value),
+            "valor_hacia": _json_fraction(self.current_value),
+            "en_meseta": self.in_plateau,
+            "tipo_desde": _phase_type_json(self.previous_type),
+            "tipo_hacia": _phase_type_json(self.current_type),
+        }
+
+
+@dataclass(frozen=True)
+class PhasePoint:
+    """One candidate of the sweep: ``V*``, ``V^{pi*}``, regret and policy."""
+
+    lam: Fraction
+    value: Fraction
+    policy_value: Fraction
+    regret: Fraction
+    policy_type: tuple
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "lambda": _json_fraction(self.lam),
+            "valor": _json_fraction(self.value),
+            "valor_politica": _json_fraction(self.policy_value),
+            "arrepentimiento": _json_fraction(self.regret),
+            "tipo_politica": _phase_type_json(self.policy_type),
+        }
+
+
+@dataclass(frozen=True)
+class PhaseMemoryRow:
+    """The canonical and the coarse projection on one 3/4/5 instance."""
+
+    size: int
+    bookings: tuple[tuple[int, int, int], ...]
+    order: tuple[int, ...]
+    states: int
+    canonical_classes: int
+    canonical_value_conflicts: int
+    canonical_action_conflicts: int
+    canonical_stable: bool
+    canonical_value: Fraction
+    canonical_delta: Fraction
+    witness_classes: int
+    witness_value_conflicts: int
+    witness_action_conflicts: int
+    witness_value: Fraction
+    witness_delta: Fraction
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "citas": int(self.size),
+            "ventanas": [[int(duration), int(a), int(b)]
+                         for duration, a, b in self.bookings],
+            "orden": [int(index) for index in self.order],
+            "estados": int(self.states),
+            "canonica": {
+                "phi": H_ELQ_19_PHI,
+                "clases": int(self.canonical_classes),
+                "conflictos_valor": int(self.canonical_value_conflicts),
+                "conflictos_accion": int(self.canonical_action_conflicts),
+                "estable": bool(self.canonical_stable),
+                "valor": _json_fraction(self.canonical_value),
+                "delta": _json_fraction(self.canonical_delta),
+            },
+            "testigo": {
+                "phi": H_ELQ_19_PHI_WITNESS,
+                "clases": int(self.witness_classes),
+                "conflictos_valor": int(self.witness_value_conflicts),
+                "conflictos_accion": int(self.witness_action_conflicts),
+                "valor": _json_fraction(self.witness_value),
+                "delta": _json_fraction(self.witness_delta),
+            },
+        }
+
+
+@dataclass(frozen=True)
+class PhaseMemoryWitness:
+    """Two states in one fiber of the coarse projection with different values."""
+
+    size: int
+    key: tuple
+    left: tuple
+    right: tuple
+    left_value: Fraction
+    right_value: Fraction
+    delta: Fraction
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "phi": H_ELQ_19_PHI_WITNESS,
+            "citas": int(self.size),
+            "clave": [int(self.key[0]), int(self.key[1]),
+                      [int(count) for count in self.key[2]]],
+            "s1": _state_json(self.left),
+            "s2": _state_json(self.right),
+            "s1_valor": _json_fraction(self.left_value),
+            "s2_valor": _json_fraction(self.right_value),
+            "misma_clase": True,
+            "bisimilares": False,
+            "delta_memoria": _json_fraction(self.delta),
+        }
+
+
+def _phase_type_json(kind: tuple) -> list:
+    return [[int(duration), (None if station is None else int(station)),
+             str(edge)] for duration, station, edge in kind]
+
+
+def _phase_new_span(parent: tuple, child: tuple) -> tuple[int, int]:
+    """The station and start minute that one placement adds to ``parent``."""
+    for station, (before, after) in enumerate(zip(parent[1], child[1])):
+        extra = [span for span in after if span not in before]
+        if extra:
+            if len(extra) != 1:
+                raise ValueError("a placement adds exactly one span")
+            return station, extra[0][0]
+    raise ValueError("a child of a placement adds one span")
+
+
+def _phase_policy_type(game) -> tuple:
+    """The qualitative action the root policy takes for every duration.
+
+    ``inicio`` and ``fin`` mean the placement starts at the effective left or
+    right edge of the first appointment's window; ``interior`` means any other
+    start.  ``descarta`` and ``fuera`` record an honest discard and a duration
+    that does not fit the physical window.  The station is part of the type.
+    """
+    left, right = game.windows[0]
+    kind = []
+    for duration in game.catalogue:
+        bound = game.game.bounds[duration]
+        if bound < 0:
+            kind.append((int(duration), None, "fuera"))
+            continue
+        children = game.placements(game.root, duration)
+        if not children:
+            kind.append((int(duration), None, "descarta"))
+            continue
+        child = game.optimal_choice(game.root, duration)
+        station, start = _phase_new_span(game.root, child)
+        effective = min(right, bound)
+        if start == left:
+            edge = "inicio"
+        elif start == effective:
+            edge = "fin"
+        else:
+            edge = "interior"
+        kind.append((int(duration), int(station), edge))
+    return tuple(kind)
+
+
+def _phase_projection(game, phi) -> tuple[Fraction, int, int, int]:
+    """The pessimistic quotient value of ``phi`` and its conflict census.
+
+    ``phi`` groups states.  The coarse value of a class is the value of the
+    worst representative, chosen by the adversary before the desk answers:
+
+        V^phi(K) = min_d min_{m in F(K)} max_{c in children(m, d)} V^phi(phi(c))
+
+    with the honest discard when ``m`` has no placement.  The recursion is
+    well founded because ``phi`` keeps ``remaining``.  ``value_conflicts``
+    counts fibers whose true values disagree and ``action_conflicts`` counts
+    (fiber, duration) pairs whose child-class sets disagree.
+    """
+    states = sorted(game.closure(), key=lambda state: (state[0], state))
+    class_of = {state: phi(state) for state in states}
+    true_value = {state: game._dp(state) for state in states}
+    members: dict[tuple, list[tuple]] = {}
+    for state in states:
+        members.setdefault(class_of[state], []).append(state)
+    value_conflicts = 0
+    for key, group in members.items():
+        if len({true_value[state] for state in group}) > 1:
+            value_conflicts += 1
+    action_conflicts = 0
+    for key, group in members.items():
+        if key[0] == 0:
+            continue
+        for duration in game.catalogue:
+            if game.game.bounds[duration] < 0:
+                continue
+            seen = set()
+            for state in group:
+                children = game.placements(state, duration)
+                if children:
+                    seen.add(frozenset(class_of[child] for child in children))
+                else:
+                    seen.add(frozenset((class_of[game.drop(state, duration)],)))
+            if len(seen) > 1:
+                action_conflicts += 1
+    by_remaining: dict[int, list[tuple]] = {}
+    for key in members:
+        by_remaining.setdefault(key[0], []).append(key)
+    values: dict[tuple, Fraction] = {}
+    for remaining in sorted(by_remaining):
+        for key in sorted(by_remaining[remaining], key=lambda item: item):
+            group = members[key]
+            if remaining == 0:
+                values[key] = min(true_value[state] for state in group)
+                continue
+            worst = None
+            for duration in game.catalogue:
+                if game.game.bounds[duration] < 0:
+                    continue
+                floor = None
+                for state in group:
+                    children = game.placements(state, duration)
+                    if children:
+                        current = max(values[class_of[child]]
+                                      for child in children)
+                    else:
+                        current = values[class_of[game.drop(state,
+                                                             duration)]]
+                    if floor is None or current < floor:
+                        floor = current
+                if worst is None or floor < worst:
+                    worst = floor
+            values[key] = Fraction(1, 1) if worst is None else worst
+    return (values[class_of[game.root]], len(members), len(states),
+            value_conflicts, action_conflicts)
+
+
+def _phase_memory_witness(game, phi):
+    """The widest fiber of ``phi`` and its two extreme representative states."""
+    states = sorted(game.closure(), key=lambda state: (state[0], state))
+    class_of = {state: phi(state) for state in states}
+    true_value = {state: game._dp(state) for state in states}
+    members: dict[tuple, list[tuple]] = {}
+    for state in states:
+        members.setdefault(class_of[state], []).append(state)
+    best = None
+    for key, group in members.items():
+        spread = max(true_value[state] for state in group) - min(
+            true_value[state] for state in group)
+        if spread <= 0:
+            continue
+        candidate = (spread, key, group)
+        if best is None or spread > best[0] or (
+                spread == best[0] and key < best[1]):
+            best = candidate
+    if best is None:
+        raise ValueError("the coarse projection has no value conflict")
+    _, key, group = best
+    left = max(group, key=lambda state: (true_value[state], state))
+    right = min(group, key=lambda state: (true_value[state], state))
+    return key, left, right, true_value[left], true_value[right]
+
+
+def _phase_thresholds(previous_windows, current_windows, trips, bounds):
+    """Every critical integer the fall crosses, with its exact rational root."""
+    thresholds = []
+    for position, (before, after) in enumerate(zip(previous_windows,
+                                                   current_windows)):
+        duration, low, high = trips[position]
+        bound = bounds[position]
+        if after[1] != before[1]:
+            if after[1] != before[1] + 1 or low == 0:
+                raise ValueError("a lower bound moves by one integer")
+            critical = after[1]
+            root = Fraction(critical, low)
+            thresholds.append(PhaseThreshold(position, "inferior", critical,
+                                             root))
+        if after[2] != before[2]:
+            if after[2] != before[2] - 1 or bound == high:
+                raise ValueError("an upper bound moves by one integer")
+            critical = before[2]
+            root = Fraction(bound - critical, bound - high)
+            thresholds.append(PhaseThreshold(position, "superior", critical,
+                                             root))
+    if not thresholds:
+        raise ValueError("a strict fall must move a critical integer")
+    for item in thresholds:
+        if not (previous_windows[item.position][1] <=
+                previous_windows[item.position][2]):
+            raise ValueError("the previous window is empty")
+    return tuple(thresholds)
+
+
+def _phase_drop(catalogue, transition, profile, window: int, step: int,
+                window_mode: str, trips, bounds, previous: Fraction,
+                current: Fraction, previous_value: Fraction,
+                current_value: Fraction) -> PhaseDrop:
+    """Build the fall, its critical thresholds and its adversarial sequence."""
+    previous_windows = _family_windows(trips, bounds, previous)
+    current_windows = _family_windows(trips, bounds, current)
+    thresholds = _phase_thresholds(previous_windows, current_windows, trips,
+                                   bounds)
+    before = _family_game(catalogue, transition, profile, window, step,
+                          window_mode, trips, bounds, previous)
+    after = _family_game(catalogue, transition, profile, window, step,
+                         window_mode, trips, bounds, current)
+    chosen = None
+    for sequence in product(catalogue, repeat=len(trips)):
+        if any(before.game.bounds[duration] < 0 for duration in sequence):
+            continue
+        previous_served, previous_offline, previous_ratio, _ = before.replay(
+            "optima", sequence)
+        current_served, current_offline, current_ratio, _ = after.replay(
+            "optima", sequence)
+        if (previous_ratio >= previous_value
+                and current_ratio == current_value):
+            chosen = (sequence, previous_served, previous_offline,
+                      previous_ratio, current_served, current_offline,
+                      current_ratio)
+            break
+    if chosen is None:
+        raise ValueError("no adversarial sequence attains the fall")
+    sequence, ps, po, pr, cs, co, cr = chosen
+    return PhaseDrop(
+        previous, current, previous_value, current_value,
+        previous_value - current_value, thresholds, tuple(sequence),
+        PhaseReplay(ps, po, pr), PhaseReplay(cs, co, cr))
+
+
+@dataclass(frozen=True)
+class PhaseCertificate:
+    """H_ELQ_19: the causal phase diagram of the H_ELQ_17c family."""
+
+    catalogue: tuple[int, ...]
+    profile: tuple[tuple[int, ...], ...]
+    window: int
+    step: int
+    transition: int
+    window_mode: str
+    trips: tuple[tuple[int, int, int], ...]
+    bounds: tuple[int, ...]
+    denominators: tuple[int, ...]
+    candidates: tuple[Fraction, ...]
+    points: tuple[PhasePoint, ...]
+    drops: tuple[PhaseDrop, ...]
+    policy_changes: tuple[PhasePolicyChange, ...]
+    policy_types: int
+    memory_rows: tuple[PhaseMemoryRow, ...]
+    memory_witness: PhaseMemoryWitness
+
+    @property
+    def positive_regrets(self) -> int:
+        return sum(1 for point in self.points if point.regret > 0)
+
+    @property
+    def violation_count(self) -> int:
+        return sum(1 for point in self.points if point.regret < 0)
+
+    @property
+    def maximum_regret(self) -> Fraction:
+        return max((point.regret for point in self.points),
+                   default=Fraction(0, 1))
+
+    @property
+    def loss_sum(self) -> Fraction:
+        return sum((drop.loss for drop in self.drops), Fraction(0, 1))
+
+    def as_dict(self) -> dict[str, object]:
+        regret_values = sorted({point.regret for point in self.points
+                                if point.regret > 0}, reverse=True)
+        internal = [change for change in self.policy_changes
+                    if change.in_plateau]
+        return {
+            "politica": MINIMAX_POLICY,
+            "catalogo": list(self.catalogue),
+            "perfil": [list(station) for station in self.profile],
+            "ventana": int(self.window),
+            "paso": int(self.step),
+            "transicion": int(self.transition),
+            "modo_ventanas": self.window_mode,
+            "fase_causal": {
+                "familia": {
+                    "citas": [[int(duration), int(a), int(b)]
+                              for duration, a, b in self.trips],
+                    "cotas": [int(bound) for bound in self.bounds],
+                    "definicion": "a_i(lambda)=floor(lambda*a_i); "
+                                  "b_i(lambda)=floor((1-lambda)*B_i+lambda*b_i), "
+                                  "lambda in Q cap [0,1]",
+                },
+                "denominadores": [int(den) for den in self.denominators],
+                "candidatos": len(self.candidates),
+                "barrido": [point.as_dict() for point in self.points],
+                "arrepentimiento": {
+                    "positivos": int(self.positive_regrets),
+                    "maximo": _json_fraction(self.maximum_regret),
+                    "violaciones": int(self.violation_count),
+                    "valores": [
+                        {"delta": _json_fraction(value),
+                         "puntos": sum(1 for point in self.points
+                                       if point.regret == value)}
+                        for value in regret_values],
+                },
+                "politica": {
+                    "tipos": int(self.policy_types),
+                    "transiciones": len(self.policy_changes),
+                    "en_meseta": len(internal),
+                    "cambios": [change.as_dict()
+                                for change in self.policy_changes],
+                },
+                "saltos": [drop.as_dict() for drop in self.drops],
+                "suma_perdidas": _json_fraction(self.loss_sum),
+                "memoria": {
+                    "definicion": "V^phi(K) = min_d min_{m en F(K)} "
+                                  "max_{c en hijos(m,d)} V^phi(phi(c)); "
+                                  "delta_memoria(phi) = V* - V^phi(raiz)",
+                    "filas": [row.as_dict() for row in self.memory_rows],
+                    "testigo": self.memory_witness.as_dict(),
+                },
+            },
+            "hash_scope": "canonical JSON of this object without the sha256 field",
+        }
+
+
+def memory_phi(state: tuple) -> tuple:
+    """The coarse projection: it forgets the occupancy and keeps the ledger."""
+    return (int(state[0]), int(state[2]), tuple(state[3]))
+
+
+def phase_certificate(catalogue=(30, 45, 60, 90), transition: int = 10,
+                      profile=((30, 45), (30, 60, 90)),
+                      window: int = 180, step: int = 30,
+                      window_mode: str = "holgada") -> PhaseCertificate:
+    """Build the H_ELQ_19 causal phase diagram on the H_ELQ_17c family.
+
+    The slack window ignores ``step``, so the certificate fixes it at ``30``:
+    every declared field is then observable in the rebuilt model, and a
+    re-hashed payload that only edits ``paso`` is refused.  With the tight
+    window the step is part of the bounds and any positive value is accepted.
+    """
+    known, checked = _checked(catalogue, transition, (profile,))
+    if len(known) < 3:
+        raise ValueError("the phase certificate needs at least three "
+                         "durations")
+    _check_window(window)
+    _check_positive(step, "step")
+    if window_mode not in ("holgada", "ajustada"):
+        raise ValueError(f"unknown window mode {window_mode!r}")
+    if window_mode == "holgada" and step != 30:
+        raise ValueError("the slack window ignores the step; the phase "
+                         "certificate fixes it at 30")
+    trips, bounds = _family_trips(known, transition, window)
+    candidates, denominators = _family_candidates(trips, bounds)
+    points = []
+    for lam in candidates:
+        game = _family_game(known, transition, checked[0], window, step,
+                            window_mode, trips, bounds, lam)
+        regret = game.value - game.policy_value
+        if regret < 0:
+            raise ValueError("the causal regret is negative")
+        points.append(PhasePoint(lam, game.value, game.policy_value, regret,
+                                 _phase_policy_type(game)))
+    drops = []
+    for index in range(1, len(points)):
+        if points[index].value < points[index - 1].value:
+            drops.append(_phase_drop(
+                known, transition, checked[0], window, step, window_mode,
+                trips, bounds, points[index - 1].lam, points[index].lam,
+                points[index - 1].value, points[index].value))
+    if not drops:
+        raise ValueError("the phase diagram never falls")
+    changes = []
+    for index in range(1, len(points)):
+        before = points[index - 1]
+        after = points[index]
+        if after.policy_type != before.policy_type:
+            changes.append(PhasePolicyChange(
+                before.lam, after.lam, before.value, after.value,
+                before.value == after.value, before.policy_type,
+                after.policy_type))
+    types = len({point.policy_type for point in points})
+    rows = []
+    witness_game = None
+    for size in (3, 4, 5):
+        windows = H_ELQ_16_CAUSAL_WINDOWS[:size]
+        bookings = tuple((known[0], a, b) for a, b in windows)
+        order = tuple(range(size))
+        game = _BoundedGame(known, transition, checked[0], window, step,
+                            window_mode, bookings, order)
+        canonical_value, canonical_classes, states, canonical_value_conflicts, \
+            canonical_action_conflicts = _phase_projection(
+                game, lambda state: canonical_state(state, game.profile))
+        canonical_stable = (canonical_value_conflicts == 0
+                            and canonical_action_conflicts == 0)
+        if not canonical_stable:
+            raise ValueError("the canonical projection is not a bisimulation")
+        canonical_delta = game.value - canonical_value
+        if canonical_delta != 0:
+            raise ValueError("the canonical projection loses memory")
+        witness_value, witness_classes, _, witness_value_conflicts, \
+            witness_action_conflicts = _phase_projection(game, memory_phi)
+        witness_delta = game.value - witness_value
+        if witness_delta < 0:
+            raise ValueError("the coarse projection beats the game")
+        rows.append(PhaseMemoryRow(
+            size, bookings, order, states, canonical_classes,
+            canonical_value_conflicts, canonical_action_conflicts,
+            canonical_stable, canonical_value, canonical_delta,
+            witness_classes, witness_value_conflicts,
+            witness_action_conflicts, witness_value, witness_delta))
+        if size == 3:
+            witness_game = game
+    if witness_game is None:
+        raise ValueError("the memory witness needs the three-booking game")
+    key, left, right, left_value, right_value = _phase_memory_witness(
+        witness_game, memory_phi)
+    witness_delta = rows[0].witness_delta
+    if witness_delta <= 0:
+        raise ValueError("the coarse projection does not lose memory")
+    if left_value == right_value:
+        raise ValueError("the memory witness is not a real conflict")
+    witness = PhaseMemoryWitness(3, key, left, right, left_value, right_value,
+                                 witness_delta)
+    return PhaseCertificate(
+        known, checked[0], window, step, transition, window_mode, trips,
+        bounds, denominators, candidates, tuple(points), tuple(drops),
+        tuple(changes), types, tuple(rows), witness)
+
+
+def verify_phase_certificate(certificate: dict, catalogue, transition: int,
+                             profile, window: int, step: int,
+                             window_mode: str) -> int:
+    """Rebuild H_ELQ_19 and require the declared object field by field.
+
+    The reader does not trust the payload: it rebuilds the family, every value
+    of the sweep, the policy types, the regret census, the falls with their
+    critical integers and replays, and the 3/4/5 memory split.  Any changed
+    fraction, integer, state or sequence is refused.
+    """
+    if not isinstance(certificate, dict):
+        raise ValueError("the certificate is not an object")
+    payload = dict(certificate)
+    payload.pop("sha256", None)
+    if payload.get("politica") != MINIMAX_POLICY:
+        raise ValueError("the certificate is not a minimax certificate")
+    expected = phase_certificate(
+        catalogue, transition, profile, window, step, window_mode).as_dict()
+    if payload != expected:
+        raise ValueError("the certificate does not match the rebuilt model")
+    return 0

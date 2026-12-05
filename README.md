@@ -3305,6 +3305,77 @@ bounded game, not a claim about every possible arrival order.  The two
 counterexamples refute monotonicity; they do not classify the class counts
 away from this sweep.
 
+## A causal phase diagram
+
+H_ELQ_19 turns the same sweep into a causal object.  The certificate is
+`CERTIFICADO_FASE_CAUSAL.json`; `--certificado-fase-causal` emits it with its
+own standalone verifier, needs `--desde-json` and `--paquete-diagnostico`, and
+implies `--certificado-bellman`.  It adds only files.
+
+**19a, every fall has a cause.**  Each drop is charged to a critical integer
+`t_i` in one of the two windows.  A `superior` bound is crossed at
+`lambda = (B_i - t) / (B_i - b_i)`; an `inferior` bound at
+`lambda = t / a_i`.  The roots are exact rationals:
+
+| fall | loss | position | bound | `t_i` | root |
+| --- | --- | --- | --- | --- | --- |
+| `3/8 -> 27/70` | `97/510` | `0` | superior | `110` | `3/8` |
+| `31/70 -> 9/20` | `23/210` | `1` | inferior | `9` | `9/20` |
+| | | `2` | superior | `79` | `31/70` |
+| `49/75 -> 23/35` | `40/357` | `1` | superior | `76` | `49/75` |
+
+The middle fall is simultaneous: reverting either threshold alone restores the
+previous value, and only both together produce the drop.  The two roots
+`31/70` and `9/20` bracket the fall, which is why the certificate declares both
+integers instead of picking one.
+
+Each fall also carries an adversarial sequence `sigma*` that attains
+`V*(lambda-)` on the loose window and falls exactly to `V*(lambda+)` on the
+tight one:
+
+| fall | `sigma*` | ratio at `lambda-` | ratio at `lambda*` |
+| --- | --- | --- | --- |
+| `3/8 -> 27/70` | `(30, 45, 45)` | `150/150 = 1 >= 14/17` | `95/150 = 19/30` |
+| `31/70 -> 9/20` | `(30, 60, 90)` | `210/210 = 1 >= 19/30` | `110/210 = 11/21` |
+| `49/75 -> 23/35` | `(60, 90, 90)` | `170/170 = 1 >= 11/21` | `70/170 = 7/17` |
+
+**19b, the causal regret.**  At every one of the `211` candidates the
+certificate compares the optimum `V*` with the best online value `V^{pi*}`
+under the causal rule.  The regret `Delta = V* - V^{pi*}` is non-negative at
+all `211` points: `0` violations.  It is positive at exactly `20` points, in
+three exact sizes -- `23/210` at `9` points, `4/51` at `8` and `11/270` at
+`3` -- with maximum `23/210`.  The root policy has `2` signatures over the
+sweep and changes twice: at `2/5 -> 33/80` the value stays `19/30` (inside a
+plateau), and at `49/75 -> 23/35` it moves with the fall `11/21 -> 7/17`.
+So a policy transition is not the same event as a value drop, in either
+direction.
+
+**19c, memory is exact.**  Two projections are compared on `3`, `4` and `5`
+appointments.  The canonical `phi` keeps `remaining`, `busy`, `served` and
+`counts` and permutes identical stations: it reports `0` value conflicts and
+`0` action conflicts in every fibre, and `Delta_memoria(phi) = 0` with values
+`7/17`, `7/17` and `11/32` over `126`, `603` and `2396` classes.  The coarser
+`memory_phi = olvida_ocupacion`, which forgets `busy`, collapses to `63`,
+`170` and `408` classes and loses `79/357`, `79/357` and `103/672`.
+
+The witness is explicit at three appointments: the key `[2, 40, [1, 0, 0, 0]]`
+holds both `s1 = [[60, 100]], []` (value `11/21`) and
+`s2 = [], [[60, 100]]` (value `4/21`).  They are in the same fibre,
+`misma_clase = true`, but they are not bisimilar and the fibre loses
+`79/357`.  Zero memory is therefore a property of the canonical projection,
+not of every projection.
+
+**19d, the verifier.**  `verificar_fase_causal_autonomo.py` rebuilds the
+family from the header, recomputes every value, the regret census, the policy
+types, every fall with its critical integers and replays, and the `3/4/5`
+memory split.  It imports no package, runs under Python 3.9, returns `0` on the
+pristine certificate and `1` on a changed byte or on any changed field with a
+recomputed `sha256`.
+
+The frontier is again local: these are the declared `211` candidates, this
+family and this window.  The roots are the exact crossing points of the integer
+window bounds, not a claim that every rational `lambda` changes the value.
+
 ## Exactness
 
 Everything the library computes and returns is `int` or
@@ -3319,8 +3390,8 @@ located with `Fraction` and confirmed with `int`, floors included.
 ## Verification
 
 ```
-python -m unittest discover -s tests -t .     # 800 tests, 2,490 subtests
-exact-lattice-quantiles --self-test           # 182 checks, RC 0
+python -m unittest discover -s tests -t .     # 808 tests, 2,490 subtests
+exact-lattice-quantiles --self-test           # 186 checks, RC 0
 exact-lattice-quantiles median-oracle --max-period 6000    # 0 splits, RC 0
 exact-lattice-quantiles agenda-minimax --migrate --first 180 --last 360
 # no migration 4/9, rho_mig* 11/20, delta_irrev 19/180, congestion 351405, RC 0
@@ -3328,6 +3399,8 @@ exact-lattice-quantiles carrier-law --max-divisor 3000     # 245 gaps of 2999, R
 exact-lattice-quantiles carrier-law --max-divisor 6000     # rungs 1..6, 2 names on the top, RC 0
 python3 verificar_dual_minimax_autonomo.py CERTIFICADO_DUAL_MINIMAX.json
 # dual 14/17, memory 0, classes 1/80 before value 27/70: RC 0
+python3 verificar_fase_causal_autonomo.py CERTIFICADO_FASE_CAUSAL.json
+# 3 falls, 3 roots, 20 regrets, 2 policy changes, memory 0: RC 0
 ```
 
 The suite anchors each number quoted above to the function that produces it,
