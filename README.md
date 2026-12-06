@@ -4018,6 +4018,104 @@ the defect is measured on the `211 x 64` atlas, not on a continuous grid.  The
 or total-unimodularity statement, and the descending dominance is a measured
 fact on the `16` non-diagonal orbits, not a theorem about arbitrary orders.
 
+## The action-clique complex, the Reynolds split and the Pareto frontier
+
+H_ELQ_27 looks at the same `229` conflict groups from three exact angles.  The
+maximal action cliques are a *disjoint* partition of the classes, so the clique
+complex is a union of simplices whose Euler characteristic is just the number
+of cliques.  S3, which already permuted the three appointments in H_ELQ_26, now
+splits the `211 x 64` atlas into its three irreducible components by an exact
+Reynolds projection.  And the covering game of H_ELQ_25/26 is read primal-dual:
+the value is `1/k_g`, the gap is zero, and ordering the groups by ascending
+`k_g` gives a concave Pareto frontier.  The certificate is
+`CERTIFICADO_NERVIO_REYNOLDS_PARETO.json`;
+`--certificado-nervio-reynolds-pareto` emits it with its own standalone
+verifier, sits under `--paquete-diagnostico` with `--desde-json`, and implies
+`--certificado-bellman`.  It adds only files.
+
+**27a, the nerve is a disjoint union of simplices.**  In each non-terminal
+group join two classes when their optimal action sets `A*(s)` meet.  H_ELQ_26
+showed the minimum-cover vectors induce the maximal cliques.  H_ELQ_27 checks
+the stronger fact: those maximal cliques are *pairwise disjoint* and cover every
+class exactly once, so the clique complex is the disjoint union of `m = k_g`
+simplices (one per maximal clique).  A disjoint union of `m` contractible
+simplices has `chi = m`, reduced Euler `m - 1`, and Mobius sum
+`sum_{F != empty} (-1)^|F| = -m`.  Per level:
+
+| citas | grupos | no triviales | maximales | caras | chi | Euler red. | Mobius | cliques por tamano |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `3` | `20` | `12` | `38` | `42` | `38` | `18` | `-38` | `{1:36, 2:2}` |
+| `4` | `64` | `39` | `152` | `154` | `152` | `88` | `-152` | `{1:151, 2:1}` |
+| `5` | `145` | `103` | `476` | `482` | `476` | `331` | `-476` | `{1:473, 2:3}` |
+
+Over the `229` groups that is `666` maximal cliques, `678` faces (all
+dimension at most one, `660` edges of size one and `6` of size two), `chi =
+666`, reduced Euler `437 = 666 - 229`, and Mobius `-666 = -chi`; the
+identities `chi = -Mobius` and `Euler red. = chi - grupos` hold in every group.
+
+**27b, the Reynolds split.**  S3 permutes the three positions of the `64`
+duration sequences, so it acts on the `211 x 64` atlas by permuting columns.
+The group algebra splits the ambient `64`-dimensional space into the trivial
+representation (multiplicity `20`, dimension `20`), the sign representation
+(multiplicity `4`, dimension `4`) and the standard representation
+(multiplicity `20`, dimension `40`), and the three add to `64`.  The Reynolds
+projectors are symmetric, idempotent, pairwise orthogonal and sum to the
+identity.  Projecting the atlas:
+
+| componente | mult. | dim. | rango | norma al cuadrado | columnas soporte | orbitas soporte |
+| --- | --- | --- | --- | --- | --- | --- |
+| trivial | `20` | `20` | `10` | `246203960/3` | `50` | `14` |
+| signo | `4` | `4` | `0` | `0` | `0` | `0` |
+| estandar | `20` | `40` | `4` | `22402/3` | `15` | `5` |
+
+The sign component is *exactly zero* (`X Pi_sign = 0`, rank `0`, norm `0`): the
+atlas is sign-invariant under S3.  The ranks are `10 + 0 + 4 = 14` against a
+total rank `11`, so the images overlap by `3` and `rango_aditivo` is false —
+the isotypic pieces are not independent on `X`.  Parseval holds:
+`246203960/3 + 0 + 22402/3 = 82075454`, the squared Frobenius norm of `X`.
+
+**27c, primal-dual and the Pareto frontier.**  For each of the `229` groups the
+covering game has value `k_g` in its primal (minimum cover) and `k_g` in its
+dual (maximum packing).  The uniform strategy on the cover covers every class
+at least `1/k_g` times; the uniform strategy on the packing loads every vector
+at most `1/k_g` times.  Both normalized bounds equal `1/k_g`, so the gap is
+zero, the value is exactly `1/k_g`, and the witness strategies are integral, in
+all `229` groups (`154` non-trivial) — the same saddle H_ELQ_26 found, now as a
+min-max equality.  The `k_g` histogram is
+`{1:75, 2:59, 3:29, 4:28, 5:11, 6:10, 7:6, 8:2, 9:3, 10:2, 11:1, 12:1,
+13:1, 18:1}`.
+
+Summing `1/k_g` in *ascending* `k_g` gives the concave, strictly increasing
+frontier `C(m) = sum_{i<=m} 1/k_i`, which banks the largest gains first.  Its
+breakpoints `(m, k_g, C(m))` are
+
+```
+(75, 1, 75)          (134, 2, 209/2)      (163, 3, 685/6)
+(191, 4, 727/6)      (202, 5, 3701/30)    (212, 6, 3751/30)
+(218, 7, 26437/210)  (220, 8, 52979/420)  (223, 9, 53119/420)
+(225, 10, 53203/420) (226, 11, 585653/4620) (227, 12, 97673/770)
+(228, 13, 1270519/10010) (229, 18, 5719838/45045)
+```
+
+and `C(229) = 5719838/45045` is the harmonic mass H_ELQ_26 already reported.
+
+**27d, the verifier.**  `verificar_nervio_reynolds_pareto_autonomo.py` rebuilds
+the family from the header, recomputes the disjoint-clique partition, the exact
+Reynolds projectors and ranks, the primal-dual gap and the Pareto frontier,
+imports no package, runs under Python 3.9, returns `0` on the pristine
+certificate and `1` on a changed byte or on any changed field with a recomputed
+`sha256`.
+
+The frontier is local and honest.  The partition of classes by maximal action
+cliques is measured on these `229` groups, not proved for an arbitrary
+compatibility graph; the Euler and Mobius identities are consequences of that
+measured partition, not of Helly's theorem in general.  The Reynolds split is
+the action of S3 on these `64` sequences and this `211 x 64` atlas, not a
+statement about every time grid.  The `1/k_g` saddle reuses the constructive
+uniform strategies, so it is one primal-dual pair, not a uniqueness or
+total-unimodularity claim.  The Pareto frontier is the cumulative `1/k` under a
+chosen ascending order, not the solution of a continuous optimization.
+
 ## Exactness
 
 Everything the library computes and returns is `int` or
@@ -4032,8 +4130,8 @@ located with `Fraction` and confirmed with `int`, floors included.
 ## Verification
 
 ```
-python -m unittest discover -s tests -t .     # 877 tests, 2,490 subtests
-exact-lattice-quantiles --self-test           # 226 checks, RC 0
+python -m unittest discover -s tests -t .     # 885 tests, 2,490 subtests
+exact-lattice-quantiles --self-test           # 230 checks, RC 0
 exact-lattice-quantiles median-oracle --max-period 6000    # 0 splits, RC 0
 exact-lattice-quantiles agenda-minimax --migrate --first 180 --last 360
 # no migration 4/9, rho_mig* 11/20, delta_irrev 19/180, congestion 351405, RC 0
@@ -4057,6 +4155,8 @@ python3 verificar_simetria_s3_minimax_autonomo.py CERTIFICADO_SIMETRIA_S3_Y_MINI
 # cover = packing 229, chain 126>100>84>68>66>48, S3 defect 12 -> 0, gap 0: RC 0
 python3 verificar_politica_burnside_universal_autonomo.py CERTIFICADO_POLITICA_BURNSIDE_UNIVERSAL.json
 # cliques 666 = maximal 666, Burnside 20, defect 644/159, 1/k in 229: RC 0
+python3 verificar_nervio_reynolds_pareto_autonomo.py CERTIFICADO_NERVIO_REYNOLDS_PARETO.json
+# chi 666, Euler red. 437, Mobius -666, ranks 10/0/4, Pareto 5719838/45045: RC 0
 ```
 
 The suite anchors each number quoted above to the function that produces it,

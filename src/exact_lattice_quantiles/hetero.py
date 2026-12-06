@@ -4544,6 +4544,61 @@ def _politica_burnside_sheet_lines(table) -> list[str]:
     ]
 
 
+def _nervio_reynolds_pareto_sheet_lines(table) -> list[str]:
+    """The H_ELQ_27 block of the sheet, from the certificate itself."""
+    nerve = "; ".join(
+        "%d citas: %d grupos (%d no triviales), %d cliques maximales, "
+        "%d caras, chi %d, Euler reducido %d, Mobius %d, maxdim %d, "
+        "particion %s"
+        % (row.size, row.groups, row.nontrivial, row.maximal, row.faces,
+           row.euler, row.euler_reduced, row.mobius, row.maxdim,
+           "si" if row.partition else "no")
+        for row in table.nerve)
+    reynolds = table.reynolds_invariants
+    dual = table.primal_dual_invariants
+    pareto = table.pareto_invariants
+    return [
+        "",
+        "## Nervio de Helly-Mobius, descomposicion de Reynolds y frontera de "
+        "Pareto (H_ELQ_27)",
+        "",
+        "- Nervio de Helly-Mobius: " + nerve
+        + "; sobre los " + str(table.nerve_invariants["grupos"])
+        + " grupos chi " + str(table.nerve_invariants["euler"])
+        + " = -Mobius, Euler reducido "
+        + str(table.nerve_invariants["euler_reducido"])
+        + " = chi - grupos.",
+        "- Descomposicion de Reynolds: dimensiones "
+        + ", ".join("%s:%d" % (name, value)
+                    for name, value in reynolds["dimensiones"].items())
+        + " (suma " + str(reynolds["dimension_suma"])
+        + "); rangos " + ", ".join("%s:%d" % (name, value)
+                                   for name, value in reynolds["rangos"].items())
+        + " con solapamiento " + str(reynolds["solapamiento"])
+        + "; normas al cuadrado "
+        + ", ".join("%s:%s" % (name, value)
+                    for name, value in reynolds["normas"].items())
+        + " (Parseval " + ("si" if reynolds["parseval"] else "no") + ").",
+        "- Primal-dual: " + str(dual["grupos"]) + " grupos ("
+        + str(dual["no_triviales"]) + " no triviales), maximo k "
+        + str(dual["maximo_k"]) + ", brecha " + str(dual["brecha"])
+        + ", cobertura minima " + str(dual["cobertura_minima"])
+        + ", carga maxima " + str(dual["carga_maxima"])
+        + ", dualidad fuerte "
+        + ("si" if dual["dualidad_fuerte"] else "no")
+        + ", estrategias integrales "
+        + ("si" if dual["estrategias_integrales"] else "no") + ".",
+        "- Frontera de Pareto: " + str(pareto["puntos_de_ruptura"])
+        + " puntos de ruptura sobre " + str(pareto["grupos"])
+        + " grupos, k de " + str(pareto["minimo_k"]) + " a "
+        + str(pareto["maximo_k"]) + ", C(229) = " + str(pareto["c_total"])
+        + ", concava " + ("si" if pareto["concava"] else "no")
+        + ", monotona " + ("si" if pareto["monotona"] else "no") + ".",
+        "- `python3 verificar_nervio_reynolds_pareto_autonomo.py "
+        "CERTIFICADO_NERVIO_REYNOLDS_PARETO.json` -> RC 0.",
+    ]
+
+
 def _seal(payload: dict[str, object]) -> str:
     """The canonical JSON of a certificate with its own sha256, plus newline."""
     sealed = dict(payload)
@@ -4571,7 +4626,8 @@ def hetero_package(catalogue: tuple[int, ...] | list[int], transition: int,
                    spectrum: bool = False,
                    transicion01: bool = False,
                    simetria_s3: bool = False,
-                   politica_burnside_universal: bool = False
+                   politica_burnside_universal: bool = False,
+                   nervio_reynolds_pareto: bool = False
                    ) -> dict[str, str]:
     """The deterministic artifacts of the heterogeneous diagnostic.
 
@@ -4647,6 +4703,9 @@ def hetero_package(catalogue: tuple[int, ...] | list[int], transition: int,
                          "Bellman certificate")
     if politica_burnside_universal and not certificate:
         raise ValueError("the Burnside and universal saddle certificate needs "
+                         "the Bellman certificate")
+    if nervio_reynolds_pareto and not certificate:
+        raise ValueError("the nerve, Reynolds and Pareto certificate needs "
                          "the Bellman certificate")
     if certificate and policy not in MIGRATION_POLICIES:
         raise ValueError("the Bellman certificate needs a migration policy")
@@ -4851,6 +4910,20 @@ def hetero_package(catalogue: tuple[int, ...] | list[int], transition: int,
             _POLITICA_BURNSIDE_UNIVERSAL_VERIFIER_TEXT)
         sheet = [files["HOJA_HETEROGENEA.md"].rstrip("\n")]
         sheet.extend(_politica_burnside_sheet_lines(burnside_table))
+        files["HOJA_HETEROGENEA.md"] = "\n".join(sheet) + "\n"
+    if nervio_reynolds_pareto:
+        from .minimax import nervio_reynolds_pareto_certificate
+
+        known = _durations(catalogue)
+        stations = station_catalogues(known, catalogues)
+        nerve_table = nervio_reynolds_pareto_certificate(
+            known, transition, stations, window, 30, "holgada")
+        files["CERTIFICADO_NERVIO_REYNOLDS_PARETO.json"] = _seal(
+            nerve_table.as_dict())
+        files["verificar_nervio_reynolds_pareto_autonomo.py"] = (
+            _NERVIO_REYNOLDS_PARETO_VERIFIER_TEXT)
+        sheet = [files["HOJA_HETEROGENEA.md"].rstrip("\n")]
+        sheet.extend(_nervio_reynolds_pareto_sheet_lines(nerve_table))
         files["HOJA_HETEROGENEA.md"] = "\n".join(sheet) + "\n"
     return files
 
@@ -20253,3 +20326,753 @@ def _build_politica_burnside_universal_verifier_text() -> str:
 
 _POLITICA_BURNSIDE_UNIVERSAL_VERIFIER_TEXT = (
     _build_politica_burnside_universal_verifier_text())
+
+
+_NERVIO_REYNOLDS_PARETO_DOCSTRING = r'''#!/usr/bin/env python3
+"""Verificador autonomo del nervio de Helly-Mobius, la descomposicion de
+Reynolds bajo S3 y la frontera de Pareto primal-dual H_ELQ_27.
+
+Uso: python3 verificar_nervio_reynolds_pareto_autonomo.py CERTIFICADO_NERVIO_REYNOLDS_PARETO.json
+Sale 0 si las cliques maximales particionan las clases (chi 666, Euler
+reducido 437, Mobius -666), S3 descompone las 64 secuencias en trivial +
+signo + estandar con rangos (10, 0, 4) y normas al cuadrado que suman
+82075454, los 229 juegos de cubrimiento tienen brecha cero con valor 1/k, la
+frontera concava acumula 5719838/45045 y el sha256 coincide; 1 si no.  No
+importa el paquete: recalcula el modelo desde el encabezado.  La ventana
+holgada no usa el paso, asi que el certificado lo fija en 30.
+"""
+'''
+
+
+_NERVIO_REYNOLDS_PARETO_EXTRA_SOURCE = r'''
+
+NERVE_DEFINITION = (
+    "en cada grupo no terminal de clases de phi_min-global, las cliques "
+    "maximales del grafo de compatibilidad de acciones son disjuntas dos a "
+    "dos y particionan las clases; el complejo de cliques es la union "
+    "disjunta de m = k_g simplices, luego chi = m, el Euler reducido por "
+    "grupo vale m-1 y la suma de Mobius suma_{F != vacio} (-1)^|F| = -m. "
+    "Sobre los 229 grupos chi = 666, el Euler reducido vale 437 y Mobius "
+    "-666, con chi = -Mobius en cada grupo y Euler reducido = chi - grupos")
+REYNOLDS_DEFINITION = (
+    "S3 actua sobre las 64 secuencias de duraciones permutando las tres "
+    "posiciones y descompone el espacio ambiente en trivial + signo + "
+    "estandar con multiplicidades (20, 4, 20) y dimensiones 20 + 4 + 40 = "
+    "64. Los proyectores de Reynolds son simetricos, idempotentes, "
+    "ortogonales y suman la identidad. Sobre el atlas 211 x 64, X Pi_signo = "
+    "0; los rangos (trivial, signo, estandar) son (10, 0, 4) frente al rango "
+    "total 11, de modo que la suma 14 supera al total en un solapamiento 3, "
+    "y las normas al cuadrado 246203960/3, 0 y 22402/3 suman 82075454")
+PRIMAL_DUAL_DEFINITION = (
+    "en los 229 grupos el juego de cubrimiento tiene valor primal k_g y "
+    "dual k_g: la cubierta minima de tamano k_g y el packing maximo de "
+    "tamano k_g dan cota inferior min cobertura / k_g = 1/k_g y cota "
+    "superior max carga / k_g = 1/k_g. La brecha es cero en los 229 grupos, "
+    "la cobertura minima y la carga maxima valen 1 en todos ellos y las "
+    "estrategias normalizadas son integrales, luego el valor normalizado "
+    "exacto es 1/k_g")
+PARETO_DEFINITION = (
+    "ordenando los 229 grupos por k_g ascendente la frontera de Pareto "
+    "C(m) = suma_{i<=m} 1/k_i acumula primero las ganancias mayores y es "
+    "concava y estrictamente creciente. Los puntos de ruptura son m = 75, "
+    "134, 163, 191, 202, 212, 218, 220, 223, 225, 226, 227, 228 y 229, y "
+    "C(229) = 5719838/45045")
+
+PERMUTATIONS = (
+    ("e", (0, 1, 2)),
+    ("tau12", (1, 0, 2)),
+    ("tau13", (2, 1, 0)),
+    ("tau23", (0, 2, 1)),
+    ("sigma123", (1, 2, 0)),
+    ("sigma132", (2, 0, 1)),
+)
+SIGN = {"e": 1, "tau12": -1, "tau13": -1, "tau23": -1,
+        "sigma123": 1, "sigma132": 1}
+
+
+def binomial(n, k):
+    if k < 0 or k > n:
+        return 0
+    result = 1
+    for step in range(1, k + 1):
+        result = result * (n - k + step) // step
+    return result
+
+
+def rank(matrix):
+    if not matrix:
+        return 0
+    rows = [[Fraction(value) for value in row] for row in matrix]
+    nrows = len(rows)
+    ncols = len(rows[0])
+    position = 0
+    for column in range(ncols):
+        pivot = None
+        for row in range(position, nrows):
+            if rows[row][column] != 0:
+                pivot = row
+                break
+        if pivot is None:
+            continue
+        rows[position], rows[pivot] = rows[pivot], rows[position]
+        value = rows[position][column]
+        rows[position] = [entry / value for entry in rows[position]]
+        for row in range(nrows):
+            if row != position and rows[row][column] != 0:
+                factor = rows[row][column]
+                rows[row] = [rows[row][index]
+                             - factor * rows[position][index]
+                             for index in range(ncols)]
+        position += 1
+        if position == nrows:
+            break
+    return position
+
+
+def maximal_action_cliques(group):
+    actions = [set(transition_vectors(signature)) for signature in group]
+    count = len(group)
+    common = [set() for _ in range(count)]
+    for left in range(count):
+        for right in range(left + 1, count):
+            if actions[left] & actions[right]:
+                common[left].add(right)
+                common[right].add(left)
+    out = []
+
+    def walk(chosen, candidates, excluded):
+        if not candidates and not excluded:
+            out.append(tuple(sorted(chosen)))
+            return
+        union = candidates | excluded
+        pivot = (min(union, key=lambda vertex: (
+            -len(candidates & common[vertex]), vertex)) if union else None)
+        allowed = candidates - (common[pivot] if pivot is not None else set())
+        for vertex in sorted(allowed):
+            walk(chosen | {vertex}, candidates & common[vertex],
+                 excluded & common[vertex])
+            candidates.remove(vertex)
+            excluded.add(vertex)
+
+    walk(set(), set(range(count)), set())
+    return tuple(out)
+
+
+def permute_sequence(sequence, permutation):
+    return tuple(sequence[position] for position in permutation)
+
+
+def sequence_orbits(sequences):
+    orbits = {}
+    for sequence in sequences:
+        orbits.setdefault(tuple(sorted(sequence)), []).append(sequence)
+    return orbits
+
+
+def inverse_permutation(position):
+    inverse = [0, 0, 0]
+    for index, value in enumerate(position):
+        inverse[value] = index
+    return tuple(inverse)
+
+
+def s3_project(kind, vector, sequences, index):
+    size = len(sequences)
+    if kind == "std":
+        trivial = s3_project("triv", vector, sequences, index)
+        sign = s3_project("sgn", vector, sequences, index)
+        return [vector[position] - trivial[position] - sign[position]
+                for position in range(size)]
+    out = [Fraction(0, 1)] * size
+    for name, permutation in PERMUTATIONS:
+        inverse = inverse_permutation(permutation)
+        weight = Fraction(1, 6)
+        if kind == "sgn":
+            weight = Fraction(SIGN[name], 6)
+        for position, sequence in enumerate(sequences):
+            source = tuple(sequence[inverse[axis]] for axis in range(3))
+            out[position] += weight * vector[index[source]]
+    return out
+
+
+def projector_matrices(sequences):
+    size = len(sequences)
+    index = dict((sequence, position)
+                 for position, sequence in enumerate(sequences))
+    count = {"triv": [[0] * size for _ in range(size)],
+             "sgn": [[0] * size for _ in range(size)]}
+    for name, permutation in PERMUTATIONS:
+        sign = SIGN[name]
+        for source, sequence in enumerate(sequences):
+            target = tuple(sequence[permutation[axis]] for axis in range(3))
+            position = index[target]
+            count["triv"][source][position] += 1
+            count["sgn"][source][position] += sign
+    standard = [[6 * (1 if left == right else 0)
+                 - count["triv"][left][right] - count["sgn"][left][right]
+                 for right in range(size)] for left in range(size)]
+    return {"triv": count["triv"], "sgn": count["sgn"], "std": standard}
+
+
+def matrix_product(left, right):
+    inner = len(right)
+    columns = len(right[0])
+    return [[sum(left[row][step] * right[step][column]
+                 for step in range(inner))
+             for column in range(columns)]
+            for row in range(len(left))]
+
+
+def projector_checks(sequences):
+    size = len(sequences)
+    scaled = projector_matrices(sequences)
+    identity = [[6 * (1 if left == right else 0) for right in range(size)]
+                for left in range(size)]
+    zero = [[0] * size for _ in range(size)]
+    kinds = ("triv", "sgn", "std")
+    symmetric = all(
+        scaled[kind][left][right] == scaled[kind][right][left]
+        for kind in kinds for left in range(size) for right in range(size))
+    idempotent = all(
+        matrix_product(scaled[kind], scaled[kind])
+        == [[6 * value for value in row] for row in scaled[kind]]
+        for kind in kinds)
+    orthogonal = all(
+        matrix_product(scaled[left], scaled[right]) == zero
+        for left in kinds for right in kinds if left != right)
+    total = [[scaled["triv"][left][right] + scaled["sgn"][left][right]
+              + scaled["std"][left][right] for right in range(size)]
+             for left in range(size)]
+    return {
+        "simetricos": symmetric,
+        "idempotentes": idempotent,
+        "ortogonales": orthogonal,
+        "suman_identidad": total == identity,
+    }
+
+
+def nerve_rows(levels):
+    rows = []
+    total_groups = 0
+    total_nontrivial = 0
+    total_maximal = 0
+    total_faces = 0
+    total_euler = 0
+    total_reduced = 0
+    total_mobius = 0
+    global_maxdim = 0
+    all_partition = True
+    all_discrete = True
+    all_helly = True
+    all_euler_identity = True
+    all_cover = True
+    for level in levels:
+        signatures = level["signatures"]
+        by_group = level["groups"]
+        groups = 0
+        nontrivial = 0
+        maximal_total = 0
+        faces_total = 0
+        euler_total = 0
+        reduced_total = 0
+        mobius_total = 0
+        level_maxdim = 0
+        level_partition = True
+        level_discrete = True
+        level_euler_identity = True
+        level_cover = True
+        histogram = {}
+        witness = None
+        best = -1
+        for key in sorted(by_group, key=lambda item: (item[0], item[1])):
+            members = by_group[key]
+            if key[0] == 0 or signatures[members[0]][0] == "t":
+                continue
+            group = [signatures[class_id] for class_id in members]
+            maximal = maximal_action_cliques(group)
+            count = len(maximal)
+            sizes = [len(clique) for clique in maximal]
+            cover, vector = minimum_cover(group)
+            faces = 0
+            euler = 0
+            mobius = 0
+            for size in sizes:
+                histogram[size] = histogram.get(size, 0) + 1
+                level_maxdim = max(level_maxdim, size - 1)
+                for radius in range(1, size + 1):
+                    face = binomial(size, radius)
+                    faces += face
+                    euler += (-1) ** (radius - 1) * face
+                    mobius += (-1) ** radius * face
+            covered = [0] * len(group)
+            for clique in maximal:
+                for index in clique:
+                    covered[index] += 1
+            partition = (len(group) > 0
+                         and all(hits == 1 for hits in covered))
+            distinct = (len(set(frozenset(clique) for clique in maximal))
+                        == count)
+            discrete = partition and distinct
+            helly = partition
+            if not partition:
+                level_partition = False
+                all_partition = False
+            if not discrete:
+                all_discrete = False
+                level_discrete = False
+            if not helly:
+                all_helly = False
+            euler_identity = euler == count and mobius == -count
+            if not euler_identity:
+                level_euler_identity = False
+                all_euler_identity = False
+            if cover != count:
+                level_cover = False
+                all_cover = False
+            groups += 1
+            if cover > 1:
+                nontrivial += 1
+            maximal_total += count
+            faces_total += faces
+            euler_total += euler
+            reduced_total += euler - 1
+            mobius_total += mobius
+            if cover > best:
+                best = cover
+                witness = {
+                    "restantes": int(key[0]),
+                    "valor": fraction_text(key[1]),
+                    "clases": int(len(group)),
+                    "k": int(cover),
+                    "maximales": int(count),
+                    "tamanos": [int(size) for size in sizes],
+                    "caras": int(faces),
+                    "euler": int(euler),
+                    "euler_reducido": int(euler - 1),
+                    "mobius": int(mobius),
+                    "cliques": [[int(index) for index in clique]
+                                for clique in maximal],
+                }
+        total_groups += groups
+        total_nontrivial += nontrivial
+        total_maximal += maximal_total
+        total_faces += faces_total
+        total_euler += euler_total
+        total_reduced += reduced_total
+        total_mobius += mobius_total
+        global_maxdim = max(global_maxdim, level_maxdim)
+        rows.append({
+            "citas": int(level["size"]),
+            "grupos": int(groups),
+            "no_triviales": int(nontrivial),
+            "maximales": int(maximal_total),
+            "caras": int(faces_total),
+            "euler": int(euler_total),
+            "euler_reducido": int(reduced_total),
+            "mobius": int(mobius_total),
+            "maxdim": int(level_maxdim),
+            "particion": bool(level_partition),
+            "nervio_discreto": bool(level_discrete),
+            "helly": bool(level_partition),
+            "identidad_euler": bool(level_euler_identity),
+            "cubierta_igual_cliques": bool(level_cover),
+            "histograma": dict((str(size), int(count))
+                               for size, count in sorted(histogram.items())),
+            "testigo": witness if witness is not None else {},
+        })
+    invariants = {
+        "grupos": int(total_groups),
+        "no_triviales": int(total_nontrivial),
+        "maximales": int(total_maximal),
+        "caras": int(total_faces),
+        "euler": int(total_euler),
+        "euler_reducido": int(total_reduced),
+        "mobius": int(total_mobius),
+        "maxdim": int(global_maxdim),
+        "particion": bool(all_partition),
+        "nervio_discreto": bool(all_discrete),
+        "helly": bool(all_helly),
+        "identidad_euler": bool(all_euler_identity),
+        "cubierta_igual_cliques": bool(all_cover),
+        "euler_es_menos_mobius": bool(total_euler == -total_mobius),
+        "reducido_es_euler_menos_grupos": bool(
+            total_reduced == total_euler - total_groups),
+    }
+    return tuple(rows), invariants
+
+
+def reynolds_rows(sequences, matrix):
+    index = dict((sequence, position)
+                 for position, sequence in enumerate(sequences))
+    size = len(sequences)
+    fixed = []
+    for name, permutation in PERMUTATIONS:
+        hits = sum(1 for sequence in sequences
+                   if permute_sequence(sequence, permutation) == sequence)
+        fixed.append((name, hits))
+    trivial_multiplicity = Fraction(sum(hits for _, hits in fixed), 6)
+    sign_total = sum(SIGN[name] * hits for name, hits in fixed)
+    sign_multiplicity = Fraction(sign_total, 6)
+    standard_multiplicity = ((size - trivial_multiplicity
+                              - sign_multiplicity) // 2)
+    multiplicities = {
+        "trivial": int(trivial_multiplicity),
+        "signo": int(sign_multiplicity),
+        "estandar": int(standard_multiplicity),
+    }
+    dimensions = {
+        "trivial": int(trivial_multiplicity),
+        "signo": int(sign_multiplicity),
+        "estandar": int(2 * standard_multiplicity),
+    }
+    components = (("trivial", "triv"), ("signo", "sgn"),
+                  ("estandar", "std"))
+    images = {}
+    for label, kind in components:
+        images[kind] = [s3_project(kind, [Fraction(value) for value in row],
+                                   sequences, index)
+                        for row in matrix]
+    orbits = sequence_orbits(sequences)
+    rows = []
+    norms = {}
+    ranks = {}
+    support_columns = {}
+    support_orbits = {}
+    for label, kind in components:
+        projection = images[kind]
+        norm = sum(value * value for row in projection for value in row)
+        value_rank = rank(projection)
+        columns = sum(1 for column in range(size)
+                      if any(projection[row][column] != 0
+                             for row in range(len(projection))))
+        live = sum(1 for members in orbits.values()
+                   if any(any(projection[row][index[member]] != 0
+                              for row in range(len(projection)))
+                          for member in members))
+        norms[label] = norm
+        ranks[label] = value_rank
+        support_columns[label] = columns
+        support_orbits[label] = live
+        rows.append({
+            "componente": label,
+            "multiplicidad": int(multiplicities[label]),
+            "dimension": int(dimensions[label]),
+            "rango": int(value_rank),
+            "norma": fraction_text(norm),
+            "columnas_soporte": int(columns),
+            "orbitas_soporte": int(live),
+        })
+    rank_total = rank([[Fraction(value) for value in row] for row in matrix])
+    rank_sum = sum(ranks.values())
+    norms_total = sum(norms.values(), Fraction(0, 1))
+    reference = sum(value * value for row in matrix for value in row)
+    reconstruction = True
+    for row in range(len(matrix)):
+        for column in range(size):
+            rebuilt = (images["triv"][row][column]
+                       + images["sgn"][row][column]
+                       + images["std"][row][column])
+            if rebuilt != matrix[row][column]:
+                reconstruction = False
+    checks = projector_checks(sequences)
+    invariants = {
+        "secuencias": int(size),
+        "puntos_fijos": dict((name, int(hits)) for name, hits in fixed),
+        "multiplicidades": multiplicities,
+        "dimensiones": dimensions,
+        "dimension_ambiente": int(size),
+        "dimension_suma": int(sum(dimensions.values())),
+        "rangos": {"total": int(rank_total),
+                   "trivial": int(ranks["trivial"]),
+                   "signo": int(ranks["signo"]),
+                   "estandar": int(ranks["estandar"])},
+        "rango_suma": int(rank_sum),
+        "solapamiento": int(rank_sum - rank_total),
+        "rango_aditivo": bool(rank_sum == rank_total),
+        "normas": dict((label, fraction_text(value))
+                       for label, value in norms.items()),
+        "norma_componentes": fraction_text(norms_total),
+        "norma_total": fraction_text(reference),
+        "parseval": bool(norms_total == reference),
+        "reconstruccion": bool(reconstruction),
+        "proyectores_simetricos": bool(checks["simetricos"]),
+        "proyectores_idempotentes": bool(checks["idempotentes"]),
+        "proyectores_ortogonales": bool(checks["ortogonales"]),
+        "proyectores_suman_identidad": bool(checks["suman_identidad"]),
+        "signo_nulo": bool(ranks["signo"] == 0 and norms["signo"] == 0),
+        "columnas_soporte": dict((label, int(value))
+                                 for label, value
+                                 in support_columns.items()),
+        "orbitas_soporte": dict((label, int(value))
+                                for label, value in support_orbits.items()),
+    }
+    return tuple(rows), invariants
+
+
+def primal_dual_rows(levels):
+    rows = []
+    total_groups = 0
+    total_nontrivial = 0
+    max_k = 0
+    min_coverage = None
+    max_load = None
+    total_gap = Fraction(0, 1)
+    all_strong = True
+    all_integral = True
+    for level in levels:
+        signatures = level["signatures"]
+        by_group = level["groups"]
+        groups = 0
+        nontrivial = 0
+        level_max_k = 0
+        level_min_coverage = None
+        level_max_load = None
+        level_gap = Fraction(0, 1)
+        level_strong = True
+        level_integral = True
+        histogram = {}
+        witness = None
+        for key in sorted(by_group, key=lambda item: (item[0], item[1])):
+            members = by_group[key]
+            if key[0] == 0 or signatures[members[0]][0] == "t":
+                continue
+            group = [signatures[class_id] for class_id in members]
+            cover, vector = minimum_cover(group)
+            packing = maximum_packing_set(group)
+            candidates = set()
+            for signature in group:
+                candidates.update(transition_vectors(signature))
+            coverage = [sum(1 for candidate in vector
+                            if covered_by(signature, candidate))
+                        for signature in group]
+            load = [sum(1 for index in packing
+                        if covered_by(group[index], candidate))
+                    for candidate in sorted(candidates)]
+            lower = Fraction(min(coverage), cover)
+            upper = Fraction(max(load), cover)
+            expected = Fraction(1, cover)
+            level_gap += upper - lower
+            groups += 1
+            if cover > 1:
+                nontrivial += 1
+            level_max_k = max(level_max_k, cover)
+            coverage_minimum = min(coverage)
+            load_maximum = max(load)
+            level_min_coverage = (coverage_minimum
+                                  if level_min_coverage is None
+                                  else min(level_min_coverage,
+                                           coverage_minimum))
+            level_max_load = (load_maximum if level_max_load is None
+                              else max(level_max_load, load_maximum))
+            histogram[cover] = histogram.get(cover, 0) + 1
+            if lower != upper:
+                level_strong = False
+                all_strong = False
+            if lower != expected or upper != expected:
+                level_integral = False
+                all_integral = False
+            if witness is None or cover > witness["k"]:
+                witness = {
+                    "restantes": int(key[0]),
+                    "valor": fraction_text(key[1]),
+                    "clases": int(len(group)),
+                    "k": int(cover),
+                    "cover": [list(candidate) for candidate in vector],
+                    "packing": [int(index) for index in packing],
+                    "cobertura": [int(value) for value in coverage],
+                    "carga": [int(value) for value in load],
+                    "cota_inferior": fraction_text(lower),
+                    "cota_superior": fraction_text(upper),
+                }
+        total_groups += groups
+        total_nontrivial += nontrivial
+        max_k = max(max_k, level_max_k)
+        total_gap += level_gap
+        min_coverage = (level_min_coverage if min_coverage is None
+                        else min(min_coverage, level_min_coverage))
+        max_load = (level_max_load if max_load is None
+                    else max(max_load, level_max_load))
+        rows.append({
+            "citas": int(level["size"]),
+            "grupos": int(groups),
+            "no_triviales": int(nontrivial),
+            "maximo_k": int(level_max_k),
+            "cobertura_minima": int(level_min_coverage
+                                    if level_min_coverage is not None
+                                    else 0),
+            "carga_maxima": int(level_max_load
+                                if level_max_load is not None else 0),
+            "brecha": fraction_text(level_gap),
+            "dualidad_fuerte": bool(level_strong),
+            "estrategias_integrales": bool(level_integral),
+            "histograma": dict((str(k), int(count))
+                               for k, count in sorted(histogram.items())),
+            "testigo": witness if witness is not None else {},
+        })
+    invariants = {
+        "grupos": int(total_groups),
+        "no_triviales": int(total_nontrivial),
+        "maximo_k": int(max_k),
+        "cobertura_minima": int(min_coverage)
+        if min_coverage is not None else 0,
+        "carga_maxima": int(max_load) if max_load is not None else 0,
+        "brecha": fraction_text(total_gap),
+        "brecha_cero": bool(total_gap == 0),
+        "dualidad_fuerte": bool(all_strong),
+        "estrategias_integrales": bool(all_integral),
+        "cobertura_unitaria": bool(min_coverage == 1),
+        "carga_unitaria": bool(max_load == 1),
+    }
+    return tuple(rows), invariants
+
+
+def pareto_rows(levels):
+    histogram = {}
+    for level in levels:
+        signatures = level["signatures"]
+        by_group = level["groups"]
+        for key in sorted(by_group, key=lambda item: (item[0], item[1])):
+            members = by_group[key]
+            if key[0] == 0 or signatures[members[0]][0] == "t":
+                continue
+            group = [signatures[class_id] for class_id in members]
+            cover, _ = minimum_cover(group)
+            histogram[cover] = histogram.get(cover, 0) + 1
+    rows = []
+    cumulative = Fraction(0, 1)
+    points = 0
+    previous_gain = None
+    concave = True
+    monotone = True
+    for k in sorted(histogram):
+        gain = Fraction(1, k)
+        if previous_gain is not None and gain > previous_gain:
+            concave = False
+        previous_gain = gain
+        for _ in range(histogram[k]):
+            cumulative += gain
+            points += 1
+            if cumulative <= 0:
+                monotone = False
+        rows.append({
+            "puntos": int(points),
+            "k": int(k),
+            "c": fraction_text(cumulative),
+        })
+    invariants = {
+        "grupos": int(points),
+        "minimo_k": int(min(histogram)) if histogram else 0,
+        "maximo_k": int(max(histogram)) if histogram else 0,
+        "puntos_de_ruptura": int(len(rows)),
+        "c_total": fraction_text(cumulative),
+        "concava": bool(concave),
+        "monotona": bool(monotone),
+        "histograma": dict((str(k), int(count))
+                           for k, count in sorted(histogram.items())),
+    }
+    return tuple(rows), invariants
+
+
+def nerve_reynolds_pareto_payload(catalogue, stations, capacity, step, tau,
+                                  mode):
+    trips, bounds = family_trips(catalogue, capacity, tau)
+    levels = symmetry_levels(catalogue, stations, capacity, step, tau, mode)
+    core = compression_core(catalogue, stations, capacity, step, tau, mode)
+    atlas = core["atlas"]
+    sequences = [tuple(sequence) for sequence in atlas["secuencias"]]
+    matrix = atlas["matriz"]
+    nerve, nerve_invariants = nerve_rows(levels)
+    reynolds, reynolds_invariants = reynolds_rows(sequences, matrix)
+    primal_dual, primal_dual_invariants = primal_dual_rows(levels)
+    pareto, pareto_invariants = pareto_rows(levels)
+    return {
+        "politica": MINIMAX_POLICY,
+        "catalogo": [int(duration) for duration in catalogue],
+        "perfil": [list(station) for station in stations],
+        "ventana": int(capacity),
+        "paso": int(step),
+        "transicion": int(tau),
+        "modo_ventanas": mode,
+        "familia": {
+            "citas": [[int(duration), int(a), int(b)]
+                      for duration, a, b in trips],
+            "cotas": [int(bound) for bound in bounds],
+            "definicion": FAMILY_DEFINITION,
+        },
+        "nervio_mobius": {
+            "definicion": NERVE_DEFINITION,
+            "filas": [dict(row) for row in nerve],
+            "invariantes": dict(nerve_invariants),
+        },
+        "reynolds_s3": {
+            "definicion": REYNOLDS_DEFINITION,
+            "filas": [dict(row) for row in reynolds],
+            "invariantes": dict(reynolds_invariants),
+        },
+        "primal_dual": {
+            "definicion": PRIMAL_DUAL_DEFINITION,
+            "filas": [dict(row) for row in primal_dual],
+            "invariantes": dict(primal_dual_invariants),
+        },
+        "frontera_pareto": {
+            "definicion": PARETO_DEFINITION,
+            "filas": [dict(row) for row in pareto],
+            "invariantes": dict(pareto_invariants),
+        },
+        "hash_scope": HASH_SCOPE,
+    }
+
+
+def nerve_reynolds_pareto_check(cert):
+    catalogue, stations, capacity, step, tau, mode = header(cert)
+    packed = dict(cert)
+    announced = packed.pop("sha256", None)
+    if not isinstance(announced, str) or len(announced) != 64:
+        raise ValueError("el certificado no lleva un sha256")
+    digest = sha256(canon(packed).encode("utf-8")).hexdigest()
+    if announced != digest:
+        raise ValueError("el sha256 no cubre el contenido")
+    expected = nerve_reynolds_pareto_payload(catalogue, stations, capacity,
+                                             step, tau, mode)
+    if canon(packed) != canon(expected):
+        raise ValueError("nervio, Reynolds, primal-dual y Pareto no se "
+                         "reconstruyen campo a campo")
+    return 0
+'''
+
+
+_NERVIO_REYNOLDS_PARETO_MAIN = r'''
+
+def main(argv):
+    if len(argv) != 2:
+        print("uso: verificar_nervio_reynolds_pareto_autonomo.py "
+              "CERTIFICADO_NERVIO_REYNOLDS_PARETO.json")
+        return 2
+    try:
+        with open(argv[1], "r", encoding="utf-8") as handle:
+            cert = json.load(handle)
+        nerve_reynolds_pareto_check(cert)
+    except Exception as exc:
+        print("rechazado: " + str(exc), file=sys.stderr)
+        return 1
+    print("aceptado")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
+'''
+
+
+def _build_nervio_reynolds_pareto_verifier_text() -> str:
+    base = _SIMETRIA_S3_MINIMAX_VERIFIER_TEXT
+    start = base.index("\nimport json\n") + 1
+    end = base.index("def main(argv):")
+    body = base[start:end]
+    return (_NERVIO_REYNOLDS_PARETO_DOCSTRING + body
+            + _NERVIO_REYNOLDS_PARETO_EXTRA_SOURCE
+            + _NERVIO_REYNOLDS_PARETO_MAIN)
+
+
+_NERVIO_REYNOLDS_PARETO_VERIFIER_TEXT = (
+    _build_nervio_reynolds_pareto_verifier_text())

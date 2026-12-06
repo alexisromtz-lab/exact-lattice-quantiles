@@ -83,6 +83,7 @@ from exact_lattice_quantiles.minimax import (H_ELQ_11_GAP, H_ELQ_11_VALUE,
                                              minimax_value, minimo_peor_caso,
                                              minimo_peor_caso_migracion,
                                              minimo_peor_caso_migracion_tabla,
+                                             nervio_reynolds_pareto_certificate,
                                              optimal_causal_ladder,
                                              phase_certificate,
                                              politica_burnside_universal_certificate,
@@ -99,6 +100,7 @@ from exact_lattice_quantiles.minimax import (H_ELQ_11_GAP, H_ELQ_11_VALUE,
                                              verify_dual_minimax_certificate,
                                              verify_espectro_escenarios_certificate,
                                              verify_ladder_certificate,
+                                             verify_nervio_reynolds_pareto_certificate,
                                              verify_phase_certificate,
                                              verify_politica_burnside_universal_certificate,
                                              verify_quotient_certificate,
@@ -4746,6 +4748,273 @@ class PoliticaBurnsideUniversalTest(unittest.TestCase):
                 self.assertEqual(accepted.returncode, 0, accepted.stderr)
                 tampered = json.loads(pristine)
                 tampered["silla_universal"]["invariantes"]["maximo_k"] = 17
+                tampered["sha256"] = digest(tampered)
+                certificate.write_text(
+                    canonical(tampered) + "\n", encoding="utf-8")
+                refused = subprocess.run(
+                    [python, "-B", str(verifier), str(certificate)],
+                    capture_output=True)
+                self.assertEqual(refused.returncode, 1)
+                raw = bytearray(pristine)
+                raw[len(raw) // 2] ^= 1
+                certificate.write_bytes(bytes(raw))
+                corrupted = subprocess.run(
+                    [python, "-B", str(verifier), str(certificate)],
+                    capture_output=True)
+                self.assertEqual(corrupted.returncode, 1)
+            certificate.write_bytes(pristine)
+        if not checked:
+            self.skipTest("no Python 3.9 on this machine")
+
+
+class NervioReynoldsParetoTest(unittest.TestCase):
+    """H_ELQ_27: nerve/Mobius, Reynolds isotypic split and Pareto frontier."""
+
+    profile = ((30, 45), (30, 60, 90))
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.table = nervio_reynolds_pareto_certificate()
+        cls.data = cls.table.as_dict()
+
+    def test_the_clique_complex_is_a_disjoint_union_of_simplices(self) -> None:
+        rows = self.table.nerve
+        self.assertEqual(
+            [(row.size, row.groups, row.nontrivial, row.maximal, row.faces,
+              row.euler, row.euler_reduced, row.mobius, row.maxdim,
+              row.partition, row.discrete, row.helly, row.euler_identity,
+              row.cover_equals_cliques) for row in rows],
+            [(3, 20, 12, 38, 42, 38, 18, -38, 1,
+              True, True, True, True, True),
+             (4, 64, 39, 152, 154, 152, 88, -152, 1,
+              True, True, True, True, True),
+             (5, 145, 103, 476, 482, 476, 331, -476, 1,
+              True, True, True, True, True)])
+        invariants = self.table.nerve_invariants
+        self.assertEqual(
+            (invariants["grupos"], invariants["no_triviales"],
+             invariants["maximales"], invariants["caras"],
+             invariants["euler"], invariants["euler_reducido"],
+             invariants["mobius"], invariants["maxdim"],
+             invariants["particion"], invariants["nervio_discreto"],
+             invariants["helly"], invariants["identidad_euler"],
+             invariants["cubierta_igual_cliques"],
+             invariants["euler_es_menos_mobius"],
+             invariants["reducido_es_euler_menos_grupos"]),
+            (229, 154, 666, 678, 666, 437, -666, 1,
+             True, True, True, True, True, True, True))
+        self.assertEqual([row.histogram for row in rows],
+                         [((1, 36), (2, 2)), ((1, 151), (2, 1)),
+                          ((1, 473), (2, 3))])
+
+    def test_reynolds_splits_the_sixty_four_sequences(self) -> None:
+        rows = self.table.reynolds
+        self.assertEqual(
+            [(row.component, row.multiplicity, row.dimension, row.rank,
+              row.norm, row.support_columns, row.support_orbits)
+             for row in rows],
+            [("trivial", 20, 20, 10, Fraction(246203960, 3), 50, 14),
+             ("signo", 4, 4, 0, Fraction(0, 1), 0, 0),
+             ("estandar", 20, 40, 4, Fraction(22402, 3), 15, 5)])
+        invariants = self.table.reynolds_invariants
+        self.assertEqual(
+            invariants["puntos_fijos"],
+            {"e": 64, "tau12": 16, "tau13": 16, "tau23": 16,
+             "sigma123": 4, "sigma132": 4})
+        self.assertEqual(
+            (invariants["multiplicidades"],
+             invariants["dimensiones"],
+             invariants["dimension_suma"],
+             invariants["rangos"],
+             invariants["rango_suma"],
+             invariants["solapamiento"],
+             invariants["rango_aditivo"]),
+            ({"trivial": 20, "signo": 4, "estandar": 20},
+             {"trivial": 20, "signo": 4, "estandar": 40}, 64,
+             {"total": 11, "trivial": 10, "signo": 0, "estandar": 4},
+             14, 3, False))
+        self.assertEqual(
+            (invariants["normas"], invariants["norma_componentes"],
+             invariants["norma_total"], invariants["parseval"],
+             invariants["reconstruccion"], invariants["signo_nulo"],
+             invariants["proyectores_simetricos"],
+             invariants["proyectores_idempotentes"],
+             invariants["proyectores_ortogonales"],
+             invariants["proyectores_suman_identidad"]),
+            ({"trivial": "246203960/3", "signo": "0/1",
+              "estandar": "22402/3"},
+             "82075454/1", "82075454/1", True, True, True,
+             True, True, True, True))
+
+    def test_the_covering_game_has_zero_gap(self) -> None:
+        rows = self.table.primal_dual
+        self.assertEqual(
+            [(row.size, row.groups, row.nontrivial, row.max_k,
+              row.min_coverage, row.max_load, row.gap, row.strong_duality,
+              row.integral) for row in rows],
+            [(3, 20, 12, 3, 1, 1, Fraction(0, 1), True, True),
+             (4, 64, 39, 7, 1, 1, Fraction(0, 1), True, True),
+             (5, 145, 103, 18, 1, 1, Fraction(0, 1), True, True)])
+        invariants = self.table.primal_dual_invariants
+        self.assertEqual(
+            (invariants["grupos"], invariants["no_triviales"],
+             invariants["maximo_k"], invariants["cobertura_minima"],
+             invariants["carga_maxima"], invariants["brecha"],
+             invariants["brecha_cero"], invariants["dualidad_fuerte"],
+             invariants["estrategias_integrales"],
+             invariants["cobertura_unitaria"],
+             invariants["carga_unitaria"]),
+            (229, 154, 18, 1, 1, "0/1", True, True, True, True, True))
+        self.assertEqual([row.histogram for row in rows],
+                         [((1, 8), (2, 6), (3, 6)),
+                          ((1, 25), (2, 13), (3, 12), (4, 9), (5, 2),
+                           (6, 2), (7, 1)),
+                          ((1, 42), (2, 40), (3, 11), (4, 19), (5, 9),
+                           (6, 8), (7, 5), (8, 2), (9, 3), (10, 2),
+                           (11, 1), (12, 1), (13, 1), (18, 1))])
+
+    def test_the_frontier_is_concave_and_sums_the_harmonic_mass(self) -> None:
+        rows = self.table.pareto
+        self.assertEqual([(row.points, row.k) for row in rows],
+                         [(75, 1), (134, 2), (163, 3), (191, 4), (202, 5),
+                          (212, 6), (218, 7), (220, 8), (223, 9), (225, 10),
+                          (226, 11), (227, 12), (228, 13), (229, 18)])
+        self.assertEqual(rows[-1].cumulative, Fraction(5719838, 45045))
+        invariants = self.table.pareto_invariants
+        self.assertEqual(
+            (invariants["grupos"], invariants["minimo_k"],
+             invariants["maximo_k"], invariants["puntos_de_ruptura"],
+             invariants["c_total"], invariants["concava"],
+             invariants["monotona"]),
+            (229, 1, 18, 14, "5719838/45045", True, True))
+        self.assertEqual(
+            invariants["histograma"],
+            {"1": 75, "2": 59, "3": 29, "4": 28, "5": 11, "6": 10,
+             "7": 6, "8": 2, "9": 3, "10": 2, "11": 1, "12": 1,
+             "13": 1, "18": 1})
+
+    def test_the_verifier_refuses_a_changed_field(self) -> None:
+        arguments = (CATALOGUE, TRANSITION, self.profile, 180, 30, "holgada")
+        self.assertEqual(verify_nervio_reynolds_pareto_certificate(
+            self.data, *arguments), 0)
+        for path in (("nervio_mobius", "invariantes", "maximales"),
+                     ("nervio_mobius", "filas", 1, "euler_reducido"),
+                     ("reynolds_s3", "invariantes", "rangos", "total"),
+                     ("reynolds_s3", "invariantes", "parseval"),
+                     ("primal_dual", "invariantes", "brecha"),
+                     ("primal_dual", "filas", 2, "maximo_k"),
+                     ("frontera_pareto", "invariantes", "c_total"),
+                     ("frontera_pareto", "filas", -1, "c")):
+            tampered = json.loads(json.dumps(self.data))
+            cursor = tampered
+            for step in path[:-1]:
+                cursor = cursor[step]
+            leaf = cursor[path[-1]]
+            if isinstance(leaf, bool):
+                cursor[path[-1]] = not leaf
+            elif isinstance(leaf, int):
+                cursor[path[-1]] = leaf + 1
+            else:
+                cursor[path[-1]] = str(leaf) + "x"
+            with self.assertRaises(ValueError, msg="field %r" % (path,)):
+                verify_nervio_reynolds_pareto_certificate(
+                    tampered, *arguments)
+
+    def test_the_flag_is_guarded_and_emits_five_files(self) -> None:
+        case = {
+            "rotulo": "demo_nervio",
+            "catalogo": [30, 45, 60, 90],
+            "transicion": 10,
+            "ventana": 180,
+            "estaciones": [{"nombre": "a", "catalogo": [30, 45]},
+                           {"nombre": "b", "catalogo": [30, 60, 90]}],
+            "citas": [[30, 10, 60], [45, 20, 50], [60, 0, 40]],
+            "llegada": [0, 1, 2],
+            "politica": "migracion_minimo_peor_caso",
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            case_path = Path(directory) / "caso.json"
+            case_path.write_text(json.dumps(case), encoding="utf-8")
+            output = Path(directory) / "paquete"
+            rc, text = run(
+                "demand-receipt", "--desde-json", str(case_path),
+                "--certificado-nervio-reynolds-pareto",
+                "--salida-dir", str(output))
+            self.assertEqual(rc, 3)
+            self.assertIn("paquete-diagnostico", text)
+            rc, text = run(
+                "demand-receipt", "--desde-json", str(case_path),
+                "--paquete-diagnostico",
+                "--certificado-nervio-reynolds-pareto",
+                "--salida-dir", str(output))
+            self.assertEqual(rc, 0, text)
+            self.assertEqual(
+                sorted(path.name for path in output.iterdir()),
+                ["CERTIFICADO_NERVIO_REYNOLDS_PARETO.json",
+                 "HOJA_HETEROGENEA.md", "recibo_heterogeneo.json",
+                 "verificar_heterogeneo_autonomo.py",
+                 "verificar_nervio_reynolds_pareto_autonomo.py"])
+            sheet = (output / "HOJA_HETEROGENEA.md").read_text(
+                encoding="utf-8")
+            self.assertIn("Nervio de Helly-Mobius", sheet)
+            self.assertIn("Frontera de Pareto", sheet)
+            self.assertNotIn("/Users/", sheet)
+            self.assertNotIn("$HOME", sheet)
+
+    def test_the_package_adds_the_frontier_only_on_request(self) -> None:
+        trips = ((30, 10, 60), (45, 20, 50), (60, 0, 40))
+        plain = hetero_package(
+            CATALOGUE, TRANSITION, self.profile, 180, trips, "demo",
+            order=(0, 1, 2), policy="migracion_minimo_peor_caso",
+            certificate=True)
+        self.assertNotIn("CERTIFICADO_NERVIO_REYNOLDS_PARETO.json", plain)
+        extended = hetero_package(
+            CATALOGUE, TRANSITION, self.profile, 180, trips, "demo",
+            order=(0, 1, 2), policy="migracion_minimo_peor_caso",
+            certificate=True, nervio_reynolds_pareto=True)
+        self.assertIn("CERTIFICADO_NERVIO_REYNOLDS_PARETO.json", extended)
+        self.assertIn("verificar_nervio_reynolds_pareto_autonomo.py",
+                      extended)
+        self.assertIn("Nervio de Helly-Mobius",
+                      extended["HOJA_HETEROGENEA.md"])
+        self.assertEqual(plain["recibo_heterogeneo.json"],
+                         extended["recibo_heterogeneo.json"])
+        with self.assertRaises(ValueError):
+            hetero_package(
+                CATALOGUE, TRANSITION, self.profile, 180, trips, "demo",
+                order=(0, 1, 2), policy="migracion_minimo_peor_caso",
+                certificate=False, nervio_reynolds_pareto=True)
+
+    def test_the_standalone_verifier_under_python_39(self) -> None:
+        trips = ((30, 10, 60), (45, 20, 50), (60, 0, 40))
+        files = hetero_package(
+            CATALOGUE, TRANSITION, self.profile, 180, trips, "demo",
+            order=(0, 1, 2), policy="migracion_minimo_peor_caso",
+            certificate=True, nervio_reynolds_pareto=True)
+        candidates = [path for path in ("/usr/bin/python3", "python3")
+                      if Path(path).exists() or path == "python3"]
+        checked = False
+        with tempfile.TemporaryDirectory() as directory:
+            write_hetero_package(directory, files)
+            certificate = (Path(directory)
+                           / "CERTIFICADO_NERVIO_REYNOLDS_PARETO.json")
+            verifier = (Path(directory)
+                        / "verificar_nervio_reynolds_pareto_autonomo.py")
+            pristine = certificate.read_bytes()
+            for python in candidates:
+                version = subprocess.run([python, "-V"],
+                                         capture_output=True, text=True)
+                text = (version.stdout + version.stderr).strip()
+                if "3.9" not in text:
+                    continue
+                checked = True
+                certificate.write_bytes(pristine)
+                accepted = subprocess.run(
+                    [python, "-B", str(verifier), str(certificate)],
+                    capture_output=True)
+                self.assertEqual(accepted.returncode, 0, accepted.stderr)
+                tampered = json.loads(pristine)
+                tampered["primal_dual"]["invariantes"]["maximo_k"] = 17
                 tampered["sha256"] = digest(tampered)
                 certificate.write_text(
                     canonical(tampered) + "\n", encoding="utf-8")

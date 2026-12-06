@@ -61,6 +61,7 @@ from .minimax import (H_ELQ_8_FLOOR, H_ELQ_9_WITNESS_WINDOW,
                       espectro_escenarios_certificate,
                       ladder_certificate, migration_cost_curve,
                       migration_floor, minimax_census,
+                      nervio_reynolds_pareto_certificate,
                       optimal_causal_ladder, phase_certificate,
                       politica_burnside_universal_certificate,
                       reticulo_certificate, simetria_s3_minimax_certificate,
@@ -2129,6 +2130,65 @@ def _self_test() -> int:
             (64, 39, 7, Fraction(0, 1), Fraction(16223, 420), True),
             (145, 103, 18, Fraction(0, 1), Fraction(2715469, 36036), True)],
            [229, 154, 18, "5719838/45045", "0/1", True, True]))
+    nerve = nervio_reynolds_pareto_certificate()
+    check("the 666 maximal action cliques partition the classes into a "
+          "disjoint union of simplices: chi 666, reduced Euler 437, Mobius "
+          "-666, 678 faces, maxdim 1",
+          ([(row.groups, row.nontrivial, row.maximal, row.faces, row.euler,
+             row.euler_reduced, row.mobius, row.maxdim, row.partition,
+             row.discrete) for row in nerve.nerve],
+           [nerve.nerve_invariants["grupos"],
+            nerve.nerve_invariants["maximales"],
+            nerve.nerve_invariants["caras"],
+            nerve.nerve_invariants["euler"],
+            nerve.nerve_invariants["euler_reducido"],
+            nerve.nerve_invariants["mobius"],
+            nerve.nerve_invariants["euler_es_menos_mobius"],
+            nerve.nerve_invariants["reducido_es_euler_menos_grupos"]]),
+          ([(20, 12, 38, 42, 38, 18, -38, 1, True, True),
+            (64, 39, 152, 154, 152, 88, -152, 1, True, True),
+            (145, 103, 476, 482, 476, 331, -476, 1, True, True)],
+           [229, 666, 678, 666, 437, -666, True, True]))
+    reynolds = nerve.reynolds_invariants
+    check("S3 splits the 64 sequences into (20, 4, 40) dimensions; the atlas "
+          "ranks are (10, 0, 4) over a total 11 with overlap 3, and the "
+          "squared norms 246203960/3, 0 and 22402/3 sum 82075454",
+          ([(row.component, row.multiplicity, row.dimension, row.rank,
+             row.norm, row.support_columns, row.support_orbits)
+            for row in nerve.reynolds],
+           [reynolds["dimension_suma"], reynolds["rangos"],
+            reynolds["rango_suma"], reynolds["solapamiento"],
+            reynolds["norma_componentes"], reynolds["norma_total"],
+            reynolds["parseval"], reynolds["signo_nulo"],
+            reynolds["proyectores_suman_identidad"]]),
+          ([("trivial", 20, 20, 10, Fraction(246203960, 3), 50, 14),
+            ("signo", 4, 4, 0, Fraction(0, 1), 0, 0),
+            ("estandar", 20, 40, 4, Fraction(22402, 3), 15, 5)],
+           [64, {"total": 11, "trivial": 10, "signo": 0, "estandar": 4},
+            14, 3, "82075454/1", "82075454/1", True, True, True]))
+    dual = nerve.primal_dual_invariants
+    check("the 229 covering games have zero duality gap, integral strategies "
+          "and unit primal and dual bounds, so each value is exactly 1/k",
+          ([(row.groups, row.nontrivial, row.max_k, row.gap, row.integral)
+            for row in nerve.primal_dual],
+           [dual["grupos"], dual["maximo_k"], dual["brecha"],
+            dual["cobertura_minima"], dual["carga_maxima"],
+            dual["dualidad_fuerte"], dual["estrategias_integrales"]]),
+          ([(20, 12, 3, Fraction(0, 1), True),
+            (64, 39, 7, Fraction(0, 1), True),
+            (145, 103, 18, Fraction(0, 1), True)],
+           [229, 18, "0/1", 1, 1, True, True]))
+    pareto = nerve.pareto_invariants
+    check("the concave Pareto frontier over the ascending k accumulates to "
+          "5719838/45045 with breakpoints at 75, 134, 163, 191, 202, 212, "
+          "218, 220, 223, 225, 226, 227, 228 and 229",
+          ([(row.points, row.k) for row in nerve.pareto],
+           pareto["c_total"], pareto["concava"], pareto["monotona"],
+           pareto["puntos_de_ruptura"]),
+          ([(75, 1), (134, 2), (163, 3), (191, 4), (202, 5), (212, 6),
+            (218, 7), (220, 8), (223, 9), (225, 10), (226, 11), (227, 12),
+            (228, 13), (229, 18)],
+           "5719838/45045", True, True, 14))
     return RC_OK if ok else RC_ABOVE_CEILING
 
 
@@ -2499,7 +2559,8 @@ def _print_hetero_receipt(data: dict[str, object], name: str | None,
                          spectrum: bool = False,
                          transicion01: bool = False,
                          simetria_s3: bool = False,
-                         politica_burnside_universal: bool = False) -> int:
+                         politica_burnside_universal: bool = False,
+                         nervio_reynolds_pareto: bool = False) -> int:
     """The heterogeneous receipt from a JSON case, or its three-file package."""
     case = case_from_data(data)
     label = name if name is not None else case["rotulo"]
@@ -2558,6 +2619,9 @@ def _print_hetero_receipt(data: dict[str, object], name: str | None,
         if politica_burnside_universal:
             raise ValueError("--certificado-politica-burnside-universal needs "
                              "--paquete-diagnostico")
+        if nervio_reynolds_pareto:
+            raise ValueError("--certificado-nervio-reynolds-pareto needs "
+                             "--paquete-diagnostico")
         print(hetero_receipt_text(case["catalogo"], case["transicion"],
                                   case["catalogos"], case["ventana"], bookings,
                                   label, cancelled, case["cancelacion_en"]))
@@ -2568,7 +2632,8 @@ def _print_hetero_receipt(data: dict[str, object], name: str | None,
     certificate = (certificate or orbit or window_certificate or bisimulation
                    or dual_minimax or ladder or phase_causal or reticle
                    or sufficiency or compression or spectrum or transicion01
-                   or simetria_s3 or politica_burnside_universal)
+                   or simetria_s3 or politica_burnside_universal
+                   or nervio_reynolds_pareto)
     files = hetero_package(case["catalogo"], case["transicion"],
                            case["catalogos"], case["ventana"], bookings, label,
                            cancelled, case["cancelacion_en"],
@@ -2586,7 +2651,8 @@ def _print_hetero_receipt(data: dict[str, object], name: str | None,
                            transicion01=transicion01,
                            simetria_s3=simetria_s3,
                            politica_burnside_universal=(
-                               politica_burnside_universal))
+                               politica_burnside_universal),
+                           nervio_reynolds_pareto=nervio_reynolds_pareto)
     for path in write_hetero_package(output_dir, files):
         print(path)
     return RC_OK
@@ -3550,6 +3616,15 @@ def build_parser() -> argparse.ArgumentParser:
              " universal saddle 1/k in the 229 conflict groups, with one"
              " standalone verifier; implies --certificado-bellman")
     p_demand_receipt.add_argument(
+        "--certificado-nervio-reynolds-pareto", action="store_true",
+        help="with --paquete-diagnostico and a migration policy, add the"
+             " H_ELQ_27 nerve/Helly-Mobius complex of the action cliques"
+             " (chi 666, reduced Euler 437, Mobius -666), the exact Reynolds"
+             " isotypic decomposition of the 211 x 64 atlas under S3"
+             " (trivial/sign/standard), and the primal-dual minimax value"
+             " with its concave Pareto frontier over 1/k, with one standalone"
+             " verifier; implies --certificado-bellman")
+    p_demand_receipt.add_argument(
         "--certificado-espectro-escenarios", action="store_true",
         help="with --paquete-diagnostico and a migration policy, add the"
              " H_ELQ_23 coarsest global control quotient phi_min-global and"
@@ -4074,7 +4149,8 @@ def main(argv: list[str] | None = None) -> int:
                                              args.certificado_espectro_escenarios,
                                              args.certificado_automata_transicion01,
                                              args.certificado_simetria_s3_minimax,
-                                             args.certificado_politica_burnside_universal)
+                                             args.certificado_politica_burnside_universal,
+                                             args.certificado_nervio_reynolds_pareto)
             if args.certificado_bellman_orbita:
                 raise ValueError("--certificado-bellman-orbita needs "
                                  "--desde-json and --paquete-diagnostico")
@@ -4114,6 +4190,10 @@ def main(argv: list[str] | None = None) -> int:
             if args.certificado_politica_burnside_universal:
                 raise ValueError(
                     "--certificado-politica-burnside-universal needs "
+                    "--desde-json and --paquete-diagnostico")
+            if args.certificado_nervio_reynolds_pareto:
+                raise ValueError(
+                    "--certificado-nervio-reynolds-pareto needs "
                     "--desde-json and --paquete-diagnostico")
             if (args.durations is None or args.window is None
                     or args.demanda is None):
