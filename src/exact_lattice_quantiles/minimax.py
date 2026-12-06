@@ -10609,3 +10609,680 @@ def verify_simetria_s3_minimax_certificate(certificate: dict, catalogue,
     if payload != expected:
         raise ValueError("the certificate does not match the rebuilt model")
     return 0
+
+
+# ---------------------------------------------------------------------------
+# H_ELQ_26: the deterministic action-clique kernel, the Burnside identity,
+# the generator polarization, the order dominance and the universal saddle
+# 1/k_g of the 229 conflict groups.
+# ---------------------------------------------------------------------------
+
+H_ELQ_26_KERNEL = (
+    "en cada grupo no terminal de clases de phi_min-global, cada vector de la "
+    "cubierta minima induce la clique de las clases que cubre. Esas cliques "
+    "son exactamente las cliques maximales del grafo de compatibilidad "
+    "A*(s) inter A*(s') != vacio: la cubierta es unica, no hay cliques "
+    "repetidas y el nucleo I_j = interseccion de A*(s) sobre la clique "
+    "contiene al vector que la induce, luego es no vacio; ninguna clase queda "
+    "sin cobertura")
+H_ELQ_26_BURNSIDE = (
+    "S3 actua sobre las 64 secuencias de duraciones permutando las tres "
+    "posiciones. La identidad de Burnside (64 + 3*16 + 2*4)/6 = 20 da el "
+    "numero exacto de orbitas; los tamanos son 4 fijas, 12 de tamano 3 y 4 "
+    "de tamano 6. El defecto de valor solo aparece en las 12 orbitas de "
+    "tamano 3: 644 puntos en 159 de las 211 lambdas, con defecto 12 en cero, "
+    "0 en uno y 2293 integrado")
+H_ELQ_26_POLARIZATION = (
+    "los generadores no triviales de S3 separan el defecto: tau12, tau13, "
+    "sigma123 y sigma132 cambian el valor en los 644 puntos y en las 159 "
+    "lambdas, y cada uno mueve exactamente dos de los tres miembros de la "
+    "orbita; tau23 no cambia ningun valor, luego el defecto es una asimetria "
+    "de la primera posicion frente a las otras dos")
+H_ELQ_26_ORDER = (
+    "en cada orbita no diagonal se comparan el representante ascendente "
+    "(duraciones de menor a mayor) y el descendente (de mayor a menor) sobre "
+    "las 211 lambdas: el descendente nunca es peor, gana estrictamente en 5 "
+    "de las 16 orbitas y acumula 166718 contra 164425, una diferencia de "
+    "2293 que coincide con el defecto integrado")
+H_ELQ_26_UNIVERSAL = (
+    "en los 229 grupos de 3/4/5 citas el juego de cubrimiento tiene valor "
+    "exacto 1/k_g: la estrategia uniforme sobre la cubierta minima de tamano "
+    "k_g garantiza cobertura >= 1/k_g y la uniforme sobre el packing maximo "
+    "de clases incompatibles garantiza carga <= 1/k_g. La brecha es cero en "
+    "todos los grupos, las estrategias son integrales y la suma armonica "
+    "exacta de 1/k_g es 5719838/45045")
+
+H_ELQ_26_PERMUTATIONS = (
+    ("e", (0, 1, 2)),
+    ("tau12", (1, 0, 2)),
+    ("tau13", (2, 1, 0)),
+    ("tau23", (0, 2, 1)),
+    ("sigma123", (1, 2, 0)),
+    ("sigma132", (2, 0, 1)),
+)
+
+
+def _maximal_action_cliques(group) -> tuple[tuple[int, ...], ...]:
+    """Every maximal clique of the action-compatibility graph, deterministically."""
+    actions = [set(_transition_vectors(signature)) for signature in group]
+    count = len(group)
+    common = [set() for _ in range(count)]
+    for left in range(count):
+        for right in range(left + 1, count):
+            if actions[left] & actions[right]:
+                common[left].add(right)
+                common[right].add(left)
+    out: list[tuple[int, ...]] = []
+
+    def walk(chosen: set, candidates: set, excluded: set) -> None:
+        if not candidates and not excluded:
+            out.append(tuple(sorted(chosen)))
+            return
+        union = candidates | excluded
+        pivot = (min(union, key=lambda vertex: (-len(candidates & common[vertex]),
+                                                vertex))
+                 if union else None)
+        allowed = candidates - (common[pivot] if pivot is not None else set())
+        for vertex in sorted(allowed):
+            walk(chosen | {vertex}, candidates & common[vertex],
+                 excluded & common[vertex])
+            candidates.remove(vertex)
+            excluded.add(vertex)
+
+    walk(set(), set(range(count)), set())
+    return tuple(out)
+
+
+@dataclass(frozen=True)
+class KernelRow:
+    """H_ELQ_26a: cover cliques equal the maximal compatibility cliques."""
+
+    size: int
+    groups: int
+    nontrivial: int
+    cliques: int
+    core_empty: int
+    uncovered: int
+    cover_core: tuple[tuple[int, int], ...]
+    maximal_cliques: int
+    maximal_sizes: tuple[tuple[int, int], ...]
+    maximal_core: tuple[tuple[int, int], ...]
+    maximal_empty: int
+    cover_equals_maximal: bool
+    histogram: tuple[tuple[int, int], ...]
+    witness: dict
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "citas": int(self.size),
+            "grupos": int(self.groups),
+            "no_triviales": int(self.nontrivial),
+            "cliques": int(self.cliques),
+            "nucleos_vacios": int(self.core_empty),
+            "clases_sin_cobertura": int(self.uncovered),
+            "histograma_cliques": dict((str(size), int(count))
+                                       for size, count in self.cover_core),
+            "maximales": int(self.maximal_cliques),
+            "tamanos_maximales": dict((str(size), int(count))
+                                       for size, count in self.maximal_sizes),
+            "histograma_nucleos_maximales": dict(
+                (str(size), int(count)) for size, count in self.maximal_core),
+            "nucleos_maximales_vacios": int(self.maximal_empty),
+            "cubierta_igual_maximal": bool(self.cover_equals_maximal),
+            "histograma_k": dict((str(k), int(count))
+                                 for k, count in self.histogram),
+            "testigo": self.witness,
+        }
+
+
+@dataclass(frozen=True)
+class BurnsideSummary:
+    """H_ELQ_26b: the exact S3 orbit census of the 64 sequences."""
+
+    fixed: tuple[tuple[str, int], ...]
+    orbits: int
+    sizes: tuple[tuple[int, int], ...]
+    burnside: Fraction
+    defect_points: int
+    defect_lambdas: int
+    defect_zero: int
+    defect_one: int
+    defect_integrated: int
+    defect_maximum: int
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "puntos_fijos": dict((name, int(count))
+                                 for name, count in self.fixed),
+            "orbitas": int(self.orbits),
+            "tamanos": dict((str(size), int(count))
+                            for size, count in self.sizes),
+            "identidad": _json_fraction(self.burnside),
+            "identidad_verificada": bool(self.burnside == self.orbits),
+            "puntos_defecto": int(self.defect_points),
+            "lambdas_defecto": int(self.defect_lambdas),
+            "defecto_cero": int(self.defect_zero),
+            "defecto_uno": int(self.defect_one),
+            "defecto_integrado": int(self.defect_integrated),
+            "defecto_maximo": int(self.defect_maximum),
+        }
+
+
+@dataclass(frozen=True)
+class PolarizationRow:
+    """H_ELQ_26b: how one S3 generator moves the value on the defect points."""
+
+    generator: str
+    permutation: tuple[int, int, int]
+    points: int
+    lambdas: int
+    pairs: int
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "generador": self.generator,
+            "permutacion": [int(position) for position in self.permutation],
+            "puntos": int(self.points),
+            "lambdas": int(self.lambdas),
+            "pares": int(self.pairs),
+        }
+
+
+@dataclass(frozen=True)
+class OrderRow:
+    """H_ELQ_26b: ascending against descending representative on one orbit."""
+
+    orbit: tuple[int, ...]
+    ascending: int
+    descending: int
+    difference: int
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "orbita": [int(duration) for duration in self.orbit],
+            "ascendente": int(self.ascending),
+            "descendente": int(self.descending),
+            "diferencia": int(self.difference),
+        }
+
+
+@dataclass(frozen=True)
+class UniversalSaddleRow:
+    """H_ELQ_26c: the exact saddle 1/k on every conflict group of one level."""
+
+    size: int
+    groups: int
+    nontrivial: int
+    max_k: int
+    harmonic: Fraction
+    gap: Fraction
+    integral: bool
+    histogram: tuple[tuple[int, int], ...]
+    witness: dict
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "citas": int(self.size),
+            "grupos": int(self.groups),
+            "no_triviales": int(self.nontrivial),
+            "maximo_k": int(self.max_k),
+            "harmonico": _json_fraction(self.harmonic),
+            "brecha": _json_fraction(self.gap),
+            "estrategias_integrales": bool(self.integral),
+            "histograma": dict((str(k), int(count))
+                               for k, count in self.histogram),
+            "testigo": self.witness,
+        }
+
+
+def _kernel_rows(levels) -> tuple[tuple[KernelRow, ...], dict]:
+    rows = []
+    total_groups = 0
+    total_nontrivial = 0
+    total_cliques = 0
+    total_core_empty = 0
+    total_uncovered = 0
+    total_maximal = 0
+    total_maximal_empty = 0
+    all_equal = True
+    for level in levels:
+        signatures = level["signatures"]
+        by_group = level["groups"]
+        groups = 0
+        nontrivial = 0
+        cliques = 0
+        core_empty = 0
+        uncovered = 0
+        cover_core: dict[int, int] = {}
+        maximal_total = 0
+        maximal_sizes: dict[int, int] = {}
+        maximal_core: dict[int, int] = {}
+        maximal_empty = 0
+        level_equal = True
+        histogram: dict[int, int] = {}
+        witness = None
+        best_k = -1
+        for key in sorted(by_group, key=lambda item: (item[0], item[1])):
+            members = by_group[key]
+            if key[0] == 0 or signatures[members[0]][0] == "t":
+                continue
+            group = [signatures[class_id] for class_id in members]
+            k, vector = _minimum_cover(group)
+            packing = _maximum_packing_set(group)
+            actions = [set(_transition_vectors(signature))
+                       for signature in group]
+            cover_sets: list[frozenset] = []
+            first_clique = ()
+            first_core: tuple = ()
+            for candidate in vector:
+                clique = tuple(index for index, signature in enumerate(group)
+                               if _covered_by(signature, candidate))
+                if not clique:
+                    uncovered += 1
+                core = (set.intersection(*(actions[index]
+                                           for index in clique))
+                        if clique else set())
+                cover_sets.append(frozenset(clique))
+                cliques += 1
+                cover_core[len(core)] = cover_core.get(len(core), 0) + 1
+                if not core:
+                    core_empty += 1
+                if not first_clique:
+                    first_clique = clique
+                    first_core = tuple(sorted(core))
+            maximal = _maximal_action_cliques(group)
+            maximal_sets = {frozenset(clique) for clique in maximal}
+            for clique in maximal:
+                maximal_total += 1
+                maximal_sizes[len(clique)] = maximal_sizes.get(len(clique), 0) + 1
+                core = set.intersection(*(actions[index] for index in clique))
+                maximal_core[len(core)] = maximal_core.get(len(core), 0) + 1
+                if not core:
+                    maximal_empty += 1
+            if (len(set(cover_sets)) != len(cover_sets)
+                    or set(cover_sets) != maximal_sets):
+                level_equal = False
+            groups += 1
+            if k > 1:
+                nontrivial += 1
+            histogram[k] = histogram.get(k, 0) + 1
+            if k > best_k:
+                best_k = k
+                witness = {
+                    "restantes": int(key[0]),
+                    "valor": _json_fraction(key[1]),
+                    "clases": int(len(group)),
+                    "k": int(k),
+                    "cubierta": [list(candidate) for candidate in vector],
+                    "packing": [int(index) for index in packing],
+                    "clique": [int(index) for index in first_clique],
+                    "nucleo": [list(vector_value)
+                               for vector_value in first_core],
+                }
+        if not level_equal:
+            all_equal = False
+        total_groups += groups
+        total_nontrivial += nontrivial
+        total_cliques += cliques
+        total_core_empty += core_empty
+        total_uncovered += uncovered
+        total_maximal += maximal_total
+        total_maximal_empty += maximal_empty
+        rows.append(KernelRow(
+            level["size"], groups, nontrivial, cliques, core_empty, uncovered,
+            tuple(sorted(cover_core.items())), maximal_total,
+            tuple(sorted(maximal_sizes.items())),
+            tuple(sorted(maximal_core.items())), maximal_empty, level_equal,
+            tuple(sorted(histogram.items())),
+            witness if witness is not None else {}))
+    invariants = {
+        "grupos": int(total_groups),
+        "no_triviales": int(total_nontrivial),
+        "cliques": int(total_cliques),
+        "nucleos_vacios": int(total_core_empty),
+        "clases_sin_cobertura": int(total_uncovered),
+        "maximales": int(total_maximal),
+        "nucleos_maximales_vacios": int(total_maximal_empty),
+        "cubierta_igual_maximal": bool(all_equal),
+    }
+    return tuple(rows), invariants
+
+
+def _permute_sequence(sequence, permutation) -> tuple[int, ...]:
+    return tuple(sequence[position] for position in permutation)
+
+
+def _sequence_orbits(sequences):
+    orbits: dict[tuple[int, ...], list[tuple[int, ...]]] = {}
+    for sequence in sequences:
+        orbits.setdefault(tuple(sorted(sequence)), []).append(sequence)
+    return orbits
+
+
+def _burnside_summary(comp) -> BurnsideSummary:
+    sequences = comp.sequences
+    matrix = comp.matrix
+    index = {sequence: position
+             for position, sequence in enumerate(sequences)}
+    fixed = tuple(
+        (name, sum(1 for sequence in sequences
+                   if _permute_sequence(sequence, permutation) == sequence))
+        for name, permutation in H_ELQ_26_PERMUTATIONS)
+    orbits = _sequence_orbits(sequences)
+    sizes: dict[int, int] = {}
+    for members in orbits.values():
+        sizes[len(members)] = sizes.get(len(members), 0) + 1
+    defect_points = 0
+    defect_lambdas = 0
+    defect_maximum = 0
+    lambdas: set[int] = set()
+    for position in range(len(matrix)):
+        for members in orbits.values():
+            values = [matrix[position][index[member]] for member in members]
+            spread = max(values) - min(values)
+            if spread:
+                defect_points += 1
+                lambdas.add(position)
+                defect_maximum = max(defect_maximum, spread)
+    defect_lambdas = len(lambdas)
+    defect_zero = 0
+    defect_one = 0
+    defect_integrated = 0
+    for members in orbits.values():
+        zero = [matrix[0][index[member]] for member in members]
+        one = [matrix[-1][index[member]] for member in members]
+        defect_zero += max(zero) - min(zero)
+        defect_one += max(one) - min(one)
+        for position in range(len(matrix)):
+            column = [matrix[position][index[member]] for member in members]
+            defect_integrated += max(column) - min(column)
+    total_fixed = sum(count for _, count in fixed)
+    return BurnsideSummary(
+        fixed, len(orbits), tuple(sorted(sizes.items())),
+        Fraction(total_fixed, len(H_ELQ_26_PERMUTATIONS)), defect_points,
+        defect_lambdas, defect_zero, defect_one, defect_integrated,
+        defect_maximum)
+
+
+def _polarization_rows(comp) -> tuple[tuple[PolarizationRow, ...], dict]:
+    sequences = comp.sequences
+    matrix = comp.matrix
+    index = {sequence: position
+             for position, sequence in enumerate(sequences)}
+    orbits = _sequence_orbits(sequences)
+    defect = []
+    for position in range(len(matrix)):
+        for members in orbits.values():
+            values = [matrix[position][index[member]] for member in members]
+            if max(values) != min(values):
+                defect.append((position, members))
+    rows = []
+    for name, permutation in H_ELQ_26_PERMUTATIONS[1:]:
+        points = 0
+        lambdas: set[int] = set()
+        pairs = 0
+        for position, members in defect:
+            moved = [member for member in members
+                     if matrix[position][index[_permute_sequence(
+                         member, permutation)]] != matrix[position][index[member]]]
+            if moved:
+                points += 1
+                lambdas.add(position)
+                pairs += len(moved)
+        rows.append(PolarizationRow(name, permutation, points, len(lambdas),
+                                    pairs))
+    active = sum(1 for row in rows if row.points)
+    invariants = {
+        "generadores": int(len(rows)),
+        "activos": int(active),
+        "nulo": next((row.generator for row in rows if row.points == 0), None),
+        "puntos": int(defect.__len__()),
+        "lambdas": int(len({position for position, _ in defect})),
+    }
+    return tuple(rows), invariants
+
+
+def _order_rows(comp) -> tuple[tuple[OrderRow, ...], dict]:
+    matrix = comp.matrix
+    index = {sequence: position
+             for position, sequence in enumerate(comp.sequences)}
+    orbits = _sequence_orbits(comp.sequences)
+    rows = []
+    ascending_total = 0
+    descending_total = 0
+    strict = 0
+    for orbit in sorted(orbits):
+        members = orbits[orbit]
+        if len(members) == 1:
+            continue
+        descending = tuple(sorted(orbit, reverse=True))
+        ascending = sum(matrix[position][index[orbit]]
+                        for position in range(len(matrix)))
+        lower = sum(matrix[position][index[descending]]
+                    for position in range(len(matrix)))
+        difference = lower - ascending
+        if difference > 0:
+            strict += 1
+        ascending_total += ascending
+        descending_total += lower
+        rows.append(OrderRow(orbit, ascending, lower, difference))
+    invariants = {
+        "orbitas": int(len(rows)),
+        "ascendente": int(ascending_total),
+        "descendente": int(descending_total),
+        "diferencia": int(descending_total - ascending_total),
+        "dominancia_descendente": bool(all(row.difference >= 0
+                                           for row in rows)),
+        "estrictas": int(strict),
+    }
+    return tuple(rows), invariants
+
+
+def _universal_rows(levels) -> tuple[tuple[UniversalSaddleRow, ...], dict]:
+    rows = []
+    total_groups = 0
+    total_nontrivial = 0
+    max_k = 0
+    harmonic = Fraction(0, 1)
+    total_gap = Fraction(0, 1)
+    universal = True
+    for level in levels:
+        signatures = level["signatures"]
+        by_group = level["groups"]
+        groups = 0
+        nontrivial = 0
+        level_max_k = 0
+        level_harmonic = Fraction(0, 1)
+        level_gap = Fraction(0, 1)
+        level_integral = True
+        histogram: dict[int, int] = {}
+        witness = None
+        for key in sorted(by_group, key=lambda item: (item[0], item[1])):
+            members = by_group[key]
+            if key[0] == 0 or signatures[members[0]][0] == "t":
+                continue
+            group = [signatures[class_id] for class_id in members]
+            k, vector = _minimum_cover(group)
+            packing = _maximum_packing_set(group)
+            candidates = set()
+            for signature in group:
+                candidates.update(_transition_vectors(signature))
+            coverage = [sum(1 for candidate in vector
+                            if _covered_by(signature, candidate))
+                        for signature in group]
+            load = [sum(1 for index in packing
+                        if _covered_by(group[index], candidate))
+                    for candidate in sorted(candidates)]
+            lower = Fraction(min(coverage), k)
+            upper = Fraction(max(load), k)
+            level_gap += upper - lower
+            level_harmonic += Fraction(1, k)
+            if lower != Fraction(1, k) or upper != Fraction(1, k):
+                level_integral = False
+                universal = False
+            groups += 1
+            if k > 1:
+                nontrivial += 1
+            level_max_k = max(level_max_k, k)
+            histogram[k] = histogram.get(k, 0) + 1
+            if witness is None or k > witness["k"]:
+                witness = {
+                    "restantes": int(key[0]),
+                    "valor": _json_fraction(key[1]),
+                    "clases": int(len(group)),
+                    "k": int(k),
+                    "cover": [list(candidate) for candidate in vector],
+                    "packing": [int(index) for index in packing],
+                    "cobertura_minima": int(min(coverage)),
+                    "carga_maxima": int(max(load)),
+                    "cota_inferior": _json_fraction(lower),
+                    "cota_superior": _json_fraction(upper),
+                }
+        total_groups += groups
+        total_nontrivial += nontrivial
+        max_k = max(max_k, level_max_k)
+        harmonic += level_harmonic
+        total_gap += level_gap
+        rows.append(UniversalSaddleRow(
+            level["size"], groups, nontrivial, level_max_k, level_harmonic,
+            level_gap, level_integral, tuple(sorted(histogram.items())),
+            witness if witness is not None else {}))
+    invariants = {
+        "grupos": int(total_groups),
+        "no_triviales": int(total_nontrivial),
+        "maximo_k": int(max_k),
+        "harmonico": _json_fraction(harmonic),
+        "brecha": _json_fraction(total_gap),
+        "brecha_cero": bool(total_gap == 0),
+        "universal": bool(universal),
+        "estrategias_integrales": bool(universal),
+    }
+    return tuple(rows), invariants
+
+
+@dataclass(frozen=True)
+class PoliticaBurnsideUniversalCertificate:
+    """H_ELQ_26: action-clique kernel, Burnside, polarization, order, saddle."""
+
+    catalogue: tuple[int, ...]
+    profile: tuple[tuple[int, ...], ...]
+    window: int
+    step: int
+    transition: int
+    window_mode: str
+    trips: tuple[tuple[int, int, int], ...]
+    bounds: tuple[int, ...]
+    denominators: tuple[int, ...]
+    candidates: tuple[Fraction, ...]
+    kernel: tuple[KernelRow, ...]
+    kernel_invariants: dict
+    burnside: BurnsideSummary
+    polarization: tuple[PolarizationRow, ...]
+    polarization_invariants: dict
+    order: tuple[OrderRow, ...]
+    order_invariants: dict
+    universal: tuple[UniversalSaddleRow, ...]
+    universal_invariants: dict
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "politica": MINIMAX_POLICY,
+            "catalogo": [int(duration) for duration in self.catalogue],
+            "perfil": [list(station) for station in self.profile],
+            "ventana": int(self.window),
+            "paso": int(self.step),
+            "transicion": int(self.transition),
+            "modo_ventanas": self.window_mode,
+            "familia": {
+                "citas": [[int(duration), int(a), int(b)]
+                          for duration, a, b in self.trips],
+                "cotas": [int(bound) for bound in self.bounds],
+                "definicion": H_ELQ_20_FAMILY,
+            },
+            "nucleo_cliques": {
+                "definicion": H_ELQ_26_KERNEL,
+                "filas": [row.as_dict() for row in self.kernel],
+                "invariantes": dict(self.kernel_invariants),
+            },
+            "burnside": {
+                "definicion": H_ELQ_26_BURNSIDE,
+                "resumen": self.burnside.as_dict(),
+            },
+            "polarizacion": {
+                "definicion": H_ELQ_26_POLARIZATION,
+                "filas": [row.as_dict() for row in self.polarization],
+                "invariantes": dict(self.polarization_invariants),
+            },
+            "orden": {
+                "definicion": H_ELQ_26_ORDER,
+                "filas": [row.as_dict() for row in self.order],
+                "invariantes": dict(self.order_invariants),
+            },
+            "silla_universal": {
+                "definicion": H_ELQ_26_UNIVERSAL,
+                "filas": [row.as_dict() for row in self.universal],
+                "invariantes": dict(self.universal_invariants),
+            },
+            "hash_scope": "canonical JSON of this object without the sha256 "
+                          "field",
+        }
+
+
+def politica_burnside_universal_certificate(
+        catalogue=(30, 45, 60, 90), transition: int = 10,
+        profile=((30, 45), (30, 60, 90)), window: int = 180,
+        step: int = 30, window_mode: str = "holgada"
+) -> PoliticaBurnsideUniversalCertificate:
+    """Build the H_ELQ_26 action-clique, Burnside and universal-saddle table."""
+    known, checked = _checked(catalogue, transition, (profile,))
+    return _politica_burnside_universal_certificate(
+        known, transition, checked[0], window, step, window_mode)
+
+
+@lru_cache(maxsize=None)
+def _politica_burnside_universal_certificate(
+        known, transition: int, profile, window: int, step: int,
+        window_mode: str) -> PoliticaBurnsideUniversalCertificate:
+    known, checked = _checked(known, transition, (profile,))
+    if len(known) < 3:
+        raise ValueError("the Burnside certificate needs three durations")
+    _check_window(window)
+    _check_positive(step, "step")
+    if window_mode not in ("holgada", "ajustada"):
+        raise ValueError(f"unknown window mode {window_mode!r}")
+    if window_mode == "holgada" and step != 30:
+        raise ValueError("the slack window ignores the step; the Burnside "
+                         "certificate fixes it at 30")
+    trips, bounds = _family_trips(known, transition, window)
+    candidates, denominators = _family_candidates(trips, bounds)
+    comp = _compresion_tiebreak_certificate(known, transition, checked[0],
+                                            window, step, window_mode)
+    levels = _symmetry_levels(known, transition, checked[0], window, step,
+                              window_mode)
+    kernel, kernel_invariants = _kernel_rows(levels)
+    burnside = _burnside_summary(comp)
+    polarization, polarization_invariants = _polarization_rows(comp)
+    order, order_invariants = _order_rows(comp)
+    universal, universal_invariants = _universal_rows(levels)
+    return PoliticaBurnsideUniversalCertificate(
+        known, checked[0], window, step, transition, window_mode, trips,
+        bounds, denominators, candidates, kernel, kernel_invariants, burnside,
+        polarization, polarization_invariants, order, order_invariants,
+        universal, universal_invariants)
+
+
+def verify_politica_burnside_universal_certificate(
+        certificate: dict, catalogue, transition: int, profile, window: int,
+        step: int, window_mode: str) -> int:
+    """Rebuild H_ELQ_26 and require the declared object field by field."""
+    if not isinstance(certificate, dict):
+        raise ValueError("the certificate is not an object")
+    payload = dict(certificate)
+    payload.pop("sha256", None)
+    if payload.get("politica") != MINIMAX_POLICY:
+        raise ValueError("the certificate is not a minimax certificate")
+    expected = politica_burnside_universal_certificate(
+        catalogue, transition, profile, window, step, window_mode).as_dict()
+    if payload != expected:
+        raise ValueError("the certificate does not match the rebuilt model")
+    return 0

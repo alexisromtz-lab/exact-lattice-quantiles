@@ -4486,6 +4486,64 @@ def _simetria_s3_sheet_lines(table) -> list[str]:
     ]
 
 
+def _politica_burnside_sheet_lines(table) -> list[str]:
+    """The H_ELQ_26 block of the sheet, from the certificate itself."""
+    kernel = "; ".join(
+        "%d citas: %d grupos (%d no triviales), %d cliques de accion, "
+        "%d nucleos vacios, %d clases sin cobertura, maximales %d, "
+        "cubierta = maximal %s"
+        % (row.size, row.groups, row.nontrivial, row.cliques,
+           row.core_empty, row.uncovered, row.maximal_cliques,
+           "si" if row.cover_equals_maximal else "no")
+        for row in table.kernel)
+    burnside = table.burnside
+    polarization = "; ".join(
+        "%s %d puntos en %d lambdas (%d pares)" % (
+            row.generator, row.points, row.lambdas, row.pairs)
+        for row in table.polarization)
+    order = table.order_invariants
+    universal = table.universal_invariants
+    return [
+        "",
+        "## Politica determinista, identidad de Burnside y silla universal "
+        "1/k (H_ELQ_26)",
+        "",
+        "- Núcleo de cliques de acción: " + kernel + ".",
+        "- Identidad de Burnside: puntos fijos "
+        + ", ".join("%s:%d" % (name, count)
+                    for name, count in burnside.fixed)
+        + "; " + str(burnside.orbits) + " orbitas con tamano "
+        + ", ".join("%s:%d" % (size, count)
+                    for size, count in burnside.sizes)
+        + "; identidad " + str(burnside.burnside)
+        + (" (verificada)" if burnside.burnside == burnside.orbits
+           else " (no verificada)")
+        + "; defecto de valor " + str(burnside.defect_points)
+        + " puntos en " + str(burnside.defect_lambdas) + "/211 lambdas, "
+        + "defecto cero " + str(burnside.defect_zero)
+        + ", defecto uno " + str(burnside.defect_one)
+        + ", integrado " + str(burnside.defect_integrated)
+        + ", maximo " + str(burnside.defect_maximum) + ".",
+        "- Polarización por generadores: " + polarization + ".",
+        "- Orden de la órbita: descendente "
+        + ("domina" if order["dominancia_descendente"] else "no domina")
+        + " al ascendente en las " + str(order["orbitas"]) + " orbitas no "
+        + "diagonales, estricto en " + str(order["estrictas"])
+        + "; ascendente " + str(order["ascendente"])
+        + " contra descendente " + str(order["descendente"])
+        + ", diferencia " + str(order["diferencia"]) + ".",
+        "- Silla universal 1/k: " + str(universal["grupos"]) + " grupos ("
+        + str(universal["no_triviales"]) + " no triviales), maximo k "
+        + str(universal["maximo_k"]) + ", suma armonica "
+        + str(universal["harmonico"]) + ", brecha cero "
+        + ("si" if universal["brecha_cero"] else "no")
+        + ", estrategias integrales "
+        + ("si" if universal["estrategias_integrales"] else "no") + ".",
+        "- `python3 verificar_politica_burnside_universal_autonomo.py "
+        "CERTIFICADO_POLITICA_BURNSIDE_UNIVERSAL.json` -> RC 0.",
+    ]
+
+
 def _seal(payload: dict[str, object]) -> str:
     """The canonical JSON of a certificate with its own sha256, plus newline."""
     sealed = dict(payload)
@@ -4512,7 +4570,9 @@ def hetero_package(catalogue: tuple[int, ...] | list[int], transition: int,
                    compression: bool = False,
                    spectrum: bool = False,
                    transicion01: bool = False,
-                   simetria_s3: bool = False) -> dict[str, str]:
+                   simetria_s3: bool = False,
+                   politica_burnside_universal: bool = False
+                   ) -> dict[str, str]:
     """The deterministic artifacts of the heterogeneous diagnostic.
 
     The package carries the arrival simulation and the four-term loss cascade;
@@ -4585,6 +4645,9 @@ def hetero_package(catalogue: tuple[int, ...] | list[int], transition: int,
     if simetria_s3 and not certificate:
         raise ValueError("the symmetry and saddle certificate needs the "
                          "Bellman certificate")
+    if politica_burnside_universal and not certificate:
+        raise ValueError("the Burnside and universal saddle certificate needs "
+                         "the Bellman certificate")
     if certificate and policy not in MIGRATION_POLICIES:
         raise ValueError("the Bellman certificate needs a migration policy")
     text = hetero_receipt_text(catalogue, transition, catalogues, window,
@@ -4774,6 +4837,20 @@ def hetero_package(catalogue: tuple[int, ...] | list[int], transition: int,
             _SIMETRIA_S3_MINIMAX_VERIFIER_TEXT)
         sheet = [files["HOJA_HETEROGENEA.md"].rstrip("\n")]
         sheet.extend(_simetria_s3_sheet_lines(symmetry_table))
+        files["HOJA_HETEROGENEA.md"] = "\n".join(sheet) + "\n"
+    if politica_burnside_universal:
+        from .minimax import politica_burnside_universal_certificate
+
+        known = _durations(catalogue)
+        stations = station_catalogues(known, catalogues)
+        burnside_table = politica_burnside_universal_certificate(
+            known, transition, stations, window, 30, "holgada")
+        files["CERTIFICADO_POLITICA_BURNSIDE_UNIVERSAL.json"] = _seal(
+            burnside_table.as_dict())
+        files["verificar_politica_burnside_universal_autonomo.py"] = (
+            _POLITICA_BURNSIDE_UNIVERSAL_VERIFIER_TEXT)
+        sheet = [files["HOJA_HETEROGENEA.md"].rstrip("\n")]
+        sheet.extend(_politica_burnside_sheet_lines(burnside_table))
         files["HOJA_HETEROGENEA.md"] = "\n".join(sheet) + "\n"
     return files
 
@@ -19605,3 +19682,574 @@ def main(argv):
 if __name__ == "__main__":
     sys.exit(main(sys.argv))
 '''
+
+
+_BURNSIDE_UNIVERSAL_DOCSTRING = r'''#!/usr/bin/env python3
+"""Verificador autonomo del nucleo determinista de cliques de accion, la
+identidad de Burnside, la polarizacion por generadores, el orden
+ascendente/descendente y la silla universal 1/k H_ELQ_26.
+
+Uso: python3 verificar_politica_burnside_universal_autonomo.py CERTIFICADO_POLITICA_BURNSIDE_UNIVERSAL.json
+Sale 0 si la cubierta minima induce exactamente las cliques maximales, la
+identidad de Burnside da 20 orbitas, la polarizacion y el orden se
+reconstruyen y cada uno de los 229 grupos tiene valor 1/k con brecha cero, y
+si el sha256 coincide; 1 si no.  No importa el paquete: recalcula el modelo
+desde el encabezado.  La ventana holgada no usa el paso, asi que el
+certificado lo fija en 30.
+"""
+'''
+
+
+_BURNSIDE_UNIVERSAL_EXTRA_SOURCE = r'''
+
+KERNEL_DEFINITION = (
+    "en cada grupo no terminal de clases de phi_min-global, cada vector de la "
+    "cubierta minima induce la clique de las clases que cubre. Esas cliques "
+    "son exactamente las cliques maximales del grafo de compatibilidad "
+    "A*(s) inter A*(s') != vacio: la cubierta es unica, no hay cliques "
+    "repetidas y el nucleo I_j = interseccion de A*(s) sobre la clique "
+    "contiene al vector que la induce, luego es no vacio; ninguna clase queda "
+    "sin cobertura")
+BURNSIDE_DEFINITION = (
+    "S3 actua sobre las 64 secuencias de duraciones permutando las tres "
+    "posiciones. La identidad de Burnside (64 + 3*16 + 2*4)/6 = 20 da el "
+    "numero exacto de orbitas; los tamanos son 4 fijas, 12 de tamano 3 y 4 "
+    "de tamano 6. El defecto de valor solo aparece en las 12 orbitas de "
+    "tamano 3: 644 puntos en 159 de las 211 lambdas, con defecto 12 en cero, "
+    "0 en uno y 2293 integrado")
+POLARIZATION_DEFINITION = (
+    "los generadores no triviales de S3 separan el defecto: tau12, tau13, "
+    "sigma123 y sigma132 cambian el valor en los 644 puntos y en las 159 "
+    "lambdas, y cada uno mueve exactamente dos de los tres miembros de la "
+    "orbita; tau23 no cambia ningun valor, luego el defecto es una asimetria "
+    "de la primera posicion frente a las otras dos")
+ORDER_DEFINITION = (
+    "en cada orbita no diagonal se comparan el representante ascendente "
+    "(duraciones de menor a mayor) y el descendente (de mayor a menor) sobre "
+    "las 211 lambdas: el descendente nunca es peor, gana estrictamente en 5 "
+    "de las 16 orbitas y acumula 166718 contra 164425, una diferencia de "
+    "2293 que coincide con el defecto integrado")
+UNIVERSAL_DEFINITION = (
+    "en los 229 grupos de 3/4/5 citas el juego de cubrimiento tiene valor "
+    "exacto 1/k_g: la estrategia uniforme sobre la cubierta minima de tamano "
+    "k_g garantiza cobertura >= 1/k_g y la uniforme sobre el packing maximo "
+    "de clases incompatibles garantiza carga <= 1/k_g. La brecha es cero en "
+    "todos los grupos, las estrategias son integrales y la suma armonica "
+    "exacta de 1/k_g es 5719838/45045")
+
+PERMUTATIONS = (
+    ("e", (0, 1, 2)),
+    ("tau12", (1, 0, 2)),
+    ("tau13", (2, 1, 0)),
+    ("tau23", (0, 2, 1)),
+    ("sigma123", (1, 2, 0)),
+    ("sigma132", (2, 0, 1)),
+)
+
+
+def maximal_action_cliques(group):
+    actions = [set(transition_vectors(signature)) for signature in group]
+    count = len(group)
+    common = [set() for _ in range(count)]
+    for left in range(count):
+        for right in range(left + 1, count):
+            if actions[left] & actions[right]:
+                common[left].add(right)
+                common[right].add(left)
+    out = []
+
+    def walk(chosen, candidates, excluded):
+        if not candidates and not excluded:
+            out.append(tuple(sorted(chosen)))
+            return
+        union = candidates | excluded
+        pivot = (min(union, key=lambda vertex: (
+            -len(candidates & common[vertex]), vertex)) if union else None)
+        allowed = candidates - (common[pivot] if pivot is not None else set())
+        for vertex in sorted(allowed):
+            walk(chosen | {vertex}, candidates & common[vertex],
+                 excluded & common[vertex])
+            candidates.remove(vertex)
+            excluded.add(vertex)
+
+    walk(set(), set(range(count)), set())
+    return tuple(out)
+
+
+def kernel_rows(levels):
+    rows = []
+    total_groups = 0
+    total_nontrivial = 0
+    total_cliques = 0
+    total_core_empty = 0
+    total_uncovered = 0
+    total_maximal = 0
+    total_maximal_empty = 0
+    all_equal = True
+    for level in levels:
+        signatures = level["signatures"]
+        by_group = level["groups"]
+        groups = 0
+        nontrivial = 0
+        cliques = 0
+        core_empty = 0
+        uncovered = 0
+        cover_core = {}
+        maximal_total = 0
+        maximal_sizes = {}
+        maximal_core = {}
+        maximal_empty = 0
+        level_equal = True
+        histogram = {}
+        witness = None
+        best_k = -1
+        for key in sorted(by_group, key=lambda item: (item[0], item[1])):
+            members = by_group[key]
+            if key[0] == 0 or signatures[members[0]][0] == "t":
+                continue
+            group = [signatures[class_id] for class_id in members]
+            k, vector = minimum_cover(group)
+            packing = maximum_packing_set(group)
+            actions = [set(transition_vectors(signature))
+                       for signature in group]
+            cover_sets = []
+            first_clique = ()
+            first_core = ()
+            for candidate in vector:
+                clique = tuple(index for index, signature in enumerate(group)
+                               if covered_by(signature, candidate))
+                if not clique:
+                    uncovered += 1
+                core = (set.intersection(*(actions[index]
+                                           for index in clique))
+                        if clique else set())
+                cover_sets.append(frozenset(clique))
+                cliques += 1
+                cover_core[len(core)] = cover_core.get(len(core), 0) + 1
+                if not core:
+                    core_empty += 1
+                if not first_clique:
+                    first_clique = clique
+                    first_core = tuple(sorted(core))
+            maximal = maximal_action_cliques(group)
+            maximal_sets = set(frozenset(clique) for clique in maximal)
+            for clique in maximal:
+                maximal_total += 1
+                maximal_sizes[len(clique)] = maximal_sizes.get(
+                    len(clique), 0) + 1
+                core = set.intersection(*(actions[index] for index in clique))
+                maximal_core[len(core)] = maximal_core.get(len(core), 0) + 1
+                if not core:
+                    maximal_empty += 1
+            if (len(set(cover_sets)) != len(cover_sets)
+                    or set(cover_sets) != maximal_sets):
+                level_equal = False
+            groups += 1
+            if k > 1:
+                nontrivial += 1
+            histogram[k] = histogram.get(k, 0) + 1
+            if k > best_k:
+                best_k = k
+                witness = {
+                    "restantes": int(key[0]),
+                    "valor": fraction_text(key[1]),
+                    "clases": int(len(group)),
+                    "k": int(k),
+                    "cubierta": [list(candidate) for candidate in vector],
+                    "packing": [int(index) for index in packing],
+                    "clique": [int(index) for index in first_clique],
+                    "nucleo": [list(vector_value)
+                               for vector_value in first_core],
+                }
+        if not level_equal:
+            all_equal = False
+        total_groups += groups
+        total_nontrivial += nontrivial
+        total_cliques += cliques
+        total_core_empty += core_empty
+        total_uncovered += uncovered
+        total_maximal += maximal_total
+        total_maximal_empty += maximal_empty
+        rows.append({
+            "citas": int(level["size"]),
+            "grupos": int(groups),
+            "no_triviales": int(nontrivial),
+            "cliques": int(cliques),
+            "nucleos_vacios": int(core_empty),
+            "clases_sin_cobertura": int(uncovered),
+            "histograma_cliques": dict(
+                (str(size), int(count))
+                for size, count in sorted(cover_core.items())),
+            "maximales": int(maximal_total),
+            "tamanos_maximales": dict(
+                (str(size), int(count))
+                for size, count in sorted(maximal_sizes.items())),
+            "histograma_nucleos_maximales": dict(
+                (str(size), int(count))
+                for size, count in sorted(maximal_core.items())),
+            "nucleos_maximales_vacios": int(maximal_empty),
+            "cubierta_igual_maximal": bool(level_equal),
+            "histograma_k": dict(
+                (str(k), int(count))
+                for k, count in sorted(histogram.items())),
+            "testigo": witness if witness is not None else {},
+        })
+    invariants = {
+        "grupos": int(total_groups),
+        "no_triviales": int(total_nontrivial),
+        "cliques": int(total_cliques),
+        "nucleos_vacios": int(total_core_empty),
+        "clases_sin_cobertura": int(total_uncovered),
+        "maximales": int(total_maximal),
+        "nucleos_maximales_vacios": int(total_maximal_empty),
+        "cubierta_igual_maximal": bool(all_equal),
+    }
+    return tuple(rows), invariants
+
+
+def permute_sequence(sequence, permutation):
+    return tuple(sequence[position] for position in permutation)
+
+
+def sequence_orbits(sequences):
+    orbits = {}
+    for sequence in sequences:
+        orbits.setdefault(tuple(sorted(sequence)), []).append(sequence)
+    return orbits
+
+
+def burnside_summary(sequences, matrix):
+    index = dict((sequence, position)
+                 for position, sequence in enumerate(sequences))
+    fixed = []
+    for name, permutation in PERMUTATIONS:
+        count = 0
+        for sequence in sequences:
+            if permute_sequence(sequence, permutation) == sequence:
+                count += 1
+        fixed.append((name, count))
+    orbits = sequence_orbits(sequences)
+    sizes = {}
+    for members in orbits.values():
+        sizes[len(members)] = sizes.get(len(members), 0) + 1
+    defect_points = 0
+    defect_maximum = 0
+    lambdas = set()
+    for position in range(len(matrix)):
+        for members in orbits.values():
+            values = [matrix[position][index[member]] for member in members]
+            spread = max(values) - min(values)
+            if spread:
+                defect_points += 1
+                lambdas.add(position)
+                defect_maximum = max(defect_maximum, spread)
+    defect_zero = 0
+    defect_one = 0
+    defect_integrated = 0
+    for members in orbits.values():
+        zero = [matrix[0][index[member]] for member in members]
+        one = [matrix[-1][index[member]] for member in members]
+        defect_zero += max(zero) - min(zero)
+        defect_one += max(one) - min(one)
+        for position in range(len(matrix)):
+            column = [matrix[position][index[member]] for member in members]
+            defect_integrated += max(column) - min(column)
+    total_fixed = sum(count for _, count in fixed)
+    burnside = Fraction(total_fixed, len(PERMUTATIONS))
+    return {
+        "puntos_fijos": dict((name, int(count)) for name, count in fixed),
+        "orbitas": int(len(orbits)),
+        "tamanos": dict((str(size), int(count))
+                        for size, count in sorted(sizes.items())),
+        "identidad": fraction_text(burnside),
+        "identidad_verificada": bool(burnside == len(orbits)),
+        "puntos_defecto": int(defect_points),
+        "lambdas_defecto": int(len(lambdas)),
+        "defecto_cero": int(defect_zero),
+        "defecto_uno": int(defect_one),
+        "defecto_integrado": int(defect_integrated),
+        "defecto_maximo": int(defect_maximum),
+    }
+
+
+def polarization_rows(sequences, matrix):
+    index = dict((sequence, position)
+                 for position, sequence in enumerate(sequences))
+    orbits = sequence_orbits(sequences)
+    defect = []
+    for position in range(len(matrix)):
+        for members in orbits.values():
+            values = [matrix[position][index[member]] for member in members]
+            if max(values) != min(values):
+                defect.append((position, members))
+    rows = []
+    for name, permutation in PERMUTATIONS[1:]:
+        points = 0
+        lambdas = set()
+        pairs = 0
+        for position, members in defect:
+            moved = [member for member in members
+                     if matrix[position][index[permute_sequence(
+                         member, permutation)]] != matrix[position][index[member]]]
+            if moved:
+                points += 1
+                lambdas.add(position)
+                pairs += len(moved)
+        rows.append({
+            "generador": name,
+            "permutacion": [int(position) for position in permutation],
+            "puntos": int(points),
+            "lambdas": int(len(lambdas)),
+            "pares": int(pairs),
+        })
+    active = sum(1 for row in rows if row["puntos"])
+    invariants = {
+        "generadores": int(len(rows)),
+        "activos": int(active),
+        "nulo": next((row["generador"] for row in rows
+                      if row["puntos"] == 0), None),
+        "puntos": int(len(defect)),
+        "lambdas": int(len(set(position for position, _ in defect))),
+    }
+    return tuple(rows), invariants
+
+
+def order_rows(sequences, matrix):
+    index = dict((sequence, position)
+                 for position, sequence in enumerate(sequences))
+    orbits = sequence_orbits(sequences)
+    rows = []
+    ascending_total = 0
+    descending_total = 0
+    strict = 0
+    for orbit in sorted(orbits):
+        members = orbits[orbit]
+        if len(members) == 1:
+            continue
+        descending = tuple(sorted(orbit, reverse=True))
+        ascending = sum(matrix[position][index[orbit]]
+                        for position in range(len(matrix)))
+        lower = sum(matrix[position][index[descending]]
+                    for position in range(len(matrix)))
+        difference = lower - ascending
+        if difference > 0:
+            strict += 1
+        ascending_total += ascending
+        descending_total += lower
+        rows.append({
+            "orbita": [int(duration) for duration in orbit],
+            "ascendente": int(ascending),
+            "descendente": int(lower),
+            "diferencia": int(difference),
+        })
+    invariants = {
+        "orbitas": int(len(rows)),
+        "ascendente": int(ascending_total),
+        "descendente": int(descending_total),
+        "diferencia": int(descending_total - ascending_total),
+        "dominancia_descendente": bool(all(row["diferencia"] >= 0
+                                           for row in rows)),
+        "estrictas": int(strict),
+    }
+    return tuple(rows), invariants
+
+
+def universal_rows(levels):
+    rows = []
+    total_groups = 0
+    total_nontrivial = 0
+    max_k = 0
+    harmonic = Fraction(0, 1)
+    total_gap = Fraction(0, 1)
+    universal = True
+    for level in levels:
+        signatures = level["signatures"]
+        by_group = level["groups"]
+        groups = 0
+        nontrivial = 0
+        level_max_k = 0
+        level_harmonic = Fraction(0, 1)
+        level_gap = Fraction(0, 1)
+        level_integral = True
+        histogram = {}
+        witness = None
+        for key in sorted(by_group, key=lambda item: (item[0], item[1])):
+            members = by_group[key]
+            if key[0] == 0 or signatures[members[0]][0] == "t":
+                continue
+            group = [signatures[class_id] for class_id in members]
+            k, vector = minimum_cover(group)
+            packing = maximum_packing_set(group)
+            candidates = set()
+            for signature in group:
+                candidates.update(transition_vectors(signature))
+            coverage = [sum(1 for candidate in vector
+                            if covered_by(signature, candidate))
+                        for signature in group]
+            load = [sum(1 for index in packing
+                        if covered_by(group[index], candidate))
+                    for candidate in sorted(candidates)]
+            lower = Fraction(min(coverage), k)
+            upper = Fraction(max(load), k)
+            level_gap += upper - lower
+            level_harmonic += Fraction(1, k)
+            if lower != Fraction(1, k) or upper != Fraction(1, k):
+                level_integral = False
+                universal = False
+            groups += 1
+            if k > 1:
+                nontrivial += 1
+            level_max_k = max(level_max_k, k)
+            histogram[k] = histogram.get(k, 0) + 1
+            if witness is None or k > witness["k"]:
+                witness = {
+                    "restantes": int(key[0]),
+                    "valor": fraction_text(key[1]),
+                    "clases": int(len(group)),
+                    "k": int(k),
+                    "cover": [list(candidate) for candidate in vector],
+                    "packing": [int(index) for index in packing],
+                    "cobertura_minima": int(min(coverage)),
+                    "carga_maxima": int(max(load)),
+                    "cota_inferior": fraction_text(lower),
+                    "cota_superior": fraction_text(upper),
+                }
+        total_groups += groups
+        total_nontrivial += nontrivial
+        max_k = max(max_k, level_max_k)
+        harmonic += level_harmonic
+        total_gap += level_gap
+        rows.append({
+            "citas": int(level["size"]),
+            "grupos": int(groups),
+            "no_triviales": int(nontrivial),
+            "maximo_k": int(level_max_k),
+            "harmonico": fraction_text(level_harmonic),
+            "brecha": fraction_text(level_gap),
+            "estrategias_integrales": bool(level_integral),
+            "histograma": dict((str(k), int(count))
+                               for k, count in sorted(histogram.items())),
+            "testigo": witness if witness is not None else {},
+        })
+    invariants = {
+        "grupos": int(total_groups),
+        "no_triviales": int(total_nontrivial),
+        "maximo_k": int(max_k),
+        "harmonico": fraction_text(harmonic),
+        "brecha": fraction_text(total_gap),
+        "brecha_cero": bool(total_gap == 0),
+        "universal": bool(universal),
+        "estrategias_integrales": bool(universal),
+    }
+    return tuple(rows), invariants
+
+
+def burnside_universal_payload(catalogue, stations, capacity, step, tau,
+                               mode):
+    trips, bounds = family_trips(catalogue, capacity, tau)
+    candidates, denominators = family_candidates(trips, bounds)
+    levels = symmetry_levels(catalogue, stations, capacity, step, tau, mode)
+    kernel, kernel_invariants = kernel_rows(levels)
+    core = compression_core(catalogue, stations, capacity, step, tau, mode)
+    atlas = core["atlas"]
+    sequences = [tuple(sequence) for sequence in atlas["secuencias"]]
+    matrix = atlas["matriz"]
+    burnside = burnside_summary(sequences, matrix)
+    polarization, polarization_invariants = polarization_rows(sequences,
+                                                               matrix)
+    order, order_invariants = order_rows(sequences, matrix)
+    universal, universal_invariants = universal_rows(levels)
+    return {
+        "politica": MINIMAX_POLICY,
+        "catalogo": [int(duration) for duration in catalogue],
+        "perfil": [list(station) for station in stations],
+        "ventana": int(capacity),
+        "paso": int(step),
+        "transicion": int(tau),
+        "modo_ventanas": mode,
+        "familia": {
+            "citas": [[int(duration), int(a), int(b)]
+                      for duration, a, b in trips],
+            "cotas": [int(bound) for bound in bounds],
+            "definicion": FAMILY_DEFINITION,
+        },
+        "nucleo_cliques": {
+            "definicion": KERNEL_DEFINITION,
+            "filas": [dict(row) for row in kernel],
+            "invariantes": dict(kernel_invariants),
+        },
+        "burnside": {
+            "definicion": BURNSIDE_DEFINITION,
+            "resumen": burnside,
+        },
+        "polarizacion": {
+            "definicion": POLARIZATION_DEFINITION,
+            "filas": [dict(row) for row in polarization],
+            "invariantes": dict(polarization_invariants),
+        },
+        "orden": {
+            "definicion": ORDER_DEFINITION,
+            "filas": [dict(row) for row in order],
+            "invariantes": dict(order_invariants),
+        },
+        "silla_universal": {
+            "definicion": UNIVERSAL_DEFINITION,
+            "filas": [dict(row) for row in universal],
+            "invariantes": dict(universal_invariants),
+        },
+        "hash_scope": HASH_SCOPE,
+    }
+
+
+def burnside_certificate_check(cert):
+    catalogue, stations, capacity, step, tau, mode = header(cert)
+    packed = dict(cert)
+    announced = packed.pop("sha256", None)
+    if not isinstance(announced, str) or len(announced) != 64:
+        raise ValueError("el certificado no lleva un sha256")
+    digest = sha256(canon(packed).encode("utf-8")).hexdigest()
+    if announced != digest:
+        raise ValueError("el sha256 no cubre el contenido")
+    expected = burnside_universal_payload(catalogue, stations, capacity, step,
+                                          tau, mode)
+    if canon(packed) != canon(expected):
+        raise ValueError("el nucleo, Burnside, la polarizacion y la silla no "
+                         "se reconstruyen campo a campo")
+    return 0
+'''
+
+
+_BURNSIDE_UNIVERSAL_MAIN = r'''
+
+def main(argv):
+    if len(argv) != 2:
+        print("uso: verificar_politica_burnside_universal_autonomo.py "
+              "CERTIFICADO_POLITICA_BURNSIDE_UNIVERSAL.json")
+        return 2
+    try:
+        with open(argv[1], "r", encoding="utf-8") as handle:
+            cert = json.load(handle)
+        burnside_certificate_check(cert)
+    except Exception as exc:
+        print("rechazado: " + str(exc), file=sys.stderr)
+        return 1
+    print("aceptado")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
+'''
+
+
+def _build_politica_burnside_universal_verifier_text() -> str:
+    base = _SIMETRIA_S3_MINIMAX_VERIFIER_TEXT
+    start = base.index("\nimport json\n") + 1
+    end = base.index("def main(argv):")
+    body = base[start:end]
+    return (_BURNSIDE_UNIVERSAL_DOCSTRING + body
+            + _BURNSIDE_UNIVERSAL_EXTRA_SOURCE + _BURNSIDE_UNIVERSAL_MAIN)
+
+
+_POLITICA_BURNSIDE_UNIVERSAL_VERIFIER_TEXT = (
+    _build_politica_burnside_universal_verifier_text())

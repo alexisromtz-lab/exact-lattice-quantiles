@@ -3933,6 +3933,91 @@ total-unimodularity statement; integrality is read from the witness support.
 The value defect is computed on the `211 x 64` atlas of this calibrated grid,
 not on every possible time grid.
 
+## The action-clique kernel, the Burnside identity and the universal saddle 1/k
+
+H_ELQ_26 answers what the covering game of H_ELQ_25 *is*: its cover vectors are
+already the maximal cliques of the action graph, the S3 symmetry acts on the
+`64` duration sequences with an exact orbit census, the value defect is
+polarized by four of the five non-trivial generators, the descending order of
+an orbit is never worse, and the saddle value is exactly `1/k_g` in every one
+of the `229` conflict groups.  The certificate is
+`CERTIFICADO_POLITICA_BURNSIDE_UNIVERSAL.json`;
+`--certificado-politica-burnside-universal` emits it with its own standalone
+verifier, sits under `--paquete-diagnostico` with `--desde-json`, and implies
+`--certificado-bellman`.  It adds only files.
+
+**26a, the cover vectors are the maximal cliques.**  For a non-terminal group
+of `phi_min-global`, let `A*(s)` be the set of transition vectors that are
+optimal for class `s` at the announced duration, and join `s` and `s'` when
+`A*(s) cap A*(s') != empty`.  Each vector of a minimum cover covers the classes
+`s` with `vector in A*(s)`; those classes are pairwise compatible, so the cover
+induces a clique.  The kernel is its common action set
+`I_j = cap_{s in C_j} A*(s)`, which contains the inducing vector and is
+therefore non-empty.  On this family the induced cliques are *exactly* the
+maximal cliques of the compatibility graph, with no repetition and no
+uncovered class:
+
+| citas | grupos | no triviales | cliques | nucleos vacios | sin cobertura | maximales | cubierta = maximal |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `3` | `20` | `12` | `38` | `0` | `0` | `38` | si |
+| `4` | `64` | `39` | `152` | `0` | `0` | `152` | si |
+| `5` | `145` | `103` | `476` | `0` | `0` | `476` | si |
+
+The `666` cliques have core sizes `{1:33, 2:1, 4:1, 6:1, 8:2}`,
+`{1:136, 2:3, 4:12, 6:1}` and `{1:407, 2:48, 4:17, 8:4}` at three, four and
+five appointments; the maximal cliques are `{1:36, 2:2}`, `{1:151, 2:1}` and
+`{1:473, 2:3}`, so most cliques are singletons and the cores are never empty.
+
+**26b, Burnside, polarization and order.**  S3 permutes the three positions of
+the family, hence acts on the `64` sequences.  The fixed-point counts
+`e:64, tau12:16, tau13:16, tau23:16, sigma123:4, sigma132:4` give
+
+```
+(64 + 3*16 + 2*4) / 6 = 20
+```
+
+orbits, of sizes `{1:4, 3:12, 6:4}`.  The value defect lives only in the `12`
+orbits of size three: `644` points on `159` of the `211` lambdas, defect `12`
+at `lambda = 0`, `0` at `lambda = 1`, maximum `10`, and `2293` integrated over
+the grid.  Of the five non-trivial generators, `tau12`, `tau13`, `sigma123` and
+`sigma132` each move the value on all `644` points (`1288` ordered pairs, two
+per point), while `tau23` moves none: the defect is an asymmetry of the first
+position against the other two, not a generic permutation effect.
+
+The order of an orbit also decides.  Comparing the ascending representative
+with the descending one on the `211` lambdas, the descending representative is
+never worse on the `16` non-diagonal orbits, is strictly better on `5`, and
+accumulates `166718` against `164425`, a difference of `2293` that equals the
+integrated defect.  The strict wins are `[30,30,45]` (`+449`), `[30,30,60]`
+(`+896`), `[30,30,90]` (`+346`), `[30,45,45]` (`+447`) and `[30,60,60]`
+(`+155`).
+
+**26c, the universal saddle.**  In every group of the covering game the
+minimum cover has size `k_g = |cover| = |packing|`.  The uniform strategy on the
+cover guarantees coverage at least `1/k_g`; the uniform strategy on the packing
+guarantees load at most `1/k_g`.  The two bounds coincide, so the game value is
+exactly `1/k_g` with gap zero and integral strategies, in all `229` groups
+(`154` non-trivial), with `k_g` up to `18`.  The harmonic sums are `13`,
+`16223/420` and `2715469/36036` at three, four and five appointments, and
+`5719838/45045` overall.
+
+**26d, the verifier.**  `verificar_politica_burnside_universal_autonomo.py`
+rebuilds the family from the header, enumerates the maximal cliques with a
+deterministic Bron-Kerbosch pivot, recomputes the Burnside census, the
+generator polarization, the order rows and the `1/k_g` bounds, imports no
+package, runs under Python 3.9, returns `0` on the pristine certificate and `1`
+on a changed byte or on any changed field with a recomputed `sha256`.
+
+The frontier is local and honest.  The kernel identity is measured on the
+`229` groups of this calibrated family of `3/4/5` appointments, not proved for
+arbitrary covering games; the cover is only *induced* by minimum-cover vectors,
+so other maximal cliques may exist in a general graph even though here the two
+families coincide.  Burnside is the action of S3 on these `64` sequences, and
+the defect is measured on the `211 x 64` atlas, not on a continuous grid.  The
+`1/k_g` saddle is one constructive pair of uniform strategies, not a uniqueness
+or total-unimodularity statement, and the descending dominance is a measured
+fact on the `16` non-diagonal orbits, not a theorem about arbitrary orders.
+
 ## Exactness
 
 Everything the library computes and returns is `int` or
@@ -3947,8 +4032,8 @@ located with `Fraction` and confirmed with `int`, floors included.
 ## Verification
 
 ```
-python -m unittest discover -s tests -t .     # 868 tests, 2,490 subtests
-exact-lattice-quantiles --self-test           # 221 checks, RC 0
+python -m unittest discover -s tests -t .     # 877 tests, 2,490 subtests
+exact-lattice-quantiles --self-test           # 226 checks, RC 0
 exact-lattice-quantiles median-oracle --max-period 6000    # 0 splits, RC 0
 exact-lattice-quantiles agenda-minimax --migrate --first 180 --last 360
 # no migration 4/9, rho_mig* 11/20, delta_irrev 19/180, congestion 351405, RC 0
@@ -3970,6 +4055,8 @@ python3 verificar_automata_transicion01_autonomo.py CERTIFICADO_AUTOMATA_Y_TRANS
 # closure 48+18+2/132+88+1/297+331+3, 0 ratio violations, 8 disjunctions: RC 0
 python3 verificar_simetria_s3_minimax_autonomo.py CERTIFICADO_SIMETRIA_S3_Y_MINIMAX_MIXTO.json
 # cover = packing 229, chain 126>100>84>68>66>48, S3 defect 12 -> 0, gap 0: RC 0
+python3 verificar_politica_burnside_universal_autonomo.py CERTIFICADO_POLITICA_BURNSIDE_UNIVERSAL.json
+# cliques 666 = maximal 666, Burnside 20, defect 644/159, 1/k in 229: RC 0
 ```
 
 The suite anchors each number quoted above to the function that produces it,

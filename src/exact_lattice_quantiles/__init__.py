@@ -148,7 +148,7 @@ from .solve import (OK, PROBES_INSUFFICIENT, UNDERCOVERED,
                     InfeasibleWithinBudget, Schedule, ladder,
                     solve_lattice_schedule)
 
-__version__ = "0.52.0"
+__version__ = "0.53.0"
 
 __all__ = [
     "Ceiling",

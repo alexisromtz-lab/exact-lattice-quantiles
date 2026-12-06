@@ -85,6 +85,7 @@ from exact_lattice_quantiles.minimax import (H_ELQ_11_GAP, H_ELQ_11_VALUE,
                                              minimo_peor_caso_migracion_tabla,
                                              optimal_causal_ladder,
                                              phase_certificate,
+                                             politica_burnside_universal_certificate,
                                              prescient_gap, prescient_orbit,
                                              quotient_table,
                                              reticulo_certificate,
@@ -99,6 +100,7 @@ from exact_lattice_quantiles.minimax import (H_ELQ_11_GAP, H_ELQ_11_VALUE,
                                              verify_espectro_escenarios_certificate,
                                              verify_ladder_certificate,
                                              verify_phase_certificate,
+                                             verify_politica_burnside_universal_certificate,
                                              verify_quotient_certificate,
                                              verify_reticulo_certificate,
                                              verify_simetria_s3_minimax_certificate,
@@ -4521,6 +4523,229 @@ class SimetriaS3MinimaxTest(unittest.TestCase):
                 tampered = json.loads(pristine)
                 tampered["simetria_s3"]["invariantes"][
                     "defecto_integrado"] += 1
+                tampered["sha256"] = digest(tampered)
+                certificate.write_text(
+                    canonical(tampered) + "\n", encoding="utf-8")
+                refused = subprocess.run(
+                    [python, "-B", str(verifier), str(certificate)],
+                    capture_output=True)
+                self.assertEqual(refused.returncode, 1)
+                raw = bytearray(pristine)
+                raw[len(raw) // 2] ^= 1
+                certificate.write_bytes(bytes(raw))
+                corrupted = subprocess.run(
+                    [python, "-B", str(verifier), str(certificate)],
+                    capture_output=True)
+                self.assertEqual(corrupted.returncode, 1)
+            certificate.write_bytes(pristine)
+        if not checked:
+            self.skipTest("no Python 3.9 on this machine")
+
+
+class PoliticaBurnsideUniversalTest(unittest.TestCase):
+    """H_ELQ_26: action-clique kernel, Burnside, polarization and 1/k saddle."""
+
+    profile = ((30, 45), (30, 60, 90))
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.table = politica_burnside_universal_certificate()
+        cls.data = cls.table.as_dict()
+
+    def test_the_cover_vectors_induce_the_maximal_cliques(self) -> None:
+        rows = self.table.kernel
+        self.assertEqual(
+            [(row.size, row.groups, row.nontrivial, row.cliques,
+              row.maximal_cliques, row.cover_equals_maximal) for row in rows],
+            [(3, 20, 12, 38, 38, True), (4, 64, 39, 152, 152, True),
+             (5, 145, 103, 476, 476, True)])
+        self.assertEqual(
+            [(row.core_empty, row.uncovered, row.maximal_empty)
+             for row in rows], [(0, 0, 0)] * 3)
+        invariants = self.table.kernel_invariants
+        self.assertEqual((invariants["grupos"], invariants["cliques"],
+                          invariants["maximales"],
+                          invariants["cubierta_igual_maximal"]),
+                         (229, 666, 666, True))
+        self.assertEqual(rows[0].histogram,
+                         ((1, 8), (2, 6), (3, 6)))
+
+    def test_burnside_counts_twenty_orbits(self) -> None:
+        summary = self.table.burnside
+        self.assertEqual(summary.fixed,
+                         (("e", 64), ("tau12", 16), ("tau13", 16),
+                          ("tau23", 16), ("sigma123", 4), ("sigma132", 4)))
+        self.assertEqual(summary.orbits, 20)
+        self.assertEqual(summary.sizes, ((1, 4), (3, 12), (6, 4)))
+        self.assertEqual(summary.burnside, Fraction(20, 1))
+        self.assertEqual(summary.burnside, summary.orbits)
+        self.assertEqual(
+            (summary.defect_points, summary.defect_lambdas,
+             summary.defect_zero, summary.defect_one,
+             summary.defect_integrated),
+            (644, 159, 12, 0, 2293))
+
+    def test_the_four_generators_polarize_the_defect(self) -> None:
+        rows = self.table.polarization
+        self.assertEqual(
+            [(row.generator, row.points, row.lambdas, row.pairs)
+             for row in rows],
+            [("tau12", 644, 159, 1288), ("tau13", 644, 159, 1288),
+             ("tau23", 0, 0, 0), ("sigma123", 644, 159, 1288),
+             ("sigma132", 644, 159, 1288)])
+        invariants = self.table.polarization_invariants
+        self.assertEqual((invariants["activos"], invariants["nulo"]),
+                         (4, "tau23"))
+
+    def test_the_descending_representative_dominates(self) -> None:
+        invariants = self.table.order_invariants
+        self.assertEqual(
+            (invariants["orbitas"], invariants["ascendente"],
+             invariants["descendente"], invariants["diferencia"],
+             invariants["dominancia_descendente"], invariants["estrictas"]),
+            (16, 164425, 166718, 2293, True, 5))
+        self.assertEqual(sum(row.difference for row in self.table.order),
+                         invariants["diferencia"])
+
+    def test_the_saddle_is_exactly_one_over_k(self) -> None:
+        rows = self.table.universal
+        self.assertEqual(
+            [(row.size, row.groups, row.max_k, row.gap, row.integral,
+              row.harmonic) for row in rows],
+            [(3, 20, 3, Fraction(0, 1), True, Fraction(13, 1)),
+             (4, 64, 7, Fraction(0, 1), True, Fraction(16223, 420)),
+             (5, 145, 18, Fraction(0, 1), True,
+              Fraction(2715469, 36036))])
+        invariants = self.table.universal_invariants
+        self.assertEqual(
+            (invariants["grupos"], invariants["no_triviales"],
+             invariants["maximo_k"], invariants["harmonico"],
+             invariants["brecha"], invariants["brecha_cero"],
+             invariants["estrategias_integrales"]),
+            (229, 154, 18, "5719838/45045", "0/1", True, True))
+
+    def test_the_verifier_refuses_a_changed_field(self) -> None:
+        arguments = (CATALOGUE, TRANSITION, self.profile, 180, 30, "holgada")
+        self.assertEqual(verify_politica_burnside_universal_certificate(
+            self.data, *arguments), 0)
+        for path in (("nucleo_cliques", "invariantes", "cliques"),
+                     ("burnside", "resumen", "defecto_integrado"),
+                     ("polarizacion", "filas", 2, "puntos"),
+                     ("orden", "invariantes", "diferencia"),
+                     ("silla_universal", "filas", 0, "harmonico"),
+                     ("silla_universal", "invariantes", "brecha")):
+            tampered = json.loads(json.dumps(self.data))
+            cursor = tampered
+            for step in path[:-1]:
+                cursor = cursor[step]
+            leaf = cursor[path[-1]]
+            if isinstance(leaf, bool):
+                cursor[path[-1]] = not leaf
+            elif isinstance(leaf, int):
+                cursor[path[-1]] = leaf + 1
+            else:
+                cursor[path[-1]] = str(leaf) + "x"
+            with self.assertRaises(ValueError, msg="field %r" % (path,)):
+                verify_politica_burnside_universal_certificate(
+                    tampered, *arguments)
+
+    def test_the_flag_is_guarded_and_emits_five_files(self) -> None:
+        case = {
+            "rotulo": "demo_politica",
+            "catalogo": [30, 45, 60, 90],
+            "transicion": 10,
+            "ventana": 180,
+            "estaciones": [{"nombre": "a", "catalogo": [30, 45]},
+                           {"nombre": "b", "catalogo": [30, 60, 90]}],
+            "citas": [[30, 10, 60], [45, 20, 50], [60, 0, 40]],
+            "llegada": [0, 1, 2],
+            "politica": "migracion_minimo_peor_caso",
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            case_path = Path(directory) / "caso.json"
+            case_path.write_text(json.dumps(case), encoding="utf-8")
+            output = Path(directory) / "paquete"
+            rc, text = run(
+                "demand-receipt", "--desde-json", str(case_path),
+                "--certificado-politica-burnside-universal",
+                "--salida-dir", str(output))
+            self.assertEqual(rc, 3)
+            self.assertIn("paquete-diagnostico", text)
+            rc, text = run(
+                "demand-receipt", "--desde-json", str(case_path),
+                "--paquete-diagnostico",
+                "--certificado-politica-burnside-universal",
+                "--salida-dir", str(output))
+            self.assertEqual(rc, 0, text)
+            self.assertEqual(
+                sorted(path.name for path in output.iterdir()),
+                ["CERTIFICADO_POLITICA_BURNSIDE_UNIVERSAL.json",
+                 "HOJA_HETEROGENEA.md", "recibo_heterogeneo.json",
+                 "verificar_heterogeneo_autonomo.py",
+                 "verificar_politica_burnside_universal_autonomo.py"])
+            sheet = (output / "HOJA_HETEROGENEA.md").read_text(
+                encoding="utf-8")
+            self.assertIn("identidad de Burnside", sheet)
+            self.assertIn("Silla universal 1/k", sheet)
+            self.assertNotIn("/Users/", sheet)
+            self.assertNotIn("$HOME", sheet)
+
+    def test_the_package_adds_the_kernel_only_on_request(self) -> None:
+        trips = ((30, 10, 60), (45, 20, 50), (60, 0, 40))
+        plain = hetero_package(
+            CATALOGUE, TRANSITION, self.profile, 180, trips, "demo",
+            order=(0, 1, 2), policy="migracion_minimo_peor_caso",
+            certificate=True)
+        self.assertNotIn("CERTIFICADO_POLITICA_BURNSIDE_UNIVERSAL.json",
+                         plain)
+        extended = hetero_package(
+            CATALOGUE, TRANSITION, self.profile, 180, trips, "demo",
+            order=(0, 1, 2), policy="migracion_minimo_peor_caso",
+            certificate=True, politica_burnside_universal=True)
+        self.assertIn("CERTIFICADO_POLITICA_BURNSIDE_UNIVERSAL.json",
+                      extended)
+        self.assertIn("verificar_politica_burnside_universal_autonomo.py",
+                      extended)
+        self.assertIn("identidad de Burnside",
+                      extended["HOJA_HETEROGENEA.md"])
+        self.assertEqual(plain["recibo_heterogeneo.json"],
+                         extended["recibo_heterogeneo.json"])
+        with self.assertRaises(ValueError):
+            hetero_package(
+                CATALOGUE, TRANSITION, self.profile, 180, trips, "demo",
+                order=(0, 1, 2), policy="migracion_minimo_peor_caso",
+                certificate=False, politica_burnside_universal=True)
+
+    def test_the_standalone_verifier_under_python_39(self) -> None:
+        trips = ((30, 10, 60), (45, 20, 50), (60, 0, 40))
+        files = hetero_package(
+            CATALOGUE, TRANSITION, self.profile, 180, trips, "demo",
+            order=(0, 1, 2), policy="migracion_minimo_peor_caso",
+            certificate=True, politica_burnside_universal=True)
+        candidates = [path for path in ("/usr/bin/python3", "python3")
+                      if Path(path).exists() or path == "python3"]
+        checked = False
+        with tempfile.TemporaryDirectory() as directory:
+            write_hetero_package(directory, files)
+            certificate = (Path(directory)
+                           / "CERTIFICADO_POLITICA_BURNSIDE_UNIVERSAL.json")
+            verifier = (Path(directory)
+                        / "verificar_politica_burnside_universal_autonomo.py")
+            pristine = certificate.read_bytes()
+            for python in candidates:
+                version = subprocess.run([python, "-V"],
+                                         capture_output=True, text=True)
+                text = (version.stdout + version.stderr).strip()
+                if "3.9" not in text:
+                    continue
+                checked = True
+                certificate.write_bytes(pristine)
+                accepted = subprocess.run(
+                    [python, "-B", str(verifier), str(certificate)],
+                    capture_output=True)
+                self.assertEqual(accepted.returncode, 0, accepted.stderr)
+                tampered = json.loads(pristine)
+                tampered["silla_universal"]["invariantes"]["maximo_k"] = 17
                 tampered["sha256"] = digest(tampered)
                 certificate.write_text(
                     canonical(tampered) + "\n", encoding="utf-8")

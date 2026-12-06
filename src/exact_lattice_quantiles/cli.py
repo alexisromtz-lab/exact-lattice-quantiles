@@ -62,6 +62,7 @@ from .minimax import (H_ELQ_8_FLOOR, H_ELQ_9_WITNESS_WINDOW,
                       ladder_certificate, migration_cost_curve,
                       migration_floor, minimax_census,
                       optimal_causal_ladder, phase_certificate,
+                      politica_burnside_universal_certificate,
                       reticulo_certificate, simetria_s3_minimax_certificate,
                       suficiencia_voi_certificate, wait_floor)
 from .lattice import (TABLE_BUDGET, MaskTableTooLarge, carriers, cell_widths,
@@ -2072,6 +2073,62 @@ def _self_test() -> int:
           [(20, 12, 3, Fraction(0, 1), True),
            (64, 39, 7, Fraction(0, 1), True),
            (145, 103, 18, Fraction(0, 1), True)])
+    burnside = politica_burnside_universal_certificate()
+    check("the 666 cover vectors induce exactly the 666 maximal cliques of "
+          "the compatibility graph, with no empty core and no uncovered "
+          "class",
+          (burnside.kernel_invariants["grupos"],
+           burnside.kernel_invariants["no_triviales"],
+           burnside.kernel_invariants["cliques"],
+           burnside.kernel_invariants["nucleos_vacios"],
+           burnside.kernel_invariants["clases_sin_cobertura"],
+           burnside.kernel_invariants["maximales"],
+           burnside.kernel_invariants["nucleos_maximales_vacios"],
+           burnside.kernel_invariants["cubierta_igual_maximal"]),
+          (229, 154, 666, 0, 0, 666, 0, True))
+    summary = burnside.burnside
+    check("Burnside gives 20 orbits 4/12/4 from (64+3*16+2*4)/6, with 644 "
+          "defect points on 159 lambdas, defect 12 at zero, 0 at one and "
+          "2293 integrated",
+          (summary.fixed, summary.orbits, summary.sizes, summary.burnside,
+           summary.defect_points, summary.defect_lambdas, summary.defect_zero,
+           summary.defect_one, summary.defect_integrated),
+          ((("e", 64), ("tau12", 16), ("tau13", 16), ("tau23", 16),
+            ("sigma123", 4), ("sigma132", 4)),
+           20, ((1, 4), (3, 12), (6, 4)), Fraction(20, 1), 644, 159, 12, 0,
+           2293))
+    check("four generators move the 644 defect points and two members each "
+          "(1288 pairs on 159 lambdas); tau23 is null",
+          ([(row.generator, row.points, row.lambdas, row.pairs)
+            for row in burnside.polarization],
+           [(row.points, row.pairs) for row in burnside.polarization
+            if row.points]),
+          ([("tau12", 644, 159, 1288), ("tau13", 644, 159, 1288),
+            ("tau23", 0, 0, 0), ("sigma123", 644, 159, 1288),
+            ("sigma132", 644, 159, 1288)],
+           [(644, 1288)] * 4))
+    check("the descending representative dominates weakly on the 16 "
+          "nontrivial orbits and strictly on 5: 166718 against 164425",
+          (burnside.order_invariants["orbitas"],
+           burnside.order_invariants["ascendente"],
+           burnside.order_invariants["descendente"],
+           burnside.order_invariants["diferencia"],
+           burnside.order_invariants["dominancia_descendente"],
+           burnside.order_invariants["estrictas"]),
+          (16, 164425, 166718, 2293, True, 5))
+    universal = burnside.universal_invariants
+    check("the universal saddle is exactly 1/k on all 229 groups (154 "
+          "nontrivial), k up to 18, harmonic sum 5719838/45045 and gap zero",
+          ([(row.groups, row.nontrivial, row.max_k, row.gap, row.harmonic,
+             row.integral) for row in burnside.universal],
+           [universal["grupos"], universal["no_triviales"],
+            universal["maximo_k"], universal["harmonico"],
+            universal["brecha"], universal["brecha_cero"],
+            universal["estrategias_integrales"]]),
+          ([(20, 12, 3, Fraction(0, 1), Fraction(13, 1), True),
+            (64, 39, 7, Fraction(0, 1), Fraction(16223, 420), True),
+            (145, 103, 18, Fraction(0, 1), Fraction(2715469, 36036), True)],
+           [229, 154, 18, "5719838/45045", "0/1", True, True]))
     return RC_OK if ok else RC_ABOVE_CEILING
 
 
@@ -2441,7 +2498,8 @@ def _print_hetero_receipt(data: dict[str, object], name: str | None,
                          compression: bool = False,
                          spectrum: bool = False,
                          transicion01: bool = False,
-                         simetria_s3: bool = False) -> int:
+                         simetria_s3: bool = False,
+                         politica_burnside_universal: bool = False) -> int:
     """The heterogeneous receipt from a JSON case, or its three-file package."""
     case = case_from_data(data)
     label = name if name is not None else case["rotulo"]
@@ -2497,6 +2555,9 @@ def _print_hetero_receipt(data: dict[str, object], name: str | None,
         if simetria_s3:
             raise ValueError("--certificado-simetria-s3-minimax needs "
                              "--paquete-diagnostico")
+        if politica_burnside_universal:
+            raise ValueError("--certificado-politica-burnside-universal needs "
+                             "--paquete-diagnostico")
         print(hetero_receipt_text(case["catalogo"], case["transicion"],
                                   case["catalogos"], case["ventana"], bookings,
                                   label, cancelled, case["cancelacion_en"]))
@@ -2507,7 +2568,7 @@ def _print_hetero_receipt(data: dict[str, object], name: str | None,
     certificate = (certificate or orbit or window_certificate or bisimulation
                    or dual_minimax or ladder or phase_causal or reticle
                    or sufficiency or compression or spectrum or transicion01
-                   or simetria_s3)
+                   or simetria_s3 or politica_burnside_universal)
     files = hetero_package(case["catalogo"], case["transicion"],
                            case["catalogos"], case["ventana"], bookings, label,
                            cancelled, case["cancelacion_en"],
@@ -2523,7 +2584,9 @@ def _print_hetero_receipt(data: dict[str, object], name: str | None,
                            compression=compression,
                            spectrum=spectrum,
                            transicion01=transicion01,
-                           simetria_s3=simetria_s3)
+                           simetria_s3=simetria_s3,
+                           politica_burnside_universal=(
+                               politica_burnside_universal))
     for path in write_hetero_package(output_dir, files):
         print(path)
     return RC_OK
@@ -3478,6 +3541,15 @@ def build_parser() -> argparse.ArgumentParser:
              " the covering game, with one standalone verifier; implies"
              " --certificado-bellman")
     p_demand_receipt.add_argument(
+        "--certificado-politica-burnside-universal", action="store_true",
+        help="with --paquete-diagnostico and a migration policy, add the"
+             " H_ELQ_26 deterministic action-clique kernel (cover cliques ="
+             " maximal compatibility cliques, nonempty cores), the Burnside"
+             " census of the S3 action on the 64 sequences, the generator"
+             " polarization, the ascending/descending order dominance and the"
+             " universal saddle 1/k in the 229 conflict groups, with one"
+             " standalone verifier; implies --certificado-bellman")
+    p_demand_receipt.add_argument(
         "--certificado-espectro-escenarios", action="store_true",
         help="with --paquete-diagnostico and a migration policy, add the"
              " H_ELQ_23 coarsest global control quotient phi_min-global and"
@@ -4001,7 +4073,8 @@ def main(argv: list[str] | None = None) -> int:
                                              args.certificado_compresion_tiebreak,
                                              args.certificado_espectro_escenarios,
                                              args.certificado_automata_transicion01,
-                                             args.certificado_simetria_s3_minimax)
+                                             args.certificado_simetria_s3_minimax,
+                                             args.certificado_politica_burnside_universal)
             if args.certificado_bellman_orbita:
                 raise ValueError("--certificado-bellman-orbita needs "
                                  "--desde-json and --paquete-diagnostico")
@@ -4038,6 +4111,10 @@ def main(argv: list[str] | None = None) -> int:
             if args.certificado_simetria_s3_minimax:
                 raise ValueError("--certificado-simetria-s3-minimax needs "
                                  "--desde-json and --paquete-diagnostico")
+            if args.certificado_politica_burnside_universal:
+                raise ValueError(
+                    "--certificado-politica-burnside-universal needs "
+                    "--desde-json and --paquete-diagnostico")
             if (args.durations is None or args.window is None
                     or args.demanda is None):
                 raise ValueError("--durations, --window and --demanda are "
