@@ -28,6 +28,7 @@ whose telescoping differences sum to ``ideal - online`` with no residue.
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -67,6 +68,7 @@ from exact_lattice_quantiles.minimax import (H_ELQ_11_GAP, H_ELQ_11_VALUE,
                                              H_ELQ_8_FLOOR, MINIMAX_POLICY,
                                              automata_transicion_certificate,
                                              bisimulation_from_bounded,
+                                             buneman_aliasing_knapsack_certificate,
                                              bisimulation_table,
                                              bounded_window_certificate,
                                              canonical_state,
@@ -96,6 +98,7 @@ from exact_lattice_quantiles.minimax import (H_ELQ_11_GAP, H_ELQ_11_VALUE,
                                              verify_bellman_certificate,
                                              verify_bisimulation_certificate,
                                              verify_bounded_window_certificate,
+                                             verify_buneman_aliasing_knapsack_certificate,
                                              verify_compresion_tiebreak_certificate,
                                              verify_dual_minimax_certificate,
                                              verify_espectro_escenarios_certificate,
@@ -5032,6 +5035,333 @@ class NervioReynoldsParetoTest(unittest.TestCase):
             certificate.write_bytes(pristine)
         if not checked:
             self.skipTest("no Python 3.9 on this machine")
+
+
+class BunemanAliasingKnapsackTest(unittest.TestCase):
+    """H_ELQ_28: junction forest, S3 aliasing split and integer knapsack."""
+
+    profile = ((30, 45), (30, 60, 90))
+    arguments = (CATALOGUE, TRANSITION, profile, 180, 30, "holgada")
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.table = buneman_aliasing_knapsack_certificate()
+        cls.data = cls.table.as_dict()
+
+    def test_the_junction_forest_is_666_isolated_trees(self) -> None:
+        self.assertEqual(
+            [(row.size, row.groups, row.cliques, row.singletons, row.pairs,
+              row.classes, row.max_cliques, row.edges, row.separators,
+              row.components, row.max_block, row.diameter, row.wiener,
+              row.rip, row.faces, row.extra_faces, row.blocks)
+             for row in self.table.buneman],
+            [(3, 20, 38, 36, 2, 40, 3, 0, 0, 38, 2, 0, 0, True, 42, 4,
+              ((1, 36), (2, 2))),
+             (4, 64, 152, 151, 1, 153, 7, 0, 0, 152, 2, 0, 0, True, 154, 2,
+              ((1, 151), (2, 1))),
+             (5, 145, 476, 473, 3, 479, 18, 0, 0, 476, 2, 0, 0, True, 482,
+              6, ((1, 473), (2, 3)))])
+        invariants = self.table.buneman_invariants
+        self.assertEqual(
+            (invariants["grupos"], invariants["cliques"],
+             invariants["singleton"], invariants["pares"],
+             invariants["clases"], invariants["max_cliques_por_grupo"],
+             invariants["aristas"], invariants["separadores"],
+             invariants["componentes"], invariants["arboles"],
+             invariants["bosque"], invariants["bloque_maximo"],
+             invariants["diametro"], invariants["wiener"],
+             invariants["rip"], invariants["caras"],
+             invariants["caras_extra"], invariants["euler"],
+             invariants["particion"]),
+            (229, 666, 660, 6, 672, 18, 0, 0, 666, 666, True, 2, 0, 0,
+             True, 678, 12, 666, True))
+        self.assertEqual(
+            (invariants["descomposicion"],
+             invariants["intersecciones_dos_a_dos"],
+             invariants["euler_es_cliques"]),
+            ({"1": 660, "2": 6}, 0, True))
+
+    def test_the_twelve_pairwise_intersections_are_refuted(self) -> None:
+        refutation = self.table.buneman_refutation
+        self.assertTrue(refutation["falso"])
+        self.assertEqual(refutation["intersecciones_reales"], 0)
+        self.assertEqual(refutation["cliques"], 666)
+        self.assertEqual(refutation["caras"], 678)
+        self.assertEqual(refutation["pares"], 6)
+        self.assertEqual(
+            [(row.size, row.pairs, row.extra_faces)
+             for row in self.table.buneman],
+            [(3, 2, 4), (4, 1, 2), (5, 3, 6)])
+        for row in self.table.buneman:
+            self.assertEqual(row.extra_faces, 2 * row.pairs)
+            self.assertEqual(row.faces, row.cliques + row.extra_faces)
+
+    def test_the_aliasing_split_is_three_seven_one(self) -> None:
+        rows = self.table.aliasing
+        self.assertEqual(
+            [(row.space, row.dimension, row.support, row.max_abs)
+             for row in rows],
+            [("imagen_trivial", 10, 1928, 144),
+             ("imagen_estandar", 4, 524, 10),
+             ("interseccion", 3, 405, 10),
+             ("complemento_simetrico", 7, 1477, 142362199122),
+             ("complemento_anisotropo", 1, 159, 453790828)])
+        self.assertEqual(
+            [row.digest for row in rows],
+            ["1bf3e2bec08df9ceaa5508e809d2d5b9ef145cd480304b73c630acc2d05e1930",
+             "028900c77548f6c48ecdedaac45540b40bf9690d7dbcd86a0293282cb1a1ce96",
+             "30476cf07b48d6c0578998e00a73a6a5ad8ad5fda1af9ba5ccb404ce939e73a5",
+             "9ddca9ff32916c1ff1e720adf0ee5006ae34ae201ed61c992397bb50204fd319",
+             "42a672d61523c22424d0eb2797aab09107196d3cd8890f7b43c1edc215840d56"])
+        invariants = self.table.aliasing_invariants
+        self.assertEqual(
+            (invariants["ambiente"], invariants["secuencias"],
+             invariants["rangos"], invariants["solapamiento"],
+             invariants["dimensiones"], invariants["descomposicion"],
+             invariants["momentos"], invariants["estandar_soporte"],
+             invariants["signo_nulo"]),
+            (211, 64,
+             {"trivial": 10, "signo": 0, "estandar": 4, "union": 11}, 3,
+             {"interseccion": 3, "complemento_simetrico": 7,
+              "complemento_anisotropo": 1, "suma_directa": 11},
+             True,
+             {"m1": "22402/3", "m2": "400054924/9",
+              "rho": "125462401/100013731", "rho_en_rango": True},
+             {"columnas": 15, "orbitas": 5}, True))
+        self.assertEqual(
+            (invariants["ortogonalidad"]["simetrico_ortogonal"],
+             invariants["ortogonalidad"]["anisotropo_ortogonal"],
+             invariants["ortogonalidad"]["interseccion_complementos"]),
+            (True, True, 0))
+        self.assertEqual(rows[2].dimension + rows[3].dimension
+                         + rows[4].dimension, 11)
+
+    def test_the_integer_knapsack_frontier_is_exact(self) -> None:
+        invariants = self.table.knapsack_invariants
+        self.assertEqual(
+            (invariants["grupos"], invariants["capacidad"],
+             invariants["coste_minimo"], invariants["coste_maximo"],
+             invariants["triviales"], invariants["valor_triviales"],
+             invariants["valor_restante"], invariants["valor_total"],
+             invariants["identidad"], invariants["optimo"],
+             invariants["greedy_total"], invariants["greedy_alcanza_total"],
+             invariants["monotona"], invariants["dp_mejora_greedy"],
+             invariants["primera_mejora"], invariants["ultima_mejora"],
+             invariants["brecha_maxima"],
+             invariants["capacidades_brecha_maxima"],
+             invariants["puntos"], invariants["puntos_de_ruptura"]),
+            (229, 1041, 3, 5, 75, "75/1", "2341463/45045",
+             "5719838/45045", True, "5719838/45045", "5719838/45045",
+             True, True, 249, 358, 960, "1/6", 127, 1042, 563))
+        self.assertEqual(
+            invariants["histograma_k"],
+            {"1": 75, "2": 59, "3": 29, "4": 28, "5": 11, "6": 10,
+             "7": 6, "8": 2, "9": 3, "10": 2, "11": 1, "12": 1,
+             "13": 1, "18": 1})
+        self.assertEqual(len(self.table.knapsack), 563)
+        self.assertEqual(
+            (self.table.knapsack[0].capacity, self.table.knapsack[0].value),
+            (0, Fraction(0, 1)))
+        self.assertEqual(
+            (self.table.knapsack[-1].capacity,
+             self.table.knapsack[-1].value),
+            (1041, Fraction(5719838, 45045)))
+        witness = [row for row in self.table.knapsack
+                   if row.capacity == 358]
+        self.assertEqual(len(witness), 1)
+        self.assertEqual((witness[0].value, witness[0].greedy_gap),
+                         (Fraction(236, 3), Fraction(1, 6)))
+
+    def test_the_verifier_refuses_a_changed_field(self) -> None:
+        self.assertEqual(verify_buneman_aliasing_knapsack_certificate(
+            self.data, *self.arguments), 0)
+        for path in (("buneman_gavril", "invariantes", "aristas"),
+                     ("buneman_gavril", "filas", 0, "pares"),
+                     ("buneman_gavril", "refutacion",
+                      "intersecciones_reales"),
+                     ("aliasing_s3", "invariantes", "solapamiento"),
+                     ("aliasing_s3", "filas", 2, "dimension"),
+                     ("aliasing_s3", "invariantes", "momentos", "rho"),
+                     ("knapsack", "invariantes", "brecha_maxima"),
+                     ("knapsack", "filas", -1, "valor")):
+            tampered = json.loads(json.dumps(self.data))
+            cursor = tampered
+            for step in path[:-1]:
+                cursor = cursor[step]
+            leaf = cursor[path[-1]]
+            if isinstance(leaf, bool):
+                cursor[path[-1]] = not leaf
+            elif isinstance(leaf, int):
+                cursor[path[-1]] = leaf + 1
+            else:
+                cursor[path[-1]] = str(leaf) + "x"
+            with self.assertRaises(ValueError, msg="field %r" % (path,)):
+                verify_buneman_aliasing_knapsack_certificate(
+                    tampered, *self.arguments)
+
+    def test_the_flag_is_guarded_and_emits_seven_files(self) -> None:
+        case = {
+            "rotulo": "demo_buneman",
+            "catalogo": [30, 45, 60, 90],
+            "transicion": 10,
+            "ventana": 180,
+            "estaciones": [{"nombre": "a", "catalogo": [30, 45]},
+                           {"nombre": "b", "catalogo": [30, 60, 90]}],
+            "citas": [[30, 10, 60], [45, 20, 50], [60, 0, 40]],
+            "llegada": [0, 1, 2],
+            "politica": "migracion_minimo_peor_caso",
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            case_path = Path(directory) / "caso.json"
+            case_path.write_text(json.dumps(case), encoding="utf-8")
+            output = Path(directory) / "paquete"
+            rc, text = run(
+                "demand-receipt", "--desde-json", str(case_path),
+                "--certificado-buneman-aliasing-knapsack",
+                "--salida-dir", str(output))
+            self.assertEqual(rc, 3)
+            self.assertIn("paquete-diagnostico", text)
+            rc, text = run(
+                "demand-receipt", "--desde-json", str(case_path),
+                "--paquete-diagnostico",
+                "--certificado-buneman-aliasing-knapsack",
+                "--salida-dir", str(output))
+            self.assertEqual(rc, 0, text)
+            self.assertEqual(
+                sorted(path.name for path in output.iterdir()),
+                ["CERTIFICADO_BUNEMAN_ALIASING_KNAPSACK.json",
+                 "CERTIFICADO_NERVIO_REYNOLDS_PARETO.json",
+                 "HOJA_HETEROGENEA.md", "recibo_heterogeneo.json",
+                 "verificar_buneman_aliasing_knapsack_autonomo.py",
+                 "verificar_heterogeneo_autonomo.py",
+                 "verificar_nervio_reynolds_pareto_autonomo.py"])
+            sheet = (output / "HOJA_HETEROGENEA.md").read_text(
+                encoding="utf-8")
+            self.assertIn("Bosque de Buneman-Gavril", sheet)
+            self.assertIn("hipótesis de 12 refutada", sheet)
+            self.assertNotIn("/Users/", sheet)
+            self.assertNotIn("$HOME", sheet)
+
+    def test_the_package_adds_the_forest_only_on_request(self) -> None:
+        trips = ((30, 10, 60), (45, 20, 50), (60, 0, 40))
+        plain = hetero_package(
+            CATALOGUE, TRANSITION, self.profile, 180, trips, "demo",
+            order=(0, 1, 2), policy="migracion_minimo_peor_caso",
+            certificate=True)
+        self.assertNotIn("CERTIFICADO_BUNEMAN_ALIASING_KNAPSACK.json", plain)
+        extended = hetero_package(
+            CATALOGUE, TRANSITION, self.profile, 180, trips, "demo",
+            order=(0, 1, 2), policy="migracion_minimo_peor_caso",
+            certificate=True, buneman_aliasing_knapsack=True)
+        self.assertIn("CERTIFICADO_BUNEMAN_ALIASING_KNAPSACK.json", extended)
+        self.assertIn("CERTIFICADO_NERVIO_REYNOLDS_PARETO.json", extended)
+        self.assertIn("verificar_buneman_aliasing_knapsack_autonomo.py",
+                      extended)
+        self.assertIn("Bosque de Buneman-Gavril",
+                      extended["HOJA_HETEROGENEA.md"])
+        self.assertEqual(plain["recibo_heterogeneo.json"],
+                         extended["recibo_heterogeneo.json"])
+        with self.assertRaises(ValueError):
+            hetero_package(
+                CATALOGUE, TRANSITION, self.profile, 180, trips, "demo",
+                order=(0, 1, 2), policy="migracion_minimo_peor_caso",
+                certificate=False, buneman_aliasing_knapsack=True)
+
+    def test_the_standalone_verifier_under_python_39(self) -> None:
+        trips = ((30, 10, 60), (45, 20, 50), (60, 0, 40))
+        files = hetero_package(
+            CATALOGUE, TRANSITION, self.profile, 180, trips, "demo",
+            order=(0, 1, 2), policy="migracion_minimo_peor_caso",
+            certificate=True, buneman_aliasing_knapsack=True)
+        candidates = [path for path in ("/usr/bin/python3", "python3")
+                      if Path(path).exists() or path == "python3"]
+        checked = False
+        with tempfile.TemporaryDirectory() as directory:
+            write_hetero_package(directory, files)
+            certificate = (Path(directory)
+                           / "CERTIFICADO_BUNEMAN_ALIASING_KNAPSACK.json")
+            verifier = (Path(directory)
+                        / "verificar_buneman_aliasing_knapsack_autonomo.py")
+            pristine = certificate.read_bytes()
+            for python in candidates:
+                version = subprocess.run([python, "-V"],
+                                         capture_output=True, text=True)
+                text = (version.stdout + version.stderr).strip()
+                if "3.9" not in text:
+                    continue
+                checked = True
+                certificate.write_bytes(pristine)
+                accepted = subprocess.run(
+                    [python, "-B", str(verifier), str(certificate)],
+                    capture_output=True)
+                self.assertEqual(accepted.returncode, 0, accepted.stderr)
+                tampered = json.loads(pristine)
+                tampered["knapsack"]["invariantes"]["brecha_maxima"] = "1/5"
+                tampered["sha256"] = digest(tampered)
+                certificate.write_text(
+                    canonical(tampered) + "\n", encoding="utf-8")
+                refused = subprocess.run(
+                    [python, "-B", str(verifier), str(certificate)],
+                    capture_output=True)
+                self.assertEqual(refused.returncode, 1)
+                raw = bytearray(pristine)
+                raw[len(raw) // 2] ^= 1
+                certificate.write_bytes(bytes(raw))
+                corrupted = subprocess.run(
+                    [python, "-B", str(verifier), str(certificate)],
+                    capture_output=True)
+                self.assertEqual(corrupted.returncode, 1)
+            certificate.write_bytes(pristine)
+        if not checked:
+            self.skipTest("no Python 3.9 on this machine")
+
+
+class BackwardCompatibilityTest(unittest.TestCase):
+    """v0.55.0: H_ELQ_28 is opt-in, so v0.54.0 packages keep their bytes."""
+
+    profile = ((30, 45), (30, 60, 90))
+    trips = ((30, 10, 60), (45, 20, 50), (60, 0, 40))
+    H_ELQ_26 = {
+        "CERTIFICADO_POLITICA_BURNSIDE_UNIVERSAL.json":
+            "3b4cdfab4315f2e0be3d886ba9e7b4fc2830bfc14aefcca3626e9581aac5515e",
+        "HOJA_HETEROGENEA.md":
+            "4b829606be9dcbde4690043a74f776b178e4cf32f552a00522eff241a8432feb",
+        "recibo_heterogeneo.json":
+            "1af4b52e8ebf0f482b372b5f6d89619d338d02c73118219a05a7d08aaaf10b11",
+        "verificar_heterogeneo_autonomo.py":
+            "954a42e7d7b1d40788e0e0b7848bb99c8b01dda460b3bdddea19db98d34ab2a1",
+        "verificar_politica_burnside_universal_autonomo.py":
+            "f9514427e9265e96e6fab9d13849df98e1b681026874c4fc2ba57528d532ebd2",
+    }
+    H_ELQ_27 = {
+        "CERTIFICADO_NERVIO_REYNOLDS_PARETO.json":
+            "fa1d03cab6e1438c3bee686269da6edded9670f6533e31dacfd7b49f679f4a75",
+        "HOJA_HETEROGENEA.md":
+            "4fa23f01690d8d16f0c84ff02c99eed06030f07b805b25c9d95c07e18ad76bc9",
+        "recibo_heterogeneo.json":
+            "1af4b52e8ebf0f482b372b5f6d89619d338d02c73118219a05a7d08aaaf10b11",
+        "verificar_heterogeneo_autonomo.py":
+            "954a42e7d7b1d40788e0e0b7848bb99c8b01dda460b3bdddea19db98d34ab2a1",
+        "verificar_nervio_reynolds_pareto_autonomo.py":
+            "95ac66c7b7ade170f6d7388918578eee136b38ea4f4b1e3f27e9a0db04c52636",
+    }
+
+    def package(self, **kwargs) -> dict[str, str]:
+        return hetero_package(
+            CATALOGUE, TRANSITION, self.profile, 180, self.trips, "demo",
+            order=(0, 1, 2), policy="migracion_minimo_peor_caso",
+            certificate=True, **kwargs)
+
+    def test_the_previous_two_certificates_are_byte_identical(self) -> None:
+        for expected, kwargs in (
+                (self.H_ELQ_26, {"politica_burnside_universal": True}),
+                (self.H_ELQ_27, {"nervio_reynolds_pareto": True})):
+            files = self.package(**kwargs)
+            self.assertEqual(sorted(files), sorted(expected))
+            self.assertEqual(
+                {name: hashlib.sha256(text.encode("utf-8")).hexdigest()
+                 for name, text in files.items()},
+                expected)
 
 
 class CausalLadderTest(unittest.TestCase):

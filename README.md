@@ -4116,6 +4116,82 @@ uniform strategies, so it is one primal-dual pair, not a uniqueness or
 total-unimodularity claim.  The Pareto frontier is the cumulative `1/k` under a
 chosen ascending order, not the solution of a continuous optimization.
 
+## The junction forest, the S3 aliasing split and the integer knapsack
+
+H_ELQ_28 reads the same `229` conflict groups through three exact blocks.  The
+maximal action cliques of H_ELQ_27 are taken as the blocks of a Buneman-Gavril
+junction forest; the `211 x 64` atlas is split along the overlap of its trivial
+and standard Reynolds images; and the groups become items of an integer
+knapsack whose exact frontier is compared with the density greedy rule.  The
+certificate is `CERTIFICADO_BUNEMAN_ALIASING_KNAPSACK.json`;
+`--certificado-buneman-aliasing-knapsack` emits it with its own standalone
+verifier, sits under `--paquete-diagnostico` with `--desde-json`, implies
+`--certificado-nervio-reynolds-pareto`, and adds only files.
+
+**28a, the forest has no edges.**  H_ELQ_27 proved the `666` maximal cliques
+are pairwise disjoint.  A junction forest whose vertices are those cliques
+therefore has no two blocks sharing a class: the forest is `666` isolated
+trees, `0` edges, `0` separators, `666` components, diameter `0` and Wiener
+index `0`, and the running-intersection property holds vacuously.  The blocks
+are `660` singletons and `6` pairs, so the `678` faces are the `666` blocks plus
+`12` extreme faces, two per size-2 block:
+
+| citas | grupos | cliques | singleton | pares | clases | caras | caras extra |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `3` | `20` | `38` | `36` | `2` | `40` | `42` | `4` |
+| `4` | `64` | `152` | `151` | `1` | `153` | `154` | `2` |
+| `5` | `145` | `476` | `473` | `3` | `479` | `482` | `6` |
+| **total** | **`229`** | **`666`** | **`660`** | **`6`** | **`672`** | **`678`** | **`12`** |
+
+The certificate records the refutation rather than the premise: the expected
+`12` pairwise intersections are `0`, and `12` is exactly `678 - 666 = 2 * 6`,
+the extreme faces of the six size-2 blocks.  The Buneman layer therefore
+certifies what the partition of H_ELQ_27 *forces*, not an intersection
+structure the atlas does not have.
+
+**28b, the aliasing split.**  The Reynolds images of 27b overlap.  Their
+intersection has dimension `10 + 4 - 11 = 3`; splitting it out leaves a purely
+symmetric complement of dimension `7` and a purely anisotropic complement of
+dimension `1`, and `3 + 7 + 1 = 11` is a direct sum, with each complement
+orthogonal to the overlap and to the other.  The two Schatten moments of the
+standard Gram matrix are exact rationals,
+
+```
+M1 = 22402/3          M2 = 400054924/9          rho = M1^2 / M2 = 125462401/100013731
+```
+
+so `rho` sits strictly between `1` and `4` without a single float.  The sign
+component remains identically zero.
+
+**28c, the integer knapsack.**  Each group is an item of integer cost `l_g` in
+`{3, 4, 5}` and value `1/k_g`, with total capacity `B = 1041`.  Exact dynamic
+programming over `Fraction` gives the frontier `U*(b)` for every `b` in
+`0..1041`:
+
+```
+U*(1041) = 5719838/45045 = 75/1 + 2341463/45045
+```
+
+The density greedy rule reaches the same total only at full capacity; the
+frontier beats it strictly at `249` capacities, from `b = 358` to `b = 960`,
+with a maximum gap of `1/6` at `b = 358` (attained at `127` capacities).  The
+frontier has `563` breakpoints over `1042` points.  The order is the
+`(-1/(k_g l_g), k_g, l_g, index)` rule, and the greedy is a fixed rule, not an
+optimum.
+
+**28d, the verifier.**  `verificar_buneman_aliasing_knapsack_autonomo.py`
+rebuilds the family from the header, recomputes the clique partition and the
+forest, the overlap basis, the moments and the knapsack frontier, imports no
+package, runs under Python 3.9, returns `0` on the pristine certificate and `1`
+on a changed byte or on any changed field with a recomputed `sha256`.
+
+The boundary is local.  The forest is edgeless *because* 27a proved the
+partition; it certifies a refutation of the twelve-intersection reading, not a
+topology the groups do not carry.  The overlap dimensions and `rho` belong to
+this `211 x 64` atlas, not to every atlas of sequences.  The knapsack frontier
+is exact for these `229` integer items; the measured `1/6` gap is a property of
+these multiplicities, not a bound claimed for arbitrary item families.
+
 ## Exactness
 
 Everything the library computes and returns is `int` or
@@ -4130,8 +4206,8 @@ located with `Fraction` and confirmed with `int`, floors included.
 ## Verification
 
 ```
-python -m unittest discover -s tests -t .     # 885 tests, 2,490 subtests
-exact-lattice-quantiles --self-test           # 230 checks, RC 0
+python -m unittest discover -s tests -t .     # 894 tests, 2,490 subtests
+exact-lattice-quantiles --self-test           # 234 checks, RC 0
 exact-lattice-quantiles median-oracle --max-period 6000    # 0 splits, RC 0
 exact-lattice-quantiles agenda-minimax --migrate --first 180 --last 360
 # no migration 4/9, rho_mig* 11/20, delta_irrev 19/180, congestion 351405, RC 0
@@ -4157,6 +4233,8 @@ python3 verificar_politica_burnside_universal_autonomo.py CERTIFICADO_POLITICA_B
 # cliques 666 = maximal 666, Burnside 20, defect 644/159, 1/k in 229: RC 0
 python3 verificar_nervio_reynolds_pareto_autonomo.py CERTIFICADO_NERVIO_REYNOLDS_PARETO.json
 # chi 666, Euler red. 437, Mobius -666, ranks 10/0/4, Pareto 5719838/45045: RC 0
+python3 verificar_buneman_aliasing_knapsack_autonomo.py CERTIFICADO_BUNEMAN_ALIASING_KNAPSACK.json
+# forest 666 trees / 0 edges, split 3+7+1, U*(1041) = 5719838/45045: RC 0
 ```
 
 The suite anchors each number quoted above to the function that produces it,

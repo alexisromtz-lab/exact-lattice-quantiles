@@ -35,8 +35,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 from fractions import Fraction
 from functools import lru_cache
-from itertools import combinations_with_replacement, permutations, product
-from math import factorial
+from hashlib import sha256
+from itertools import combinations, combinations_with_replacement, permutations, product
+from math import factorial, gcd
 
 from .hetero import (LossDecomposition, OnlineSchedule, _check_order,
                      _check_positive, _check_transition, _check_window,
@@ -12075,6 +12076,743 @@ def verify_nervio_reynolds_pareto_certificate(
     if payload.get("politica") != MINIMAX_POLICY:
         raise ValueError("the certificate is not a minimax certificate")
     expected = nervio_reynolds_pareto_certificate(
+        catalogue, transition, profile, window, step, window_mode).as_dict()
+    if payload != expected:
+        raise ValueError("the certificate does not match the rebuilt model")
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# H_ELQ_28: the Buneman-Gavril junction forest of the maximal action cliques,
+# the exact rational split of the 3-dimensional S3 aliasing overlap with its
+# anisotropy moments, and the integer-knapsack frontier of the 229 groups.
+#
+# H_ELQ_27 proved that the maximal action cliques partition the classes.  The
+# junction forest built on those blocks therefore has no edges: 666 isolated
+# trees, 0 separators, trivial running intersection.  The premise of twelve
+# pairwise intersections is refuted; the twelve is exactly the surplus of faces
+# of the six size-2 blocks.
+#
+# Under S3 the triv and standard images of the 211 x 64 atlas overlap in three
+# dimensions.  Splitting the overlap out leaves a purely symmetric 7-dimensional
+# complement and a purely anisotropic 1-dimensional one, and the standard
+# anisotropy moments give an exact rational index rho = M1^2 / M2.
+#
+# Finally the 229 groups are an integer knapsack with cost l_g = size and value
+# 1/k_g; the exact dynamic-programming frontier is compared with the density
+# greedy rule capacity by capacity.
+# ---------------------------------------------------------------------------
+
+H_ELQ_28_BUNEMAN = (
+    "las k_g cliques maximales del grafo de compatibilidad de acciones, "
+    "tomadas como bloques del complejo de cliques, son disjuntas dos a dos: "
+    "el bosque de union de Buneman-Gavril tiene 666 vertices (los bloques), "
+    "0 aristas, 0 separadores y 666 componentes, cada una un arbol aislado. "
+    "El diametro y el indice de Wiener valen 0 y la propiedad de interseccion "
+    "corrida (RIP) es vacua. La descomposicion por tamano del bloque es "
+    "{1: 660, 2: 6} con bloque maximo 2; las 678 caras son 666 bloques mas 12 "
+    "caras extremo (2 por cada uno de los 6 bloques de tamano 2). La "
+    "hipotesis de 12 intersecciones es falsa: las intersecciones son 0 y el 12 "
+    "es 678 - 666 = 2 * 6")
+H_ELQ_28_ALIASING = (
+    "sobre el atlas 211 x 64, con X = A_sigma(lambda), los proyectores de "
+    "Reynolds dan U = col(X Pi_triv) de rango 10 y V = col(X Pi_std) de rango "
+    "4; rango([U|V]) = 11, luego dim(im U cap im V) = 10 + 4 - 11 = 3. "
+    "Descomponiendo im U = O + U' y im V = O + V' con O la interseccion, U' "
+    "tiene dimension 7, V' dimension 1 y U' + O + V' = 11 es suma directa. U' "
+    "y V' son ortogonales a O y U' cap V' = {0}. El segundo momento "
+    "M1 = ||X Pi_std||_F^2 = 22402/3 y el cuarto "
+    "M2 = ||(X Pi_std)^T (X Pi_std)||_F^2 = 400054924/9 dan el indice de "
+    "anisotropia rho = M1^2 / M2 = 125462401/100013731")
+H_ELQ_28_KNAPSACK = (
+    "los 229 grupos son objetos de coste l_g = tamano en {3, 4, 5} y valor "
+    "1/k_g; la capacidad total es B = suma l_g = 1041. La frontera exacta "
+    "U*(b) = max suma 1/k_g con suma l_g <= b se calcula por programacion "
+    "dinamica entera sobre 0..1041. Los 75 grupos con k_g = 1 aportan 75 y los "
+    "154 restantes 2341463/45045, luego U*(1041) = 5719838/45045. El greedy "
+    "por densidad 1/(k_g l_g), con orden (-densidad, k_g, l_g, indice), "
+    "alcanza el total solo en B = 1041; la DP lo supera estrictamente en 249 "
+    "capacidades, de la primera b = 358 a la ultima b = 960, con brecha maxima "
+    "1/6 en b = 358 (127 capacidades en el maximo). La frontera completa de "
+    "1042 puntos tiene 563 mesetas")
+
+
+@dataclass(frozen=True)
+class BunemanRow:
+    """H_ELQ_28a: one duration level of the junction forest."""
+
+    size: int
+    groups: int
+    cliques: int
+    singletons: int
+    pairs: int
+    classes: int
+    max_cliques: int
+    edges: int
+    separators: int
+    components: int
+    max_block: int
+    diameter: int
+    wiener: int
+    rip: bool
+    faces: int
+    extra_faces: int
+    blocks: tuple[tuple[int, int], ...]
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "citas": int(self.size),
+            "grupos": int(self.groups),
+            "cliques": int(self.cliques),
+            "singleton": int(self.singletons),
+            "pares": int(self.pairs),
+            "clases": int(self.classes),
+            "max_cliques_por_grupo": int(self.max_cliques),
+            "aristas": int(self.edges),
+            "separadores": int(self.separators),
+            "componentes": int(self.components),
+            "bloque_maximo": int(self.max_block),
+            "diametro": int(self.diameter),
+            "wiener": int(self.wiener),
+            "rip": bool(self.rip),
+            "caras": int(self.faces),
+            "caras_extra": int(self.extra_faces),
+            "descomposicion": dict((str(size), int(count))
+                                   for size, count in self.blocks),
+        }
+
+
+@dataclass(frozen=True)
+class AliasingRow:
+    """H_ELQ_28b: one subspace of the S3 aliasing split."""
+
+    space: str
+    dimension: int
+    digest: str
+    support: int
+    max_abs: int
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "espacio": self.space,
+            "dimension": int(self.dimension),
+            "huella": self.digest,
+            "soporte": int(self.support),
+            "max_abs": int(self.max_abs),
+        }
+
+
+@dataclass(frozen=True)
+class KnapsackRow:
+    """H_ELQ_28c: one plateau of the exact integer-knapsack frontier."""
+
+    capacity: int
+    value: Fraction
+    greedy_gap: Fraction
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "capacidad": int(self.capacity),
+            "valor": _json_fraction(self.value),
+            "brecha_greedy": _json_fraction(self.greedy_gap),
+        }
+
+
+def _rref(matrix):
+    """Reduced row echelon form over the rationals, with its pivot columns."""
+    rows = [[Fraction(value) for value in row] for row in matrix]
+    nrows = len(rows)
+    ncols = len(rows[0]) if nrows else 0
+    pivots = []
+    position = 0
+    for column in range(ncols):
+        pivot = None
+        for row in range(position, nrows):
+            if rows[row][column] != 0:
+                pivot = row
+                break
+        if pivot is None:
+            continue
+        rows[position], rows[pivot] = rows[pivot], rows[position]
+        value = rows[position][column]
+        rows[position] = [entry / value for entry in rows[position]]
+        for row in range(nrows):
+            if row != position and rows[row][column] != 0:
+                factor = rows[row][column]
+                rows[row] = [rows[row][index] - factor * rows[position][index]
+                             for index in range(ncols)]
+        pivots.append(column)
+        position += 1
+        if position == nrows:
+            break
+    return rows[:position], tuple(pivots)
+
+
+def _colbasis(matrix):
+    """A basis of the column space, one original column per pivot."""
+    _, pivots = _rref(matrix)
+    return [tuple(Fraction(matrix[row][column]) for row in range(len(matrix)))
+            for column in pivots]
+
+
+def _nullspace(matrix):
+    """A basis of the nullspace of ``matrix``, as tuples of Fractions."""
+    rows, pivots = _rref(matrix)
+    ncols = len(matrix[0]) if matrix else 0
+    free = [column for column in range(ncols) if column not in set(pivots)]
+    basis = []
+    for column in free:
+        vector = [Fraction(0, 1)] * ncols
+        vector[column] = Fraction(1, 1)
+        for row, pivot in enumerate(pivots):
+            vector[pivot] = -rows[row][column]
+        basis.append(tuple(vector))
+    return basis
+
+
+def _dot(left, right) -> Fraction:
+    return sum((a * b for a, b in zip(left, right)), Fraction(0, 1))
+
+
+def _combine(columns, coefficients):
+    """The linear combination ``sum coefficients[j] * columns[j]``."""
+    width = len(columns[0])
+    return tuple(sum((coefficients[j] * columns[j][row]
+                      for j in range(len(columns))), Fraction(0, 1))
+                 for row in range(width))
+
+
+def _gram(left, right):
+    return [[_dot(a, b) for b in right] for a in left]
+
+
+def _primitive_vector(vector) -> tuple[int, ...]:
+    """Clear denominators, divide by the gcd and fix the sign canonically."""
+    denominator = 1
+    for value in vector:
+        denominator = (denominator * value.denominator
+                       // gcd(denominator, value.denominator))
+    integers = [int(value * denominator) for value in vector]
+    common = 0
+    for value in integers:
+        common = gcd(common, abs(value))
+    if common:
+        integers = [value // common for value in integers]
+    for value in integers:
+        if value != 0:
+            if value < 0:
+                integers = [-entry for entry in integers]
+            break
+    return tuple(integers)
+
+
+def _basis_digest(vectors) -> tuple[str, int, int]:
+    """Canonical digest, support and max abs of an integer basis."""
+    integers = sorted(_primitive_vector(vector) for vector in vectors)
+    text = "\n".join(" ".join(str(value) for value in row)
+                     for row in integers)
+    support = sum(1 for row in integers for value in row if value != 0)
+    maximum = max((abs(value) for row in integers for value in row),
+                  default=0)
+    return sha256(text.encode("utf-8")).hexdigest(), int(support), int(maximum)
+
+
+def _buneman_rows(levels):
+    rows = []
+    total_groups = 0
+    total_cliques = 0
+    total_singletons = 0
+    total_pairs = 0
+    total_classes = 0
+    total_edges = 0
+    total_components = 0
+    total_faces = 0
+    total_extra = 0
+    global_max_cliques = 0
+    global_max_block = 0
+    global_diameter = 0
+    global_wiener = 0
+    global_blocks: dict[int, int] = {}
+    all_partition = True
+    all_rip = True
+    all_forest = True
+    all_euler = True
+    for level in levels:
+        signatures = level["signatures"]
+        by_group = level["groups"]
+        groups = 0
+        cliques_total = 0
+        singletons = 0
+        pairs = 0
+        classes = 0
+        max_cliques = 0
+        max_block = 0
+        faces = 0
+        extra = 0
+        blocks: dict[int, int] = {}
+        block_sets = []
+        level_partition = True
+        for key in sorted(by_group, key=lambda item: (item[0], item[1])):
+            members = by_group[key]
+            if key[0] == 0 or signatures[members[0]][0] == "t":
+                continue
+            group = [signatures[class_id] for class_id in members]
+            cliques = _maximal_action_cliques(group)
+            groups += 1
+            cliques_total += len(cliques)
+            classes += len(group)
+            max_cliques = max(max_cliques, len(cliques))
+            covered = [0] * len(group)
+            for clique in cliques:
+                size = len(clique)
+                blocks[size] = blocks.get(size, 0) + 1
+                if size == 1:
+                    singletons += 1
+                elif size == 2:
+                    pairs += 1
+                faces += (1 << size) - 1
+                extra += (1 << size) - 2
+                max_block = max(max_block, size)
+                for index in clique:
+                    covered[index] += 1
+                block_sets.append(frozenset(members[index]
+                                            for index in clique))
+            if not all(hits == 1 for hits in covered):
+                level_partition = False
+                all_partition = False
+        vertices = len(block_sets)
+        parent = list(range(vertices))
+
+        def find(node):
+            while parent[node] != node:
+                parent[node] = parent[parent[node]]
+                node = parent[node]
+            return node
+
+        adjacency = [set() for _ in range(vertices)]
+        edges = 0
+        for left in range(vertices):
+            for right in range(left + 1, vertices):
+                if block_sets[left] & block_sets[right]:
+                    edges += 1
+                    adjacency[left].add(right)
+                    adjacency[right].add(left)
+                    first, second = find(left), find(right)
+                    if first != second:
+                        parent[first] = second
+        components = len({find(vertex) for vertex in range(vertices)})
+        forest = edges == vertices - components
+        if not forest:
+            all_forest = False
+        diameter = 0
+        wiener = 0
+        if edges:
+            distances = []
+            for source in range(vertices):
+                distance = {source: 0}
+                queue = [source]
+                head = 0
+                while head < len(queue):
+                    node = queue[head]
+                    head += 1
+                    for target in adjacency[node]:
+                        if target not in distance:
+                            distance[target] = distance[node] + 1
+                            queue.append(target)
+                distances.append(distance)
+            diameter = max(max(values.values()) for values in distances)
+            wiener = sum(values[target]
+                         for source, values in enumerate(distances)
+                         for target in values if target > source)
+        rip = True
+        if edges:
+            for left in range(vertices):
+                for right in range(left + 1, vertices):
+                    shared = block_sets[left] & block_sets[right]
+                    if not shared:
+                        continue
+                    previous = {left: None}
+                    queue = [left]
+                    head = 0
+                    while head < len(queue) and right not in previous:
+                        node = queue[head]
+                        head += 1
+                        for target in sorted(adjacency[node]):
+                            if target not in previous:
+                                previous[target] = node
+                                queue.append(target)
+                    node = right
+                    while node is not None:
+                        if not shared <= block_sets[node]:
+                            rip = False
+                            break
+                        node = previous[node]
+                    if not rip:
+                        break
+                if not rip:
+                    break
+        if not rip:
+            all_rip = False
+        euler = cliques_total
+        if faces - extra != euler:
+            all_euler = False
+        total_groups += groups
+        total_cliques += cliques_total
+        total_singletons += singletons
+        total_pairs += pairs
+        total_classes += classes
+        total_edges += edges
+        total_components += components
+        total_faces += faces
+        total_extra += extra
+        global_max_cliques = max(global_max_cliques, max_cliques)
+        global_max_block = max(global_max_block, max_block)
+        global_diameter = max(global_diameter, diameter)
+        global_wiener += wiener
+        for size, count in blocks.items():
+            global_blocks[size] = global_blocks.get(size, 0) + count
+        rows.append(BunemanRow(
+            level["size"], groups, cliques_total, singletons, pairs, classes,
+            max_cliques, edges, edges, components, max_block, diameter,
+            wiener, rip, faces, extra, tuple(sorted(blocks.items()))))
+    invariants = {
+        "grupos": int(total_groups),
+        "cliques": int(total_cliques),
+        "singleton": int(total_singletons),
+        "pares": int(total_pairs),
+        "clases": int(total_classes),
+        "max_cliques_por_grupo": int(global_max_cliques),
+        "aristas": int(total_edges),
+        "separadores": int(total_edges),
+        "componentes": int(total_components),
+        "arboles": int(total_components),
+        "bosque": bool(all_forest),
+        "bloque_maximo": int(global_max_block),
+        "diametro": int(global_diameter),
+        "wiener": int(global_wiener),
+        "rip": bool(all_rip),
+        "caras": int(total_faces),
+        "caras_extra": int(total_extra),
+        "euler": int(total_cliques),
+        "euler_es_cliques": bool(all_euler),
+        "particion": bool(all_partition),
+        "intersecciones_dos_a_dos": int(total_edges),
+        "descomposicion": dict((str(size), int(count))
+                               for size, count in sorted(global_blocks.items())),
+    }
+    refutation = {
+        "hipotesis": "las 666 cliques maximales se cortan en 12 pares de "
+                     "clases compartidas",
+        "falso": True,
+        "intersecciones_reales": int(total_edges),
+        "cliques": int(total_cliques),
+        "caras": int(total_faces),
+        "pares": int(total_pairs),
+        "origen_del_12": "678 - 666 = 2 * 6 caras extremo, dos por cada "
+                         "bloque de tamano 2",
+    }
+    return tuple(rows), invariants, refutation
+
+
+def _aliasing_rows(comp):
+    sequences = tuple(comp.sequences)
+    matrix = comp.matrix
+    index = {sequence: position
+             for position, sequence in enumerate(sequences)}
+
+    def project(kind):
+        return [_s3_project(kind, [Fraction(value) for value in row],
+                            sequences, index)
+                for row in matrix]
+
+    trivial = project("triv")
+    standard = project("std")
+    sign = project("sgn")
+    trivial_basis = _colbasis(trivial)
+    standard_basis = _colbasis(standard)
+    width = len(trivial_basis[0])
+    union = [[trivial_basis[left][row] for left in range(len(trivial_basis))]
+             + [-standard_basis[right][row]
+                for right in range(len(standard_basis))]
+             for row in range(width)]
+    overlap = []
+    for coefficients in _nullspace(union):
+        overlap.append(_combine(trivial_basis, coefficients[:len(trivial_basis)]))
+    symmetric = [_combine(trivial_basis, coefficients)
+                 for coefficients in _nullspace(_gram(overlap, trivial_basis))]
+    anisotropic = [_combine(standard_basis, coefficients)
+                   for coefficients in _nullspace(_gram(overlap, standard_basis))]
+    entries = (
+        ("imagen_trivial", trivial_basis),
+        ("imagen_estandar", standard_basis),
+        ("interseccion", overlap),
+        ("complemento_simetrico", symmetric),
+        ("complemento_anisotropo", anisotropic),
+    )
+    rows = []
+    for label, vectors in entries:
+        digest, support, maximum = _basis_digest(vectors)
+        rows.append(AliasingRow(label, len(vectors), digest, support, maximum))
+    first_moment = sum(value * value for row in standard for value in row)
+    columns = [[standard[row][column] for row in range(len(standard))]
+               for column in range(len(sequences))]
+    gram = _gram(columns, columns)
+    second_moment = sum(value * value for row in gram for value in row)
+    orbits = _sequence_orbits(sequences)
+    support_columns = sum(
+        1 for column in range(len(sequences))
+        if any(standard[row][column] != 0 for row in range(len(standard))))
+    support_orbits = sum(
+        1 for members in orbits.values()
+        if any(any(standard[row][index[member]] != 0
+                   for row in range(len(standard))) for member in members))
+    union_rank = _rank(union)
+    intersection = len(trivial_basis) + len(standard_basis) - union_rank
+    invariants = {
+        "ambiente": int(width),
+        "secuencias": int(len(sequences)),
+        "rangos": {
+            "trivial": int(len(trivial_basis)),
+            "signo": int(_rank(sign)),
+            "estandar": int(len(standard_basis)),
+            "union": int(union_rank),
+        },
+        "solapamiento": int(intersection),
+        "dimensiones": {
+            "interseccion": int(intersection),
+            "complemento_simetrico": int(len(symmetric)),
+            "complemento_anisotropo": int(len(anisotropic)),
+            "suma_directa": int(len(symmetric) + intersection
+                                + len(anisotropic)),
+        },
+        "descomposicion": bool(len(symmetric) + intersection
+                               + len(anisotropic) == union_rank),
+        "ortogonalidad": {
+            "simetrico_ortogonal": bool(all(
+                _dot(left, right) == 0 for left in symmetric for right in overlap)),
+            "anisotropo_ortogonal": bool(all(
+                _dot(left, right) == 0 for left in anisotropic for right in overlap)),
+            "interseccion_complementos": int(
+                len(symmetric) + len(anisotropic)
+                - _rank([[symmetric_left[row]
+                          for symmetric_left in symmetric]
+                         + [anisotropic_right[row]
+                            for anisotropic_right in anisotropic]
+                         for row in range(width)])),
+        },
+        "momentos": {
+            "m1": _json_fraction(first_moment),
+            "m2": _json_fraction(second_moment),
+            "rho": _json_fraction(first_moment * first_moment
+                                  / second_moment),
+            "rho_en_rango": bool(
+                1 <= first_moment * first_moment / second_moment
+                <= len(standard_basis)),
+        },
+        "estandar_soporte": {
+            "columnas": int(support_columns),
+            "orbitas": int(support_orbits),
+        },
+        "signo_nulo": bool(_rank(sign) == 0
+                           and all(value == 0 for row in sign for value in row)),
+    }
+    return tuple(rows), invariants
+
+
+def _knapsack_rows(levels):
+    items = []
+    for level in levels:
+        signatures = level["signatures"]
+        by_group = level["groups"]
+        for key in sorted(by_group, key=lambda item: (item[0], item[1])):
+            members = by_group[key]
+            if key[0] == 0 or signatures[members[0]][0] == "t":
+                continue
+            group = [signatures[class_id] for class_id in members]
+            cover, _ = _minimum_cover(group)
+            items.append((level["size"], cover))
+    histogram: dict[int, int] = {}
+    for _, cover in items:
+        histogram[cover] = histogram.get(cover, 0) + 1
+    total_cost = sum(cost for cost, _ in items)
+    frontier = [Fraction(0, 1)] * (total_cost + 1)
+    for cost, cover in items:
+        value = Fraction(1, cover)
+        for capacity in range(total_cost, cost - 1, -1):
+            candidate = frontier[capacity - cost] + value
+            if candidate > frontier[capacity]:
+                frontier[capacity] = candidate
+    monotone = all(frontier[capacity] >= frontier[capacity - 1]
+                   for capacity in range(1, total_cost + 1))
+    order = sorted(
+        range(len(items)),
+        key=lambda index: (Fraction(-1, items[index][0] * items[index][1]),
+                           items[index][1], items[index][0], index))
+    greedy = []
+    for capacity in range(total_cost + 1):
+        remaining = capacity
+        value = Fraction(0, 1)
+        for index in order:
+            cost, cover = items[index]
+            if cost <= remaining:
+                remaining -= cost
+                value += Fraction(1, cover)
+        greedy.append(value)
+    strict = [capacity for capacity in range(total_cost + 1)
+              if frontier[capacity] > greedy[capacity]]
+    gaps = [(frontier[capacity] - greedy[capacity], capacity)
+            for capacity in strict]
+    maximum_gap = max(gaps)[0] if gaps else Fraction(0, 1)
+    at_maximum = sum(1 for gap, _ in gaps if gap == maximum_gap)
+    first = strict[0] if strict else 0
+    last = strict[-1] if strict else 0
+    breakpoints = [0] + [capacity for capacity in range(1, total_cost + 1)
+                         if frontier[capacity] > frontier[capacity - 1]]
+    rows = tuple(KnapsackRow(capacity, frontier[capacity],
+                             frontier[capacity] - greedy[capacity])
+                 for capacity in breakpoints)
+    text = "\n".join(
+        "%d %d %d" % (capacity, frontier[capacity].numerator,
+                      frontier[capacity].denominator)
+        for capacity in range(total_cost + 1))
+    digest = sha256(text.encode("utf-8")).hexdigest()
+    total = sum((Fraction(1, cover) for _, cover in items), Fraction(0, 1))
+    trivial_value = Fraction(histogram.get(1, 0), 1)
+    rest = total - trivial_value
+    invariants = {
+        "grupos": int(len(items)),
+        "capacidad": int(total_cost),
+        "coste_minimo": int(min(cost for cost, _ in items)),
+        "coste_maximo": int(max(cost for cost, _ in items)),
+        "histograma_k": dict((str(cover), int(count))
+                             for cover, count in sorted(histogram.items())),
+        "triviales": int(histogram.get(1, 0)),
+        "valor_triviales": _json_fraction(trivial_value),
+        "valor_restante": _json_fraction(rest),
+        "valor_total": _json_fraction(total),
+        "identidad": bool(histogram.get(1, 0) + rest == total),
+        "optimo": _json_fraction(frontier[total_cost]),
+        "greedy_total": _json_fraction(greedy[total_cost]),
+        "greedy_alcanza_total": bool(greedy[total_cost] == total),
+        "monotona": bool(monotone),
+        "dp_mejora_greedy": int(len(strict)),
+        "primera_mejora": int(first),
+        "ultima_mejora": int(last),
+        "brecha_maxima": _json_fraction(maximum_gap),
+        "capacidades_brecha_maxima": int(at_maximum),
+        "puntos": int(total_cost + 1),
+        "puntos_de_ruptura": int(len(breakpoints)),
+        "huella_frontera": digest,
+    }
+    return rows, invariants
+
+
+@dataclass(frozen=True)
+class BunemanAliasingKnapsackCertificate:
+    """H_ELQ_28: junction forest, aliasing split and knapsack frontier."""
+
+    catalogue: tuple[int, ...]
+    profile: tuple[tuple[int, ...], ...]
+    window: int
+    step: int
+    transition: int
+    window_mode: str
+    trips: tuple[tuple[int, int, int], ...]
+    bounds: tuple[int, ...]
+    buneman: tuple[BunemanRow, ...]
+    buneman_invariants: dict
+    buneman_refutation: dict
+    aliasing: tuple[AliasingRow, ...]
+    aliasing_invariants: dict
+    knapsack: tuple[KnapsackRow, ...]
+    knapsack_invariants: dict
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "politica": MINIMAX_POLICY,
+            "catalogo": [int(duration) for duration in self.catalogue],
+            "perfil": [list(station) for station in self.profile],
+            "ventana": int(self.window),
+            "paso": int(self.step),
+            "transicion": int(self.transition),
+            "modo_ventanas": self.window_mode,
+            "familia": {
+                "citas": [[int(duration), int(a), int(b)]
+                          for duration, a, b in self.trips],
+                "cotas": [int(bound) for bound in self.bounds],
+                "definicion": H_ELQ_20_FAMILY,
+            },
+            "buneman_gavril": {
+                "definicion": H_ELQ_28_BUNEMAN,
+                "filas": [row.as_dict() for row in self.buneman],
+                "invariantes": dict(self.buneman_invariants),
+                "refutacion": dict(self.buneman_refutation),
+            },
+            "aliasing_s3": {
+                "definicion": H_ELQ_28_ALIASING,
+                "filas": [row.as_dict() for row in self.aliasing],
+                "invariantes": dict(self.aliasing_invariants),
+            },
+            "knapsack": {
+                "definicion": H_ELQ_28_KNAPSACK,
+                "filas": [row.as_dict() for row in self.knapsack],
+                "invariantes": dict(self.knapsack_invariants),
+            },
+            "hash_scope": "canonical JSON of this object without the sha256 "
+                          "field",
+        }
+
+
+def buneman_aliasing_knapsack_certificate(
+        catalogue=(30, 45, 60, 90), transition: int = 10,
+        profile=((30, 45), (30, 60, 90)), window: int = 180,
+        step: int = 30, window_mode: str = "holgada"
+) -> BunemanAliasingKnapsackCertificate:
+    """Build the H_ELQ_28 junction, aliasing and knapsack certificate."""
+    known, checked = _checked(catalogue, transition, (profile,))
+    return _buneman_aliasing_knapsack_certificate(
+        known, transition, checked[0], window, step, window_mode)
+
+
+@lru_cache(maxsize=None)
+def _buneman_aliasing_knapsack_certificate(
+        known, transition: int, profile, window: int, step: int,
+        window_mode: str) -> BunemanAliasingKnapsackCertificate:
+    known, checked = _checked(known, transition, (profile,))
+    if len(known) < 3:
+        raise ValueError("the junction certificate needs three durations")
+    _check_window(window)
+    _check_positive(step, "step")
+    if window_mode not in ("holgada", "ajustada"):
+        raise ValueError(f"unknown window mode {window_mode!r}")
+    if window_mode == "holgada" and step != 30:
+        raise ValueError("the slack window ignores the step; the junction "
+                         "certificate fixes it at 30")
+    trips, bounds = _family_trips(known, transition, window)
+    comp = _compresion_tiebreak_certificate(known, transition, checked[0],
+                                            window, step, window_mode)
+    levels = _symmetry_levels(known, transition, checked[0], window, step,
+                              window_mode)
+    buneman, buneman_invariants, refutation = _buneman_rows(levels)
+    aliasing, aliasing_invariants = _aliasing_rows(comp)
+    knapsack, knapsack_invariants = _knapsack_rows(levels)
+    return BunemanAliasingKnapsackCertificate(
+        known, checked[0], window, step, transition, window_mode, trips,
+        bounds, buneman, buneman_invariants, refutation, aliasing,
+        aliasing_invariants, knapsack, knapsack_invariants)
+
+
+def verify_buneman_aliasing_knapsack_certificate(
+        certificate: dict, catalogue, transition: int, profile, window: int,
+        step: int, window_mode: str) -> int:
+    """Rebuild H_ELQ_28 and require the declared object field by field."""
+    if not isinstance(certificate, dict):
+        raise ValueError("the certificate is not an object")
+    payload = dict(certificate)
+    payload.pop("sha256", None)
+    if payload.get("politica") != MINIMAX_POLICY:
+        raise ValueError("the certificate is not a minimax certificate")
+    expected = buneman_aliasing_knapsack_certificate(
         catalogue, transition, profile, window, step, window_mode).as_dict()
     if payload != expected:
         raise ValueError("the certificate does not match the rebuilt model")

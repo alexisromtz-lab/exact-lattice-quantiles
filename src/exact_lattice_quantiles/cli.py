@@ -56,6 +56,7 @@ from .hetero import (capacity_oracle_package, case_from_data, example_case,
                      write_hetero_package)
 from .minimax import (H_ELQ_8_FLOOR, H_ELQ_9_WITNESS_WINDOW,
                       MINIMAX_POLICY, automata_transicion_certificate,
+                      buneman_aliasing_knapsack_certificate,
                       compresion_tiebreak_certificate,
                       dual_minimax_certificate,
                       espectro_escenarios_certificate,
@@ -2189,6 +2190,46 @@ def _self_test() -> int:
             (218, 7), (220, 8), (223, 9), (225, 10), (226, 11), (227, 12),
             (228, 13), (229, 18)],
            "5719838/45045", True, True, 14))
+    junction = buneman_aliasing_knapsack_certificate()
+    forest = junction.buneman_invariants
+    check("the 666 maximal action cliques are pairwise disjoint, so the "
+          "junction forest is 666 isolated trees with 0 edges, 0 separators, "
+          "diameter 0 and Wiener 0",
+          ([(row.cliques, row.singletons, row.pairs, row.edges,
+             row.components, row.faces, row.extra_faces)
+            for row in junction.buneman],
+           [forest["aristas"], forest["separadores"],
+            forest["componentes"], forest["diametro"], forest["wiener"],
+            forest["rip"], forest["particion"]]),
+          ([(38, 36, 2, 0, 38, 42, 4), (152, 151, 1, 0, 152, 154, 2),
+            (476, 473, 3, 0, 476, 482, 6)],
+           [0, 0, 666, 0, 0, True, True]))
+    check("the twelve pairwise intersections are refuted: 678 - 666 = 12 "
+          "is exactly two extra faces per size-2 block",
+          (junction.buneman_refutation["intersecciones_reales"],
+           junction.buneman_refutation["caras"],
+           junction.buneman_refutation["pares"]),
+          (0, 678, 6))
+    aliasing = junction.aliasing_invariants
+    check("the S3 standard image overlaps the trivial one in exactly three "
+          "dimensions: 10 + 4 - 11 = 3 = 3 + 7 + 1",
+          ([row.dimension for row in junction.aliasing],
+           aliasing["solapamiento"], aliasing["dimensiones"],
+           aliasing["momentos"]),
+          ([10, 4, 3, 7, 1], 3,
+           {"interseccion": 3, "complemento_simetrico": 7,
+            "complemento_anisotropo": 1, "suma_directa": 11},
+           {"m1": "22402/3", "m2": "400054924/9",
+            "rho": "125462401/100013731", "rho_en_rango": True}))
+    knapsack = junction.knapsack_invariants
+    check("the 229 groups are an integer knapsack on costs 3..5 with "
+          "capacity 1041: the exact frontier reaches 5719838/45045, beats "
+          "the density greedy on 249 capacities and by at most 1/6",
+          (knapsack["capacidad"], knapsack["optimo"],
+           knapsack["dp_mejora_greedy"], knapsack["brecha_maxima"],
+           knapsack["capacidades_brecha_maxima"],
+           knapsack["puntos_de_ruptura"]),
+          (1041, "5719838/45045", 249, "1/6", 127, 563))
     return RC_OK if ok else RC_ABOVE_CEILING
 
 
@@ -2560,8 +2601,11 @@ def _print_hetero_receipt(data: dict[str, object], name: str | None,
                          transicion01: bool = False,
                          simetria_s3: bool = False,
                          politica_burnside_universal: bool = False,
-                         nervio_reynolds_pareto: bool = False) -> int:
+                         nervio_reynolds_pareto: bool = False,
+                         buneman_aliasing_knapsack: bool = False) -> int:
     """The heterogeneous receipt from a JSON case, or its three-file package."""
+    if buneman_aliasing_knapsack:
+        nervio_reynolds_pareto = True
     case = case_from_data(data)
     label = name if name is not None else case["rotulo"]
     bookings = tuple((duration, a, b)
@@ -2619,9 +2663,14 @@ def _print_hetero_receipt(data: dict[str, object], name: str | None,
         if politica_burnside_universal:
             raise ValueError("--certificado-politica-burnside-universal needs "
                              "--paquete-diagnostico")
+        if buneman_aliasing_knapsack:
+            raise ValueError(
+                "--certificado-buneman-aliasing-knapsack needs "
+                "--paquete-diagnostico")
         if nervio_reynolds_pareto:
             raise ValueError("--certificado-nervio-reynolds-pareto needs "
                              "--paquete-diagnostico")
+
         print(hetero_receipt_text(case["catalogo"], case["transicion"],
                                   case["catalogos"], case["ventana"], bookings,
                                   label, cancelled, case["cancelacion_en"]))
@@ -2633,7 +2682,7 @@ def _print_hetero_receipt(data: dict[str, object], name: str | None,
                    or dual_minimax or ladder or phase_causal or reticle
                    or sufficiency or compression or spectrum or transicion01
                    or simetria_s3 or politica_burnside_universal
-                   or nervio_reynolds_pareto)
+                   or nervio_reynolds_pareto or buneman_aliasing_knapsack)
     files = hetero_package(case["catalogo"], case["transicion"],
                            case["catalogos"], case["ventana"], bookings, label,
                            cancelled, case["cancelacion_en"],
@@ -2652,7 +2701,9 @@ def _print_hetero_receipt(data: dict[str, object], name: str | None,
                            simetria_s3=simetria_s3,
                            politica_burnside_universal=(
                                politica_burnside_universal),
-                           nervio_reynolds_pareto=nervio_reynolds_pareto)
+                           nervio_reynolds_pareto=nervio_reynolds_pareto,
+                           buneman_aliasing_knapsack=(
+                               buneman_aliasing_knapsack))
     for path in write_hetero_package(output_dir, files):
         print(path)
     return RC_OK
@@ -3616,6 +3667,16 @@ def build_parser() -> argparse.ArgumentParser:
              " universal saddle 1/k in the 229 conflict groups, with one"
              " standalone verifier; implies --certificado-bellman")
     p_demand_receipt.add_argument(
+        "--certificado-buneman-aliasing-knapsack", action="store_true",
+        help="with --paquete-diagnostico and a migration policy, add the"
+             " H_ELQ_28 Buneman-Gavril junction forest of the maximal action"
+             " cliques (666 isolated trees, the refutation of the twelve"
+             " pairwise intersections), the exact rational split of the"
+             " three-dimensional S3 aliasing overlap (3 + 7 + 1 = 11) with"
+             " its anisotropy moments, and the integer-knapsack frontier of"
+             " the 229 groups, with one standalone verifier; implies"
+             " --certificado-nervio-reynolds-pareto")
+    p_demand_receipt.add_argument(
         "--certificado-nervio-reynolds-pareto", action="store_true",
         help="with --paquete-diagnostico and a migration policy, add the"
              " H_ELQ_27 nerve/Helly-Mobius complex of the action cliques"
@@ -4150,7 +4211,8 @@ def main(argv: list[str] | None = None) -> int:
                                              args.certificado_automata_transicion01,
                                              args.certificado_simetria_s3_minimax,
                                              args.certificado_politica_burnside_universal,
-                                             args.certificado_nervio_reynolds_pareto)
+                                             args.certificado_nervio_reynolds_pareto,
+                                             args.certificado_buneman_aliasing_knapsack)
             if args.certificado_bellman_orbita:
                 raise ValueError("--certificado-bellman-orbita needs "
                                  "--desde-json and --paquete-diagnostico")
@@ -4194,6 +4256,10 @@ def main(argv: list[str] | None = None) -> int:
             if args.certificado_nervio_reynolds_pareto:
                 raise ValueError(
                     "--certificado-nervio-reynolds-pareto needs "
+                    "--desde-json and --paquete-diagnostico")
+            if args.certificado_buneman_aliasing_knapsack:
+                raise ValueError(
+                    "--certificado-buneman-aliasing-knapsack needs "
                     "--desde-json and --paquete-diagnostico")
             if (args.durations is None or args.window is None
                     or args.demanda is None):
