@@ -12817,3 +12817,720 @@ def verify_buneman_aliasing_knapsack_certificate(
     if payload != expected:
         raise ValueError("the certificate does not match the rebuilt model")
     return 0
+
+
+# ---------------------------------------------------------------------------
+# H_ELQ_29: the bipartite incidence graph between the 229 action groups and
+# the 672 minimum classes, the Faddeev-LeVerrier spectrum of the four-
+# dimensional standard image, and the exact LP relaxation of the knapsack.
+#
+# H_ELQ_28 counted 1041 units of knapsack cost over the 229 groups but only
+# 672 class vertices.  The 369 difference is not a set of shared classes: the
+# groups partition the classes, so each class belongs to exactly one group,
+# the incidence graph is a disjoint union of 229 stars with no cycle, and its
+# matching number equals the number of groups.  The 369 is the surplus of
+# group cost over group size and is certified as such, not as 369 collisions.
+#
+# The standard image has rank four, so its anisotropy lives in a 4 x 4 Gram
+# matrix.  Building that matrix on a rational basis of the image keeps the
+# Faddeev-LeVerrier recursion exact, and the two moments already measured in
+# H_ELQ_28 (M1 and M2) must come out identical: that is the cross-check.
+# Projecting the atlas onto the three-dimensional overlap and its one-
+# dimensional complement splits the standard energy in two exact fractions.
+#
+# The integer knapsack is relaxed to U_LP by filling density order with
+# fractional items.  Comparing it with the integer frontier over every budget
+# separates the budgets the LP solves exactly from the integrality gap, and
+# the discrete shadow prices are the marginal values of the frontier.
+# ---------------------------------------------------------------------------
+
+H_ELQ_29_INCIDENCE = (
+    "los 229 grupos de accion y las 672 clases minimas no triviales forman "
+    "un grafo bipartito de incidencia con una arista por pertenencia. Cada "
+    "clase pertenece a un unico grupo, luego las 672 clases tienen grado 1 y "
+    "el grafo es una union disjunta de 229 estrellas: 229 componentes, 0 "
+    "ciclos (beta_1 = 672 - 901 + 229 = 0) y emparejamiento maximo 229, igual "
+    "a la cobertura minima de vertices por Konig. Las 1041 unidades de coste "
+    "de la mochila no son 1041 incidencias: 1041 - 672 = 369 es el exceso de "
+    "coste suma_g (l_g - |clases(g)|), 20 + 103 + 246 por nivel, no una "
+    "coleccion de clases compartidas")
+H_ELQ_29_SPECTRAL = (
+    "sobre G_std = Y_std^T Y_std, la compresion racional del atlas estandar "
+    "de rango 4 a una base U, G = (U^T U)^-1 U^T A A^T U, Faddeev-LeVerrier "
+    "da los momentos de Schatten M1 = 22402/3, M2 = 400054924/9, "
+    "M3 = 7887058242856/27 y M4 = 52269464283728272/27 y el polinomio "
+    "caracteristico lambda^4 - (22402/3) lambda^3 + 5655260 lambda^2 - "
+    "(21743348696/27) lambda + 237409771744/27, que anula G_std por "
+    "Cayley-Hamilton y cumple las identidades de Newton. La energia de "
+    "Frobenius del atlas estandar es 22402/3; la proyeccion ortogonal sobre "
+    "la interseccion de 3 dimensiones retiene 5626659169622/773373843 y el "
+    "modo puro anisotropo 148381107340/773373843, luego "
+    "eta_alias = 2813329584811/2887520138481 y "
+    "eta_ident = 74190553670/2887520138481, con suma 1")
+H_ELQ_29_DUALITY = (
+    "la relajacion lineal U_LP(B) del problema entero de 229 objetos (coste "
+    "l_g en {3, 4, 5}, valor 1/k_g, capacidad 1041) se resuelve por densidad "
+    "decreciente 1/(k_g l_g) y se compara con U*(B) en los 1042 presupuestos. "
+    "U_LP es estrictamente creciente, coincide con U* en 268 presupuestos "
+    "(incluidos 0 y 1041, donde vale 5719838/45045) y nunca es menor; la "
+    "brecha de integralidad maxima es 2/3 y se alcanza en los 8 presupuestos "
+    "2, 5, 8, 11, 14, 17, 20 y 23. Los precios sombra discretos "
+    "Delta U*(B) toman 26 valores entre 0 y 1 y suman 5719838/45045")
+
+
+def _matrix_multiply(left, right):
+    """The rational product of two rectangular matrices."""
+    return [[sum((left[row][inner] * right[inner][column]
+                  for inner in range(len(right))), Fraction(0, 1))
+             for column in range(len(right[0]))]
+            for row in range(len(left))]
+
+
+def _matrix_inverse(matrix):
+    """The exact inverse by Gauss-Jordan on an augmented identity."""
+    size = len(matrix)
+    augmented = [list(matrix[row])
+                 + [Fraction(1 if row == column else 0, 1)
+                    for column in range(size)]
+                 for row in range(size)]
+    rows, pivots = _rref(augmented)
+    if pivots != tuple(range(size)):
+        raise ValueError("the matrix is singular")
+    return [row[size:] for row in rows]
+
+
+def _matrix_trace(matrix) -> Fraction:
+    return sum((matrix[index][index] for index in range(len(matrix))),
+               Fraction(0, 1))
+
+
+def _identity(size: int):
+    return [[Fraction(1 if row == column else 0, 1)
+             for column in range(size)] for row in range(size)]
+
+
+def _gram_power_moments(matrix, count: int):
+    """``Tr(matrix^k)`` for ``k = 1 .. count``."""
+    moments = []
+    power = _identity(len(matrix))
+    for _ in range(count):
+        power = _matrix_multiply(matrix, power)
+        moments.append(_matrix_trace(power))
+    return tuple(moments)
+
+
+def _faddeev_leverrier(matrix):
+    """The coefficients ``c_1 .. c_n`` of the characteristic polynomial.
+
+    The recursion is ``M_k = A M_{k-1} + c_k I`` with
+    ``c_k = -Tr(A M_{k-1}) / k``; ``p(t) = t^n + c_1 t^{n-1} + ... + c_n``.
+    """
+    size = len(matrix)
+    previous = _identity(size)
+    coefficients = []
+    for order in range(1, size + 1):
+        product = _matrix_multiply(matrix, previous)
+        coefficient = -_matrix_trace(product) / order
+        previous = [[product[row][column]
+                     + (coefficient if row == column else 0)
+                     for column in range(size)] for row in range(size)]
+        coefficients.append(coefficient)
+    return tuple(coefficients)
+
+
+def _cayley_hamilton_zero(matrix, coefficients) -> bool:
+    """Whether ``matrix^n + c_1 matrix^{n-1} + ... + c_n I`` is zero."""
+    size = len(matrix)
+    power = _identity(size)
+    total = [[Fraction(0, 1) for _ in range(size)] for _ in range(size)]
+    for coefficient in reversed((Fraction(1, 1),) + tuple(coefficients)):
+        for row in range(size):
+            for column in range(size):
+                total[row][column] += coefficient * power[row][column]
+        power = _matrix_multiply(matrix, power)
+    return all(entry == 0 for row in total for entry in row)
+
+
+def _projection_energy(basis, matrix) -> Fraction:
+    """``||P_W matrix||_F^2`` for the orthogonal projection onto ``span(basis)``."""
+    inverse = _matrix_inverse(_gram(basis, basis))
+    total = Fraction(0, 1)
+    for column in range(len(matrix[0])):
+        vector = [matrix[row][column] for row in range(len(matrix))]
+        coordinates = [_dot(basis[index], vector)
+                       for index in range(len(basis))]
+        weights = [sum((inverse[index][other] * coordinates[other]
+                        for other in range(len(basis))), Fraction(0, 1))
+                   for index in range(len(basis))]
+        projected = [sum((basis[index][row] * weights[index]
+                          for index in range(len(basis))), Fraction(0, 1))
+                     for row in range(len(vector))]
+        total += sum(value * value for value in projected)
+    return total
+
+
+def _standard_spectrum(comp):
+    """The standard atlas, a basis of its image, the overlap and the pure mode."""
+    sequences = tuple(comp.sequences)
+    matrix = comp.matrix
+    index = {sequence: position
+             for position, sequence in enumerate(sequences)}
+
+    def project(kind):
+        return [_s3_project(kind, [Fraction(value) for value in row],
+                            sequences, index)
+                for row in matrix]
+
+    trivial = project("triv")
+    standard = project("std")
+    trivial_basis = _colbasis(trivial)
+    standard_basis = _colbasis(standard)
+    width = len(trivial_basis[0])
+    union = [[trivial_basis[left][row] for left in range(len(trivial_basis))]
+             + [-standard_basis[right][row]
+                for right in range(len(standard_basis))]
+             for row in range(width)]
+    overlap = [_combine(trivial_basis, coefficients[:len(trivial_basis)])
+               for coefficients in _nullspace(union)]
+    anisotropic = [_combine(standard_basis, coefficients)
+                   for coefficients in _nullspace(
+                       _gram(overlap, standard_basis))]
+    return standard, standard_basis, overlap, anisotropic
+
+
+def _standard_gram(standard, basis):
+    """``(U^T U)^-1 U^T A A^T U``, similar to the orthonormal compression.
+
+    Normalising ``U`` would need square roots; the congruence by the Gram
+    inverse is rational and has the same characteristic polynomial.
+    """
+    order = len(basis)
+    inverse = _matrix_inverse(_gram(basis, basis))
+    coordinates = [[_dot(basis[index], [standard[row][column]
+                                        for row in range(len(standard))])
+                    for column in range(len(standard[0]))]
+                   for index in range(order)]
+    compressed = [[sum((coordinates[index][column]
+                        * coordinates[other][column]
+                        for column in range(len(standard[0]))),
+                       Fraction(0, 1))
+                   for other in range(order)] for index in range(order)]
+    return _matrix_multiply(inverse, compressed)
+
+
+def _maximum_matching(neighbours, left_size: int):
+    """A maximum matching of a bipartite graph, by Kuhn augmenting paths."""
+    owner: dict[int, int] = {}
+
+    def augment(left: int, seen: set) -> bool:
+        for right in neighbours[left]:
+            if right in seen:
+                continue
+            seen.add(right)
+            if right not in owner or augment(owner[right], seen):
+                owner[right] = left
+                return True
+        return False
+
+    for left in range(left_size):
+        augment(left, set())
+    return owner
+
+
+def _konig_cover(neighbours, left_size: int, right_size: int, match):
+    """The minimum vertex cover read off the alternating reachable sets."""
+    matched_left = set(match.values())
+    reachable_left = {left for left in range(left_size)
+                      if left not in matched_left}
+    reachable_right: set = set()
+    stack = list(reachable_left)
+    while stack:
+        left = stack.pop()
+        for right in neighbours[left]:
+            if right in reachable_right:
+                continue
+            reachable_right.add(right)
+            owner = match.get(right)
+            if owner is not None and owner not in reachable_left:
+                reachable_left.add(owner)
+                stack.append(owner)
+    cover_left = tuple(left for left in range(left_size)
+                       if left not in reachable_left)
+    cover_right = tuple(right for right in range(right_size)
+                        if right in reachable_right)
+    return cover_left, cover_right
+
+
+@dataclass(frozen=True)
+class IncidenceRow:
+    """H_ELQ_29a: one duration level of the group-class incidence graph."""
+
+    size: int
+    groups: int
+    classes: int
+    incidences: int
+    cost: int
+    excess: int
+    class_degrees: tuple[tuple[int, int], ...]
+    group_degrees: tuple[tuple[int, int], ...]
+    components: int
+    beta1: int
+    matching: int
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "citas": int(self.size),
+            "grupos": int(self.groups),
+            "clases": int(self.classes),
+            "incidencias": int(self.incidences),
+            "coste": int(self.cost),
+            "exceso": int(self.excess),
+            "grados_clases": dict((str(degree), int(count))
+                                  for degree, count in self.class_degrees),
+            "grados_grupos": dict((str(degree), int(count))
+                                  for degree, count in self.group_degrees),
+            "componentes": int(self.components),
+            "beta1": int(self.beta1),
+            "emparejamiento_maximo": int(self.matching),
+        }
+
+
+@dataclass(frozen=True)
+class SpectrumRow:
+    """H_ELQ_29b: one Schatten moment and its characteristic coefficient."""
+
+    order: int
+    moment: Fraction
+    coefficient: Fraction
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "orden": int(self.order),
+            "momento": _json_fraction(self.moment),
+            "coeficiente": _json_fraction(self.coefficient),
+        }
+
+
+@dataclass(frozen=True)
+class DualityRow:
+    """H_ELQ_29c: one budget of the LP relaxation and the integer frontier."""
+
+    capacity: int
+    lp: Fraction
+    integer: Fraction
+    gap: Fraction
+    price: Fraction
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "capacidad": int(self.capacity),
+            "lp": _json_fraction(self.lp),
+            "entero": _json_fraction(self.integer),
+            "brecha": _json_fraction(self.gap),
+            "precio_sombra": _json_fraction(self.price),
+        }
+
+
+def _histogram(values) -> tuple[tuple[int, int], ...]:
+    counts: dict[int, int] = {}
+    for value in values:
+        counts[value] = counts.get(value, 0) + 1
+    return tuple(sorted(counts.items()))
+
+
+def _incidence_rows(levels):
+    """H_ELQ_29a: the exact bipartite incidence graph of groups and classes."""
+    collected = []
+    for level in levels:
+        signatures = level["signatures"]
+        by_group = level["groups"]
+        degrees = []
+        for key in sorted(by_group, key=lambda item: (item[0], item[1])):
+            members = by_group[key]
+            if key[0] == 0 or signatures[members[0]][0] == "t":
+                continue
+            degrees.append(len(members))
+        collected.append((level["size"], degrees))
+    group_total = sum(len(degrees) for _, degrees in collected)
+    class_total = sum(sum(degrees) for _, degrees in collected)
+    vertex_total = group_total + class_total
+    neighbours = []
+    group_cursor = 0
+    class_cursor = group_total
+    spans = []
+    for size, degrees in collected:
+        group_span = (group_cursor, group_cursor + len(degrees))
+        class_span = (class_cursor, class_cursor + sum(degrees))
+        for degree in degrees:
+            neighbours.append(list(range(class_cursor, class_cursor + degree)))
+            class_cursor += degree
+        group_cursor += len(degrees)
+        spans.append((size, degrees, group_span, class_span))
+    class_degrees = [0] * class_total
+    for rights in neighbours:
+        for right in rights:
+            class_degrees[right - group_total] += 1
+    parent = list(range(vertex_total))
+
+    def find(node: int) -> int:
+        while parent[node] != node:
+            parent[node] = parent[parent[node]]
+            node = parent[node]
+        return node
+
+    edges = 0
+    for left, rights in enumerate(neighbours):
+        for right in rights:
+            edges += 1
+            first, second = find(left), find(right)
+            if first != second:
+                parent[first] = second
+    components = len({find(node) for node in range(vertex_total)})
+    beta1 = edges - vertex_total + components
+    match = _maximum_matching(neighbours, group_total)
+    matching = len(match)
+    cover_left, cover_right = _konig_cover(neighbours, group_total,
+                                           class_total, match)
+    left_set = set(cover_left)
+    right_set = {right - group_total for right in cover_right}
+    covered = all((left in left_set)
+                  or ((right - group_total) in right_set)
+                  for left, rights in enumerate(neighbours)
+                  for right in rights)
+    rows = []
+    excess_by_level = {}
+    for size, degrees, _, class_span in spans:
+        groups = len(degrees)
+        classes = class_span[1] - class_span[0]
+        incidences = sum(degrees)
+        rows.append(IncidenceRow(
+            size, groups, classes, incidences, size * groups,
+            size * groups - incidences,
+            _histogram(class_degrees[class_span[0] - group_total:
+                                    class_span[1] - group_total]),
+            _histogram(degrees), groups, 0, groups))
+        excess_by_level[str(size)] = int(size * groups - incidences)
+    invariants = {
+        "grupos": int(group_total),
+        "clases": int(class_total),
+        "incidencias": int(edges),
+        "componentes": int(components),
+        "beta1": int(beta1),
+        "emparejamiento_maximo": int(matching),
+        "cobertura_minima": int(len(cover_left) + len(cover_right)),
+        "konig": bool(len(cover_left) + len(cover_right) == matching
+                      and covered),
+        "clases_exclusivas": int(sum(1 for degree in class_degrees
+                                     if degree == 1)),
+        "clases_compartidas": int(sum(1 for degree in class_degrees
+                                      if degree >= 2)),
+        "grados_clases": dict((str(degree), int(count))
+                              for degree, count in _histogram(class_degrees)),
+        "grados_grupos": dict((str(degree), int(count))
+                              for degree, count in _histogram(
+                                  len(rights) for rights in neighbours)),
+        "suma_grados_menos_uno": int(sum(degree - 1
+                                        for degree in class_degrees)),
+        "coste": int(sum(size * len(degrees)
+                         for (size, degrees) in collected)),
+        "exceso": int(sum(size * len(degrees) - sum(degrees)
+                          for (size, degrees) in collected)),
+        "exceso_por_nivel": excess_by_level,
+    }
+    invariants["exceso_es_diferencia"] = bool(
+        invariants["coste"] - invariants["incidencias"]
+        == invariants["exceso"])
+    refutation = {
+        "hipotesis": "las 1041 unidades de coste son 1041 incidencias "
+                     "grupo-clase y dejan 369 colisiones multi-grupo",
+        "falso": True,
+        "incidencias_reales": int(edges),
+        "colisiones_reales": int(invariants["clases_compartidas"]),
+        "coste_mochila": int(invariants["coste"]),
+        "clases": int(class_total),
+        "origen_del_369": "1041 - 672 = 369 = suma_g (l_g - |clases(g)|), "
+                          "exceso del coste de la mochila sobre las "
+                          "incidencias; no son clases compartidas",
+    }
+    return tuple(rows), invariants, refutation
+
+
+def _spectral_rows(comp):
+    """H_ELQ_29b: Faddeev-LeVerrier spectrum and the energy split."""
+    standard, basis, overlap, anisotropic = _standard_spectrum(comp)
+    matrix = _standard_gram(standard, basis)
+    moments = _gram_power_moments(matrix, len(matrix))
+    coefficients = _faddeev_leverrier(matrix)
+    cayley = _cayley_hamilton_zero(matrix, coefficients)
+    eigenvalues = tuple(
+        (-coefficients[k] if (k + 1) % 2 else coefficients[k])
+        for k in range(len(coefficients)))
+    rows = tuple(SpectrumRow(k + 1, moments[k], eigenvalues[k])
+                 for k in range(len(moments)))
+    total = sum(value * value for row in standard for value in row)
+    overlap_energy = _projection_energy(overlap, standard)
+    anisotropic_energy = _projection_energy(anisotropic, standard)
+    second = Fraction(0, 1)
+    columns = [[standard[row][column] for row in range(len(standard))]
+               for column in range(len(standard[0]))]
+    for left in columns:
+        for right in columns:
+            correlation = _dot(left, right)
+            second += correlation * correlation
+    newton = bool(
+        moments[0] == eigenvalues[0]
+        and moments[1] == eigenvalues[0] * moments[0] - 2 * eigenvalues[1]
+        and moments[2] == (eigenvalues[0] * moments[1]
+                           - eigenvalues[1] * moments[0]
+                           + 3 * eigenvalues[2])
+        and moments[3] == (eigenvalues[0] * moments[2]
+                           - eigenvalues[1] * moments[1]
+                           + eigenvalues[2] * moments[0]
+                           - 4 * eigenvalues[3]))
+    invariants = {
+        "dimension": int(len(matrix)),
+        "matriz_gram": [[_json_fraction(value) for value in row]
+                        for row in matrix],
+        "momentos": dict((str(index + 1), _json_fraction(moment))
+                         for index, moment in enumerate(moments)),
+        "coeficientes": [_json_fraction(value)
+                         for value in (Fraction(1, 1),) + coefficients],
+        "coeficientes_e": dict(("e%d" % (index + 1),
+                                _json_fraction(eigenvalue))
+                               for index, eigenvalue in
+                               enumerate(eigenvalues)),
+        "determinante": _json_fraction(eigenvalues[-1]),
+        "cayley_hamilton": bool(cayley),
+        "newton": newton,
+        "momento_uno_es_energia": bool(moments[0] == total),
+        "momento_dos_es_28b": bool(moments[1] == second),
+        "dimensiones": {
+            "estandar": int(len(basis)),
+            "interseccion": int(len(overlap)),
+            "complemento_anisotropo": int(len(anisotropic)),
+        },
+        "energia": {
+            "total": _json_fraction(total),
+            "solapamiento": _json_fraction(overlap_energy),
+            "anisotropo": _json_fraction(anisotropic_energy),
+            "eta_alias": _json_fraction(overlap_energy / total),
+            "eta_ident": _json_fraction(anisotropic_energy / total),
+            "suma_uno": bool(overlap_energy + anisotropic_energy == total),
+        },
+    }
+    return rows, invariants
+
+
+def _duality_rows(levels):
+    """H_ELQ_29c: the LP relaxation against the integer frontier."""
+    items = []
+    for level in levels:
+        signatures = level["signatures"]
+        by_group = level["groups"]
+        for key in sorted(by_group, key=lambda item: (item[0], item[1])):
+            members = by_group[key]
+            if key[0] == 0 or signatures[members[0]][0] == "t":
+                continue
+            group = [signatures[class_id] for class_id in members]
+            cover, _ = _minimum_cover(group)
+            items.append((level["size"], cover))
+    total_cost = sum(cost for cost, _ in items)
+    integer = [Fraction(0, 1)] * (total_cost + 1)
+    for cost, cover in items:
+        value = Fraction(1, cover)
+        for capacity in range(total_cost, cost - 1, -1):
+            candidate = integer[capacity - cost] + value
+            if candidate > integer[capacity]:
+                integer[capacity] = candidate
+    order = sorted(
+        range(len(items)),
+        key=lambda index: (Fraction(-1, items[index][0] * items[index][1]),
+                           items[index][1], items[index][0], index))
+    relaxed = []
+    for capacity in range(total_cost + 1):
+        remaining = capacity
+        value = Fraction(0, 1)
+        for index in order:
+            cost, cover = items[index]
+            if cost <= remaining:
+                remaining -= cost
+                value += Fraction(1, cover)
+            elif remaining:
+                value += Fraction(remaining, cost * cover)
+                break
+        relaxed.append(value)
+    gaps = [relaxed[capacity] - integer[capacity]
+            for capacity in range(total_cost + 1)]
+    prices = [integer[capacity] - integer[capacity - 1]
+              for capacity in range(1, total_cost + 1)]
+    maximum = max(gaps)
+    at_maximum = [capacity for capacity in range(total_cost + 1)
+                  if gaps[capacity] == maximum]
+    nonzero = [capacity for capacity in range(total_cost + 1)
+               if gaps[capacity] != 0]
+    strict = [capacity for capacity in range(1, total_cost + 1)
+              if relaxed[capacity] > relaxed[capacity - 1]]
+    histogram: dict[Fraction, int] = {}
+    for price in prices:
+        histogram[price] = histogram.get(price, 0) + 1
+    rows = tuple(DualityRow(capacity, relaxed[capacity], integer[capacity],
+                            gaps[capacity],
+                            prices[capacity - 1] if capacity
+                            else Fraction(0, 1))
+                 for capacity in range(total_cost + 1))
+    text = "\n".join(
+        "%d %d %d %d %d %d %d" % (
+            capacity, relaxed[capacity].numerator,
+            relaxed[capacity].denominator, integer[capacity].numerator,
+            integer[capacity].denominator, gaps[capacity].numerator,
+            gaps[capacity].denominator)
+        for capacity in range(total_cost + 1))
+    digest = sha256(text.encode("utf-8")).hexdigest()
+    invariants = {
+        "grupos": int(len(items)),
+        "capacidad": int(total_cost),
+        "lp_optimo": _json_fraction(relaxed[total_cost]),
+        "entero_optimo": _json_fraction(integer[total_cost]),
+        "dualidad_fuerte": bool(relaxed[total_cost] == integer[total_cost]),
+        "brechas_no_negativas": bool(all(gap >= 0 for gap in gaps)),
+        "brechas_nulas": int(sum(1 for gap in gaps if gap == 0)),
+        "brechas_no_nulas": int(len(nonzero)),
+        "primera_brecha_no_nula": int(nonzero[0]) if nonzero else 0,
+        "ultima_brecha_no_nula": int(nonzero[-1]) if nonzero else 0,
+        "brecha_maxima": _json_fraction(maximum),
+        "capacidades_brecha_maxima": int(len(at_maximum)),
+        "lista_capacidades_brecha_maxima": [int(capacity)
+                                            for capacity in at_maximum],
+        "precios_distintos": int(len(histogram)),
+        "precio_maximo": _json_fraction(max(prices)),
+        "precio_minimo": _json_fraction(min(prices)),
+        "precios_sombra": dict((_json_fraction(price), int(count))
+                               for price, count in sorted(histogram.items())),
+        "suma_precios": _json_fraction(sum(prices, Fraction(0, 1))),
+        "suma_igual_optimo": bool(sum(prices, Fraction(0, 1))
+                                  == integer[total_cost]),
+        "lp_estrictamente_creciente": bool(len(strict) == total_cost),
+        "lp_concava": bool(all(
+            relaxed[capacity + 1] - relaxed[capacity]
+            <= relaxed[capacity] - relaxed[capacity - 1]
+            for capacity in range(1, total_cost))),
+        "lp_incrementos_distintos": int(len({
+            relaxed[capacity + 1] - relaxed[capacity]
+            for capacity in range(total_cost)})),
+        "lp_puntos_de_ruptura": int(len(strict) + 1),
+        "puntos": int(total_cost + 1),
+        "huella_dualidad": digest,
+    }
+    return rows, invariants
+
+
+@dataclass(frozen=True)
+class IncidenceSpectralDualityCertificate:
+    """H_ELQ_29: incidence graph, standard spectrum and LP relaxation."""
+
+    catalogue: tuple[int, ...]
+    profile: tuple[tuple[int, ...], ...]
+    window: int
+    step: int
+    transition: int
+    window_mode: str
+    trips: tuple[tuple[int, int, int], ...]
+    bounds: tuple[int, ...]
+    incidence: tuple[IncidenceRow, ...]
+    incidence_invariants: dict
+    incidence_refutation: dict
+    spectrum: tuple[SpectrumRow, ...]
+    spectrum_invariants: dict
+    duality: tuple[DualityRow, ...]
+    duality_invariants: dict
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "politica": MINIMAX_POLICY,
+            "catalogo": [int(duration) for duration in self.catalogue],
+            "perfil": [list(station) for station in self.profile],
+            "ventana": int(self.window),
+            "paso": int(self.step),
+            "transicion": int(self.transition),
+            "modo_ventanas": self.window_mode,
+            "familia": {
+                "citas": [[int(duration), int(a), int(b)]
+                          for duration, a, b in self.trips],
+                "cotas": [int(bound) for bound in self.bounds],
+                "definicion": H_ELQ_20_FAMILY,
+            },
+            "incidencia_bipartita": {
+                "definicion": H_ELQ_29_INCIDENCE,
+                "filas": [row.as_dict() for row in self.incidence],
+                "invariantes": dict(self.incidence_invariants),
+                "refutacion": dict(self.incidence_refutation),
+            },
+            "espectro_estandar": {
+                "definicion": H_ELQ_29_SPECTRAL,
+                "filas": [row.as_dict() for row in self.spectrum],
+                "invariantes": dict(self.spectrum_invariants),
+            },
+            "dualidad_lp": {
+                "definicion": H_ELQ_29_DUALITY,
+                "filas": [row.as_dict() for row in self.duality],
+                "invariantes": dict(self.duality_invariants),
+            },
+            "hash_scope": "canonical JSON of this object without the sha256 "
+                          "field",
+        }
+
+
+def incidence_spectral_duality_certificate(
+        catalogue=(30, 45, 60, 90), transition: int = 10,
+        profile=((30, 45), (30, 60, 90)), window: int = 180,
+        step: int = 30, window_mode: str = "holgada"
+) -> IncidenceSpectralDualityCertificate:
+    """Build the H_ELQ_29 incidence, spectral and duality certificate."""
+    known, checked = _checked(catalogue, transition, (profile,))
+    return _incidence_spectral_duality_certificate(
+        known, transition, checked[0], window, step, window_mode)
+
+
+@lru_cache(maxsize=None)
+def _incidence_spectral_duality_certificate(
+        known, transition: int, profile, window: int, step: int,
+        window_mode: str) -> IncidenceSpectralDualityCertificate:
+    known, checked = _checked(known, transition, (profile,))
+    if len(known) < 3:
+        raise ValueError("the incidence certificate needs three durations")
+    _check_window(window)
+    _check_positive(step, "step")
+    if window_mode not in ("holgada", "ajustada"):
+        raise ValueError(f"unknown window mode {window_mode!r}")
+    if window_mode == "holgada" and step != 30:
+        raise ValueError("the slack window ignores the step; the incidence "
+                         "certificate fixes it at 30")
+    trips, bounds = _family_trips(known, transition, window)
+    comp = _compresion_tiebreak_certificate(known, transition, checked[0],
+                                            window, step, window_mode)
+    levels = _symmetry_levels(known, transition, checked[0], window, step,
+                              window_mode)
+    incidence, incidence_invariants, refutation = _incidence_rows(levels)
+    spectrum, spectrum_invariants = _spectral_rows(comp)
+    duality, duality_invariants = _duality_rows(levels)
+    return IncidenceSpectralDualityCertificate(
+        known, checked[0], window, step, transition, window_mode, trips,
+        bounds, incidence, incidence_invariants, refutation, spectrum,
+        spectrum_invariants, duality, duality_invariants)
+
+
+def verify_incidence_spectral_duality_certificate(
+        certificate: dict, catalogue, transition: int, profile, window: int,
+        step: int, window_mode: str) -> int:
+    """Rebuild H_ELQ_29 and require the declared object field by field."""
+    if not isinstance(certificate, dict):
+        raise ValueError("the certificate is not an object")
+    payload = dict(certificate)
+    payload.pop("sha256", None)
+    if payload.get("politica") != MINIMAX_POLICY:
+        raise ValueError("the certificate is not a minimax certificate")
+    expected = incidence_spectral_duality_certificate(
+        catalogue, transition, profile, window, step, window_mode).as_dict()
+    if payload != expected:
+        raise ValueError("the certificate does not match the rebuilt model")
+    return 0

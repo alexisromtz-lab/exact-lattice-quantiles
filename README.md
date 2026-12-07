@@ -4192,6 +4192,81 @@ this `211 x 64` atlas, not to every atlas of sequences.  The knapsack frontier
 is exact for these `229` integer items; the measured `1/6` gap is a property of
 these multiplicities, not a bound claimed for arbitrary item families.
 
+## The incidence graph, the standard spectrum and the LP relaxation
+
+H_ELQ_29 takes the same `229` groups and `672` minimum classes as a bipartite
+incidence graph, compresses the standard image to a rational `4 x 4` Gram matrix
+and relaxes the integer knapsack to a linear program.  The certificate is
+`CERTIFICADO_INCIDENCIA_ESPECTRAL_DUALIDAD.json`;
+`--certificado-incidencia-espectral-dualidad` emits it with its own standalone
+verifier, sits under `--paquete-diagnostico` with `--desde-json`, implies
+`--certificado-buneman-aliasing-knapsack`, and adds only files.
+
+**29a, the 369 is cost, not collisions.**  Each of the `672` classes belongs to
+exactly one group, so the incidence graph has one edge per membership and is a
+disjoint union of `229` stars.  Its Betti numbers are `beta_0 = 229` and
+`beta_1 = 672 - (229 + 672) + 229 = 0`; every class has degree `1`, the maximum
+matching is `229` and the minimum vertex cover is also `229` (Koenig).  The
+knapsack cost `1041` exceeds the incidences by `369`, but that surplus is
+`1041 - 672 = 20 + 103 + 246 = sum_g (l_g - |classes(g)|)`, not a set of
+multi-group collisions:
+
+| citas | grupos | clases | incidencias | coste | exceso |
+| --- | --- | --- | --- | --- | --- |
+| `3` | `20` | `40` | `40` | `60` | `20` |
+| `4` | `64` | `153` | `153` | `256` | `103` |
+| `5` | `145` | `479` | `479` | `725` | `246` |
+| **total** | **`229`** | **`672`** | **`672`** | **`1041`** | **`369`** |
+
+**29b, the spectrum is rational.**  On a rational basis `U` of the standard
+image, the compressed Gram matrix is `G = (U^T U)^-1 U^T A A^T U`, similar to
+the orthonormal compression without a single square root.  Faddeev-LeVerrier
+gives four exact Schatten moments and the characteristic polynomial
+
+```
+M1 = 22402/3              M2 = 400054924/9
+M3 = 7887058242856/27     M4 = 52269464283728272/27
+
+p(t) = t^4 - (22402/3) t^3 + 5655260 t^2 - (21743348696/27) t + 237409771744/27
+```
+
+`M1` and `M2` are the two moments H_ELQ_28 already measured, so the compression
+is checked against the atlas rather than trusted.  Cayley-Hamilton holds
+exactly (`p(G) = 0`) and the moments satisfy Newton's identities.  Projecting
+the standard atlas onto the `3`-dimensional overlap and its `1`-dimensional
+orthogonal complement splits its energy `22402/3` into
+
+```
+eta_alias = 2813329584811/2887520138481
+eta_ident = 74190553670/2887520138481
+```
+
+with `eta_alias + eta_ident = 1`: almost all of the standard energy is masked
+by the overlap, and only the small `eta_ident` part is unambiguous.
+
+**29c, the integrality gap.**  The knapsack is relaxed by filling items in
+density order `1/(k_g l_g)` with fractional pieces.  Over all `1042` budgets the
+LP value `U_LP(b)` is never below `U*(b)`, is strictly increasing and concave
+(`23` distinct marginal densities), and agrees with the integer frontier on
+`268` budgets, including `b = 0` and `b = 1041`
+where both are `5719838/45045` (strong duality at full capacity).  The maximum
+gap is `2/3`, attained at the eight budgets `2, 5, 8, 11, 14, 17, 20, 23`, and
+the discrete shadow prices `Delta U*(b)` take `26` values between `0` and `1`
+whose sum is again `5719838/45045`.
+
+**29d, the verifier.**  `verificar_incidencia_espectral_dualidad_autonomo.py`
+rebuilds the family from the header, recomputes the incidence graph, the
+matching and Koenig cover, the Faddeev-LeVerrier polynomial and the Cauchy
+energy split, and the `1042` LP budgets, imports no package, runs under
+Python 3.9, returns `0` on the pristine certificate and `1` on a changed byte
+or on any changed field with a recomputed `sha256`.
+
+The boundary is local.  The graph certifies the classes of these `229` groups;
+the `4 x 4` spectrum belongs to this `211 x 64` atlas; and the `2/3` integrality
+gap is a property of these item multiplicities, not a bound for arbitrary
+knapsacks.  The energy split is exact for the standard image, not a statement
+that the overlap carries no information.
+
 ## Exactness
 
 Everything the library computes and returns is `int` or
@@ -4206,8 +4281,8 @@ located with `Fraction` and confirmed with `int`, floors included.
 ## Verification
 
 ```
-python -m unittest discover -s tests -t .     # 894 tests, 2,490 subtests
-exact-lattice-quantiles --self-test           # 234 checks, RC 0
+python -m unittest discover -s tests -t .     # 902 tests, 2,490 subtests
+exact-lattice-quantiles --self-test           # 238 checks, RC 0
 exact-lattice-quantiles median-oracle --max-period 6000    # 0 splits, RC 0
 exact-lattice-quantiles agenda-minimax --migrate --first 180 --last 360
 # no migration 4/9, rho_mig* 11/20, delta_irrev 19/180, congestion 351405, RC 0
@@ -4235,6 +4310,8 @@ python3 verificar_nervio_reynolds_pareto_autonomo.py CERTIFICADO_NERVIO_REYNOLDS
 # chi 666, Euler red. 437, Mobius -666, ranks 10/0/4, Pareto 5719838/45045: RC 0
 python3 verificar_buneman_aliasing_knapsack_autonomo.py CERTIFICADO_BUNEMAN_ALIASING_KNAPSACK.json
 # forest 666 trees / 0 edges, split 3+7+1, U*(1041) = 5719838/45045: RC 0
+python3 verificar_incidencia_espectral_dualidad_autonomo.py CERTIFICADO_INCIDENCIA_ESPECTRAL_DUALIDAD.json
+# stars 229 / incidences 672 / beta_1 0, spectrum 4, LP gap 2/3: RC 0
 ```
 
 The suite anchors each number quoted above to the function that produces it,

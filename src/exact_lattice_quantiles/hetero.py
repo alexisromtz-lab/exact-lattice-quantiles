@@ -4675,6 +4675,70 @@ def _buneman_aliasing_knapsack_sheet_lines(table) -> list[str]:
     ]
 
 
+def _incidence_spectral_duality_sheet_lines(table) -> list[str]:
+    """The H_ELQ_29 block of the sheet, from the certificate itself."""
+    incidence = table.incidence_invariants
+    spectrum = table.spectrum_invariants
+    duality = table.duality_invariants
+    levels = "; ".join(
+        "%d citas: %d grupos, %d clases, %d incidencias, coste %d y exceso %d"
+        % (row.size, row.groups, row.classes, row.incidences, row.cost,
+           row.excess)
+        for row in table.incidence)
+    prices = ", ".join("%s x %d" % (price, count)
+                       for price, count in duality["precios_sombra"].items())
+    energy = spectrum["energia"]
+    return [
+        "",
+        "## Incidencia bipartita, espectro estándar y dualidad LP (H_ELQ_29)",
+        "",
+        "- Incidencia grupo-clase: " + levels
+        + "; en total " + str(incidence["grupos"]) + " grupos y "
+        + str(incidence["clases"]) + " clases con "
+        + str(incidence["incidencias"]) + " aristas ("
+        + str(incidence["componentes"]) + " estrellas aisladas), "
+        + str(incidence["componentes"]) + " componentes, beta_1 = "
+        + str(incidence["beta1"]) + ", emparejamiento máximo "
+        + str(incidence["emparejamiento_maximo"]) + " = cobertura mínima "
+        + str(incidence["cobertura_minima"]) + " (König "
+        + ("sí" if incidence["konig"] else "no") + "); "
+        + str(incidence["clases_exclusivas"]) + " clases exclusivas y "
+        + str(incidence["clases_compartidas"]) + " compartidas; las "
+        + str(incidence["coste"]) + " unidades de coste exceden las "
+        "incidencias en " + str(incidence["exceso"])
+        + " (= 20 + 103 + 246), no son colisiones.",
+        "- Espectro estándar: G_std de " + str(spectrum["dimension"])
+        + " dimensiones, M1 = " + str(spectrum["momentos"]["1"])
+        + ", M2 = " + str(spectrum["momentos"]["2"])
+        + ", M3 = " + str(spectrum["momentos"]["3"])
+        + ", M4 = " + str(spectrum["momentos"]["4"])
+        + "; p(lambda) = lambda^4 - e1 lambda^3 + e2 lambda^2 - e3 lambda "
+        "+ e4 con e1 = " + str(spectrum["coeficientes_e"]["e1"])
+        + ", e2 = " + str(spectrum["coeficientes_e"]["e2"])
+        + ", e3 = " + str(spectrum["coeficientes_e"]["e3"])
+        + ", e4 = " + str(spectrum["coeficientes_e"]["e4"])
+        + "; Cayley-Hamilton "
+        + ("sí" if spectrum["cayley_hamilton"] else "no")
+        + " y Newton " + ("sí" if spectrum["newton"] else "no")
+        + "; energía total " + str(energy["total"])
+        + " = solapamiento " + str(energy["solapamiento"])
+        + " + anisótropo " + str(energy["anisotropo"])
+        + ", eta_alias = " + str(energy["eta_alias"])
+        + " y eta_ident = " + str(energy["eta_ident"]) + ".",
+        "- Dualidad LP: " + str(duality["grupos"]) + " grupos, capacidad "
+        + str(duality["capacidad"]) + ", U_LP = U* = "
+        + str(duality["lp_optimo"]) + "; brechas no negativas "
+        + ("sí" if duality["brechas_no_negativas"] else "no")
+        + ", nulas en " + str(duality["brechas_nulas"])
+        + " presupuestos, brecha máxima " + str(duality["brecha_maxima"])
+        + " en " + str(duality["capacidades_brecha_maxima"])
+        + " presupuestos " + str(duality["lista_capacidades_brecha_maxima"])
+        + "; precios sombra: " + prices + ".",
+        "- `python3 verificar_incidencia_espectral_dualidad_autonomo.py "
+        "CERTIFICADO_INCIDENCIA_ESPECTRAL_DUALIDAD.json` -> RC 0.",
+    ]
+
+
 def _seal(payload: dict[str, object]) -> str:
     """The canonical JSON of a certificate with its own sha256, plus newline."""
     sealed = dict(payload)
@@ -4704,7 +4768,8 @@ def hetero_package(catalogue: tuple[int, ...] | list[int], transition: int,
                    simetria_s3: bool = False,
                    politica_burnside_universal: bool = False,
                    nervio_reynolds_pareto: bool = False,
-                   buneman_aliasing_knapsack: bool = False
+                   buneman_aliasing_knapsack: bool = False,
+                   incidence_spectral_duality: bool = False
                    ) -> dict[str, str]:
     """The deterministic artifacts of the heterogeneous diagnostic.
 
@@ -4745,7 +4810,12 @@ def hetero_package(catalogue: tuple[int, ...] | list[int], transition: int,
     ``phi_min-global`` and its strict place in the observed chain, the critical
     and full horizons of the 64 duration scenarios with their contraction, and
     the discrete integral of the causal regret with its tie-break share, again
-    with its own standalone verifier.
+    with its own standalone verifier.  With ``incidence_spectral_duality`` it
+    adds the H_ELQ_29 bipartite incidence graph of the 229 groups and the 672
+    minimum classes, the Faddeev-LeVerrier spectrum of the four-dimensional
+    standard image with its alias/identity energy split, and the exact LP
+    relaxation of the integer knapsack, again with its own standalone
+    verifier; it implies ``buneman_aliasing_knapsack``.
     """
     if orbit and not certificate:
         raise ValueError("the orbit certificate needs the Bellman certificate")
@@ -4781,6 +4851,11 @@ def hetero_package(catalogue: tuple[int, ...] | list[int], transition: int,
     if politica_burnside_universal and not certificate:
         raise ValueError("the Burnside and universal saddle certificate needs "
                          "the Bellman certificate")
+    if incidence_spectral_duality:
+        buneman_aliasing_knapsack = True
+    if incidence_spectral_duality and not certificate:
+        raise ValueError("the incidence, spectrum and duality certificate "
+                         "needs the Bellman certificate")
     if buneman_aliasing_knapsack:
         nervio_reynolds_pareto = True
     if nervio_reynolds_pareto and not certificate:
@@ -5017,6 +5092,20 @@ def hetero_package(catalogue: tuple[int, ...] | list[int], transition: int,
             _BUNEMAN_ALIASING_KNAPSACK_VERIFIER_TEXT)
         sheet = [files["HOJA_HETEROGENEA.md"].rstrip("\n")]
         sheet.extend(_buneman_aliasing_knapsack_sheet_lines(junction_table))
+        files["HOJA_HETEROGENEA.md"] = "\n".join(sheet) + "\n"
+    if incidence_spectral_duality:
+        from .minimax import incidence_spectral_duality_certificate
+
+        known = _durations(catalogue)
+        stations = station_catalogues(known, catalogues)
+        incidence_table = incidence_spectral_duality_certificate(
+            known, transition, stations, window, 30, "holgada")
+        files["CERTIFICADO_INCIDENCIA_ESPECTRAL_DUALIDAD.json"] = _seal(
+            incidence_table.as_dict())
+        files["verificar_incidencia_espectral_dualidad_autonomo.py"] = (
+            _INCIDENCIA_ESPECTRAL_DUALIDAD_VERIFIER_TEXT)
+        sheet = [files["HOJA_HETEROGENEA.md"].rstrip("\n")]
+        sheet.extend(_incidence_spectral_duality_sheet_lines(incidence_table))
         files["HOJA_HETEROGENEA.md"] = "\n".join(sheet) + "\n"
     return files
 
@@ -21941,3 +22030,766 @@ def _build_buneman_aliasing_knapsack_verifier_text() -> str:
 
 _BUNEMAN_ALIASING_KNAPSACK_VERIFIER_TEXT = (
     _build_buneman_aliasing_knapsack_verifier_text())
+
+
+_INCIDENCIA_ESPECTRAL_DUALIDAD_DOCSTRING = r'''#!/usr/bin/env python3
+"""Verificador autonomo del grafo de incidencia grupo-clase, el espectro
+estandar y la dualidad LP entera H_ELQ_29.
+
+Uso: python3 verificar_incidencia_espectral_dualidad_autonomo.py CERTIFICADO_INCIDENCIA_ESPECTRAL_DUALIDAD.json
+Sale 0 si los 229 grupos y las 672 clases minimas forman 229 estrellas
+disjuntas (672 incidencias, beta_1 = 0, emparejamiento maximo 229 = cobertura
+minima de Konig, 0 clases compartidas y 369 = 1041 - 672 de exceso de coste),
+si G_std de rango 4 tiene momentos M1 = 22402/3, M2 = 400054924/9,
+M3 = 7887058242856/27 y M4 = 52269464283728272/27, polinomio caracteristico
+lambda^4 - (22402/3) lambda^3 + 5655260 lambda^2 - (21743348696/27) lambda +
+237409771744/27 que anula G_std, y energia 22402/3 partida en
+5626659169622/773373843 de solapamiento y 148381107340/773373843 de modo
+puro, y si U_LP = U* = 5719838/45045 con 268 presupuestos de brecha nula,
+brecha maxima 2/3 en 2, 5, 8, 11, 14, 17, 20 y 23 y 26 precios sombra; 1 si
+no.  No importa el paquete: recalcula el modelo desde el encabezado.  La
+ventana holgada no usa el paso, asi que el certificado lo fija en 30.
+"""
+'''
+
+
+_INCIDENCIA_ESPECTRAL_DUALIDAD_EXTRA_SOURCE = r'''
+
+INCIDENCE_DEFINITION = (
+    "los 229 grupos de accion y las 672 clases minimas no triviales forman "
+    "un grafo bipartito de incidencia con una arista por pertenencia. Cada "
+    "clase pertenece a un unico grupo, luego las 672 clases tienen grado 1 y "
+    "el grafo es una union disjunta de 229 estrellas: 229 componentes, 0 "
+    "ciclos (beta_1 = 672 - 901 + 229 = 0) y emparejamiento maximo 229, igual "
+    "a la cobertura minima de vertices por Konig. Las 1041 unidades de coste "
+    "de la mochila no son 1041 incidencias: 1041 - 672 = 369 es el exceso de "
+    "coste suma_g (l_g - |clases(g)|), 20 + 103 + 246 por nivel, no una "
+    "coleccion de clases compartidas")
+SPECTRAL_DEFINITION = (
+    "sobre G_std = Y_std^T Y_std, la compresion racional del atlas estandar "
+    "de rango 4 a una base U, G = (U^T U)^-1 U^T A A^T U, Faddeev-LeVerrier "
+    "da los momentos de Schatten M1 = 22402/3, M2 = 400054924/9, "
+    "M3 = 7887058242856/27 y M4 = 52269464283728272/27 y el polinomio "
+    "caracteristico lambda^4 - (22402/3) lambda^3 + 5655260 lambda^2 - "
+    "(21743348696/27) lambda + 237409771744/27, que anula G_std por "
+    "Cayley-Hamilton y cumple las identidades de Newton. La energia de "
+    "Frobenius del atlas estandar es 22402/3; la proyeccion ortogonal sobre "
+    "la interseccion de 3 dimensiones retiene 5626659169622/773373843 y el "
+    "modo puro anisotropo 148381107340/773373843, luego "
+    "eta_alias = 2813329584811/2887520138481 y "
+    "eta_ident = 74190553670/2887520138481, con suma 1")
+DUALITY_DEFINITION = (
+    "la relajacion lineal U_LP(B) del problema entero de 229 objetos (coste "
+    "l_g en {3, 4, 5}, valor 1/k_g, capacidad 1041) se resuelve por densidad "
+    "decreciente 1/(k_g l_g) y se compara con U*(B) en los 1042 presupuestos. "
+    "U_LP es estrictamente creciente, coincide con U* en 268 presupuestos "
+    "(incluidos 0 y 1041, donde vale 5719838/45045) y nunca es menor; la "
+    "brecha de integralidad maxima es 2/3 y se alcanza en los 8 presupuestos "
+    "2, 5, 8, 11, 14, 17, 20 y 23. Los precios sombra discretos "
+    "Delta U*(B) toman 26 valores entre 0 y 1 y suman 5719838/45045")
+
+
+PERMUTATIONS = (
+    ("e", (0, 1, 2)),
+    ("tau12", (1, 0, 2)),
+    ("tau13", (2, 1, 0)),
+    ("tau23", (0, 2, 1)),
+    ("sigma123", (1, 2, 0)),
+    ("sigma132", (2, 0, 1)),
+)
+SIGN = {"e": 1, "tau12": -1, "tau13": -1, "tau23": -1,
+        "sigma123": 1, "sigma132": 1}
+
+
+def rank(matrix):
+    if not matrix:
+        return 0
+    rows = [[Fraction(value) for value in row] for row in matrix]
+    nrows = len(rows)
+    ncols = len(rows[0])
+    position = 0
+    for column in range(ncols):
+        pivot = None
+        for row in range(position, nrows):
+            if rows[row][column] != 0:
+                pivot = row
+                break
+        if pivot is None:
+            continue
+        rows[position], rows[pivot] = rows[pivot], rows[position]
+        value = rows[position][column]
+        rows[position] = [entry / value for entry in rows[position]]
+        for row in range(nrows):
+            if row != position and rows[row][column] != 0:
+                factor = rows[row][column]
+                rows[row] = [rows[row][index] - factor * rows[position][index]
+                             for index in range(ncols)]
+        position += 1
+        if position == nrows:
+            break
+    return position
+
+
+def rref(matrix):
+    rows = [[Fraction(value) for value in row] for row in matrix]
+    nrows = len(rows)
+    ncols = len(rows[0]) if nrows else 0
+    pivots = []
+    position = 0
+    for column in range(ncols):
+        pivot = None
+        for row in range(position, nrows):
+            if rows[row][column] != 0:
+                pivot = row
+                break
+        if pivot is None:
+            continue
+        rows[position], rows[pivot] = rows[pivot], rows[position]
+        value = rows[position][column]
+        rows[position] = [entry / value for entry in rows[position]]
+        for row in range(nrows):
+            if row != position and rows[row][column] != 0:
+                factor = rows[row][column]
+                rows[row] = [rows[row][index] - factor * rows[position][index]
+                             for index in range(ncols)]
+        pivots.append(column)
+        position += 1
+        if position == nrows:
+            break
+    return rows[:position], tuple(pivots)
+
+
+def colbasis(matrix):
+    _, pivots = rref(matrix)
+    return [tuple(Fraction(matrix[row][column]) for row in range(len(matrix)))
+            for column in pivots]
+
+
+def nullspace(matrix):
+    rows, pivots = rref(matrix)
+    ncols = len(matrix[0]) if matrix else 0
+    free = [column for column in range(ncols) if column not in set(pivots)]
+    basis = []
+    for column in free:
+        vector = [Fraction(0, 1)] * ncols
+        vector[column] = Fraction(1, 1)
+        for row, pivot in enumerate(pivots):
+            vector[pivot] = -rows[row][column]
+        basis.append(tuple(vector))
+    return basis
+
+
+def vector_dot(left, right):
+    return sum((a * b for a, b in zip(left, right)), Fraction(0, 1))
+
+
+def combine(columns, coefficients):
+    width = len(columns[0])
+    return tuple(sum((coefficients[j] * columns[j][row]
+                      for j in range(len(columns))), Fraction(0, 1))
+                 for row in range(width))
+
+
+def gram(left, right):
+    return [[vector_dot(a, b) for b in right] for a in left]
+
+
+def inverse_permutation(position):
+    inverse = [0, 0, 0]
+    for index, value in enumerate(position):
+        inverse[value] = index
+    return tuple(inverse)
+
+
+def s3_project(kind, vector, sequences, index):
+    size = len(sequences)
+    if kind == "std":
+        trivial = s3_project("triv", vector, sequences, index)
+        sign = s3_project("sgn", vector, sequences, index)
+        return [vector[position] - trivial[position] - sign[position]
+                for position in range(size)]
+    out = [Fraction(0, 1)] * size
+    for name, permutation in PERMUTATIONS:
+        inverse = inverse_permutation(permutation)
+        weight = Fraction(1, 6)
+        if kind == "sgn":
+            weight = Fraction(SIGN[name], 6)
+        for position, sequence in enumerate(sequences):
+            source = tuple(sequence[inverse[axis]] for axis in range(3))
+            out[position] += weight * vector[index[source]]
+    return out
+
+
+def histogram(values):
+    counts = {}
+    for value in values:
+        counts[value] = counts.get(value, 0) + 1
+    return tuple(sorted(counts.items()))
+
+
+def matrix_multiply(left, right):
+    return [[sum((left[row][inner] * right[inner][column]
+                  for inner in range(len(right))), Fraction(0, 1))
+             for column in range(len(right[0]))]
+            for row in range(len(left))]
+
+
+def matrix_inverse(matrix):
+    size = len(matrix)
+    augmented = [list(matrix[row])
+                 + [Fraction(1 if row == column else 0, 1)
+                    for column in range(size)]
+                 for row in range(size)]
+    rows, pivots = rref(augmented)
+    if pivots != tuple(range(size)):
+        raise ValueError("singular matrix")
+    return [row[size:] for row in rows]
+
+
+def identity_matrix(size):
+    return [[Fraction(1 if row == column else 0, 1)
+             for column in range(size)] for row in range(size)]
+
+
+def matrix_trace(matrix):
+    return sum((matrix[index][index] for index in range(len(matrix))),
+               Fraction(0, 1))
+
+
+def gram_power_moments(matrix, count):
+    moments = []
+    power = identity_matrix(len(matrix))
+    for _ in range(count):
+        power = matrix_multiply(matrix, power)
+        moments.append(matrix_trace(power))
+    return tuple(moments)
+
+
+def faddeev_leverrier(matrix):
+    size = len(matrix)
+    previous = identity_matrix(size)
+    coefficients = []
+    for order in range(1, size + 1):
+        product = matrix_multiply(matrix, previous)
+        coefficient = -matrix_trace(product) / order
+        previous = [[product[row][column]
+                     + (coefficient if row == column else 0)
+                     for column in range(size)] for row in range(size)]
+        coefficients.append(coefficient)
+    return tuple(coefficients)
+
+
+def cayley_hamilton_zero(matrix, coefficients):
+    size = len(matrix)
+    power = identity_matrix(size)
+    total = [[Fraction(0, 1) for _ in range(size)] for _ in range(size)]
+    for coefficient in reversed((Fraction(1, 1),) + tuple(coefficients)):
+        for row in range(size):
+            for column in range(size):
+                total[row][column] += coefficient * power[row][column]
+        power = matrix_multiply(matrix, power)
+    return all(entry == 0 for row in total for entry in row)
+
+
+def projection_energy(basis, matrix):
+    inverse = matrix_inverse(gram(basis, basis))
+    total = Fraction(0, 1)
+    for column in range(len(matrix[0])):
+        vector = [matrix[row][column] for row in range(len(matrix))]
+        coordinates = [vector_dot(basis[index], vector)
+                       for index in range(len(basis))]
+        weights = [sum((inverse[index][other] * coordinates[other]
+                        for other in range(len(basis))), Fraction(0, 1))
+                   for index in range(len(basis))]
+        projected = [sum((basis[index][row] * weights[index]
+                          for index in range(len(basis))), Fraction(0, 1))
+                     for row in range(len(vector))]
+        total += sum(value * value for value in projected)
+    return total
+
+
+def standard_spectrum(sequences, matrix):
+    index = dict((sequence, position)
+                 for position, sequence in enumerate(sequences))
+
+    def project(kind):
+        return [s3_project(kind, [Fraction(value) for value in row],
+                           sequences, index)
+                for row in matrix]
+
+    trivial = project("triv")
+    standard = project("std")
+    trivial_basis = colbasis(trivial)
+    standard_basis = colbasis(standard)
+    width = len(trivial_basis[0])
+    union = [[trivial_basis[left][row]
+              for left in range(len(trivial_basis))]
+             + [-standard_basis[right][row]
+                for right in range(len(standard_basis))]
+             for row in range(width)]
+    overlap = [combine(trivial_basis, coefficients[:len(trivial_basis)])
+               for coefficients in nullspace(union)]
+    anisotropic = [combine(standard_basis, coefficients)
+                   for coefficients in nullspace(
+                       gram(overlap, standard_basis))]
+    return standard, standard_basis, overlap, anisotropic
+
+
+def standard_gram(standard, basis):
+    order = len(basis)
+    inverse = matrix_inverse(gram(basis, basis))
+    coordinates = [[vector_dot(basis[index],
+                               [standard[row][column]
+                                for row in range(len(standard))])
+                    for column in range(len(standard[0]))]
+                   for index in range(order)]
+    compressed = [[sum((coordinates[index][column]
+                        * coordinates[other][column]
+                        for column in range(len(standard[0]))),
+                       Fraction(0, 1))
+                   for other in range(order)] for index in range(order)]
+    return matrix_multiply(inverse, compressed)
+
+
+def maximum_matching(neighbours, left_size):
+    owner = {}
+
+    def augment(left, seen):
+        for right in neighbours[left]:
+            if right in seen:
+                continue
+            seen.add(right)
+            if right not in owner or augment(owner[right], seen):
+                owner[right] = left
+                return True
+        return False
+
+    for left in range(left_size):
+        augment(left, set())
+    return owner
+
+
+def konig_cover(neighbours, left_size, right_size, match):
+    matched_left = set(match.values())
+    reachable_left = set(left for left in range(left_size)
+                         if left not in matched_left)
+    reachable_right = set()
+    stack = list(reachable_left)
+    while stack:
+        left = stack.pop()
+        for right in neighbours[left]:
+            if right in reachable_right:
+                continue
+            reachable_right.add(right)
+            owner = match.get(right)
+            if owner is not None and owner not in reachable_left:
+                reachable_left.add(owner)
+                stack.append(owner)
+    cover_left = tuple(left for left in range(left_size)
+                       if left not in reachable_left)
+    cover_right = tuple(right for right in range(right_size)
+                        if right in reachable_right)
+    return cover_left, cover_right
+
+
+def incidence_rows(levels):
+    collected = []
+    for level in levels:
+        signatures = level["signatures"]
+        by_group = level["groups"]
+        degrees = []
+        for key in sorted(by_group, key=lambda item: (item[0], item[1])):
+            members = by_group[key]
+            if key[0] == 0 or signatures[members[0]][0] == "t":
+                continue
+            degrees.append(len(members))
+        collected.append((level["size"], degrees))
+    group_total = sum(len(degrees) for _, degrees in collected)
+    class_total = sum(sum(degrees) for _, degrees in collected)
+    vertex_total = group_total + class_total
+    neighbours = []
+    group_cursor = 0
+    class_cursor = group_total
+    spans = []
+    for size, degrees in collected:
+        group_span = (group_cursor, group_cursor + len(degrees))
+        class_span = (class_cursor, class_cursor + sum(degrees))
+        for degree in degrees:
+            neighbours.append(list(range(class_cursor, class_cursor + degree)))
+            class_cursor += degree
+        group_cursor += len(degrees)
+        spans.append((size, degrees, group_span, class_span))
+    class_degrees = [0] * class_total
+    for rights in neighbours:
+        for right in rights:
+            class_degrees[right - group_total] += 1
+    parent = list(range(vertex_total))
+
+    def find(node):
+        while parent[node] != node:
+            parent[node] = parent[parent[node]]
+            node = parent[node]
+        return node
+
+    edges = 0
+    for left, rights in enumerate(neighbours):
+        for right in rights:
+            edges += 1
+            first, second = find(left), find(right)
+            if first != second:
+                parent[first] = second
+    components = len(set(find(node) for node in range(vertex_total)))
+    beta1 = edges - vertex_total + components
+    match = maximum_matching(neighbours, group_total)
+    matching = len(match)
+    cover_left, cover_right = konig_cover(neighbours, group_total,
+                                          class_total, match)
+    left_set = set(cover_left)
+    right_set = set(right - group_total for right in cover_right)
+    covered = all((left in left_set)
+                  or ((right - group_total) in right_set)
+                  for left, rights in enumerate(neighbours)
+                  for right in rights)
+    rows = []
+    excess_by_level = {}
+    for size, degrees, group_span, class_span in spans:
+        groups = len(degrees)
+        classes = class_span[1] - class_span[0]
+        incidences = sum(degrees)
+        rows.append({
+            "citas": int(size),
+            "grupos": int(groups),
+            "clases": int(classes),
+            "incidencias": int(incidences),
+            "coste": int(size * groups),
+            "exceso": int(size * groups - incidences),
+            "grados_clases": dict((str(degree), int(count))
+                                  for degree, count
+                                  in histogram(class_degrees[
+                                      class_span[0] - group_total:
+                                      class_span[1] - group_total])),
+            "grados_grupos": dict((str(degree), int(count))
+                                  for degree, count in histogram(degrees)),
+            "componentes": int(groups),
+            "beta1": 0,
+            "emparejamiento_maximo": int(groups),
+        })
+        excess_by_level[str(size)] = int(size * groups - incidences)
+    cost = sum(size * len(degrees) for size, degrees in collected)
+    excess = sum(size * len(degrees) - sum(degrees)
+                 for size, degrees in collected)
+    invariants = {
+        "grupos": int(group_total),
+        "clases": int(class_total),
+        "incidencias": int(edges),
+        "componentes": int(components),
+        "beta1": int(beta1),
+        "emparejamiento_maximo": int(matching),
+        "cobertura_minima": int(len(cover_left) + len(cover_right)),
+        "konig": bool(len(cover_left) + len(cover_right) == matching
+                      and covered),
+        "clases_exclusivas": int(sum(1 for degree in class_degrees
+                                     if degree == 1)),
+        "clases_compartidas": int(sum(1 for degree in class_degrees
+                                      if degree >= 2)),
+        "grados_clases": dict((str(degree), int(count))
+                              for degree, count in histogram(class_degrees)),
+        "grados_grupos": dict((str(degree), int(count))
+                              for degree, count in histogram(
+                                  len(rights) for rights in neighbours)),
+        "suma_grados_menos_uno": int(sum(degree - 1
+                                        for degree in class_degrees)),
+        "coste": int(cost),
+        "exceso": int(excess),
+        "exceso_por_nivel": excess_by_level,
+        "exceso_es_diferencia": bool(cost - edges == excess),
+    }
+    refutation = {
+        "hipotesis": "las 1041 unidades de coste son 1041 incidencias "
+                     "grupo-clase y dejan 369 colisiones multi-grupo",
+        "falso": True,
+        "incidencias_reales": int(edges),
+        "colisiones_reales": int(invariants["clases_compartidas"]),
+        "coste_mochila": int(cost),
+        "clases": int(class_total),
+        "origen_del_369": "1041 - 672 = 369 = suma_g (l_g - |clases(g)|), "
+                          "exceso del coste de la mochila sobre las "
+                          "incidencias; no son clases compartidas",
+    }
+    return tuple(rows), invariants, refutation
+
+
+def spectral_rows(sequences, matrix):
+    standard, basis, overlap, anisotropic = standard_spectrum(sequences,
+                                                              matrix)
+    gram_matrix = standard_gram(standard, basis)
+    moments = gram_power_moments(gram_matrix, len(gram_matrix))
+    coefficients = faddeev_leverrier(gram_matrix)
+    cayley = cayley_hamilton_zero(gram_matrix, coefficients)
+    eigenvalues = tuple(
+        (-coefficients[k] if (k + 1) % 2 else coefficients[k])
+        for k in range(len(coefficients)))
+    rows = tuple({
+        "orden": int(k + 1),
+        "momento": fraction_text(moments[k]),
+        "coeficiente": fraction_text(eigenvalues[k]),
+    } for k in range(len(moments)))
+    total = sum(value * value for row in standard for value in row)
+    overlap_energy = projection_energy(overlap, standard)
+    anisotropic_energy = projection_energy(anisotropic, standard)
+    second = Fraction(0, 1)
+    columns = [[standard[row][column] for row in range(len(standard))]
+               for column in range(len(standard[0]))]
+    for left in columns:
+        for right in columns:
+            correlation = vector_dot(left, right)
+            second += correlation * correlation
+    newton = bool(
+        moments[0] == eigenvalues[0]
+        and moments[1] == eigenvalues[0] * moments[0] - 2 * eigenvalues[1]
+        and moments[2] == (eigenvalues[0] * moments[1]
+                           - eigenvalues[1] * moments[0]
+                           + 3 * eigenvalues[2])
+        and moments[3] == (eigenvalues[0] * moments[2]
+                           - eigenvalues[1] * moments[1]
+                           + eigenvalues[2] * moments[0]
+                           - 4 * eigenvalues[3]))
+    invariants = {
+        "dimension": int(len(gram_matrix)),
+        "matriz_gram": [[fraction_text(value) for value in row]
+                        for row in gram_matrix],
+        "momentos": dict((str(index + 1), fraction_text(moment))
+                         for index, moment in enumerate(moments)),
+        "coeficientes": [fraction_text(value)
+                         for value in (Fraction(1, 1),) + coefficients],
+        "coeficientes_e": dict(("e%d" % (index + 1),
+                                fraction_text(eigenvalue))
+                               for index, eigenvalue
+                               in enumerate(eigenvalues)),
+        "determinante": fraction_text(eigenvalues[-1]),
+        "cayley_hamilton": bool(cayley),
+        "newton": newton,
+        "momento_uno_es_energia": bool(moments[0] == total),
+        "momento_dos_es_28b": bool(moments[1] == second),
+        "dimensiones": {
+            "estandar": int(len(basis)),
+            "interseccion": int(len(overlap)),
+            "complemento_anisotropo": int(len(anisotropic)),
+        },
+        "energia": {
+            "total": fraction_text(total),
+            "solapamiento": fraction_text(overlap_energy),
+            "anisotropo": fraction_text(anisotropic_energy),
+            "eta_alias": fraction_text(overlap_energy / total),
+            "eta_ident": fraction_text(anisotropic_energy / total),
+            "suma_uno": bool(overlap_energy + anisotropic_energy == total),
+        },
+    }
+    return rows, invariants
+
+
+def duality_rows(levels):
+    items = []
+    for level in levels:
+        signatures = level["signatures"]
+        by_group = level["groups"]
+        for key in sorted(by_group, key=lambda item: (item[0], item[1])):
+            members = by_group[key]
+            if key[0] == 0 or signatures[members[0]][0] == "t":
+                continue
+            group = [signatures[class_id] for class_id in members]
+            cover, _ = minimum_cover(group)
+            items.append((level["size"], cover))
+    total_cost = sum(cost for cost, _ in items)
+    integer = [Fraction(0, 1)] * (total_cost + 1)
+    for cost, cover in items:
+        value = Fraction(1, cover)
+        for capacity in range(total_cost, cost - 1, -1):
+            candidate = integer[capacity - cost] + value
+            if candidate > integer[capacity]:
+                integer[capacity] = candidate
+    order = sorted(
+        range(len(items)),
+        key=lambda index: (Fraction(-1, items[index][0] * items[index][1]),
+                           items[index][1], items[index][0], index))
+    relaxed = []
+    for capacity in range(total_cost + 1):
+        remaining = capacity
+        value = Fraction(0, 1)
+        for index in order:
+            cost, cover = items[index]
+            if cost <= remaining:
+                remaining -= cost
+                value += Fraction(1, cover)
+            elif remaining:
+                value += Fraction(remaining, cost * cover)
+                break
+        relaxed.append(value)
+    gaps = [relaxed[capacity] - integer[capacity]
+            for capacity in range(total_cost + 1)]
+    prices = [integer[capacity] - integer[capacity - 1]
+              for capacity in range(1, total_cost + 1)]
+    maximum = max(gaps)
+    at_maximum = [capacity for capacity in range(total_cost + 1)
+                  if gaps[capacity] == maximum]
+    nonzero = [capacity for capacity in range(total_cost + 1)
+               if gaps[capacity] != 0]
+    strict = [capacity for capacity in range(1, total_cost + 1)
+              if relaxed[capacity] > relaxed[capacity - 1]]
+    price_counts = {}
+    for price in prices:
+        price_counts[price] = price_counts.get(price, 0) + 1
+    rows = tuple({
+        "capacidad": int(capacity),
+        "lp": fraction_text(relaxed[capacity]),
+        "entero": fraction_text(integer[capacity]),
+        "brecha": fraction_text(gaps[capacity]),
+        "precio_sombra": fraction_text(
+            prices[capacity - 1] if capacity else Fraction(0, 1)),
+    } for capacity in range(total_cost + 1))
+    text = "\n".join(
+        "%d %d %d %d %d %d %d" % (
+            capacity, relaxed[capacity].numerator,
+            relaxed[capacity].denominator, integer[capacity].numerator,
+            integer[capacity].denominator, gaps[capacity].numerator,
+            gaps[capacity].denominator)
+        for capacity in range(total_cost + 1))
+    digest = sha256(text.encode("utf-8")).hexdigest()
+    invariants = {
+        "grupos": int(len(items)),
+        "capacidad": int(total_cost),
+        "lp_optimo": fraction_text(relaxed[total_cost]),
+        "entero_optimo": fraction_text(integer[total_cost]),
+        "dualidad_fuerte": bool(relaxed[total_cost] == integer[total_cost]),
+        "brechas_no_negativas": bool(all(gap >= 0 for gap in gaps)),
+        "brechas_nulas": int(sum(1 for gap in gaps if gap == 0)),
+        "brechas_no_nulas": int(len(nonzero)),
+        "primera_brecha_no_nula": int(nonzero[0]) if nonzero else 0,
+        "ultima_brecha_no_nula": int(nonzero[-1]) if nonzero else 0,
+        "brecha_maxima": fraction_text(maximum),
+        "capacidades_brecha_maxima": int(len(at_maximum)),
+        "lista_capacidades_brecha_maxima": [int(capacity)
+                                            for capacity in at_maximum],
+        "precios_distintos": int(len(price_counts)),
+        "precio_maximo": fraction_text(max(prices)),
+        "precio_minimo": fraction_text(min(prices)),
+        "precios_sombra": dict((fraction_text(price), int(count))
+                               for price, count
+                               in sorted(price_counts.items())),
+        "suma_precios": fraction_text(sum(prices, Fraction(0, 1))),
+        "suma_igual_optimo": bool(sum(prices, Fraction(0, 1))
+                                  == integer[total_cost]),
+        "lp_estrictamente_creciente": bool(len(strict) == total_cost),
+        "lp_concava": bool(all(
+            relaxed[capacity + 1] - relaxed[capacity]
+            <= relaxed[capacity] - relaxed[capacity - 1]
+            for capacity in range(1, total_cost))),
+        "lp_incrementos_distintos": int(len(set(
+            relaxed[capacity + 1] - relaxed[capacity]
+            for capacity in range(total_cost)))),
+        "lp_puntos_de_ruptura": int(len(strict) + 1),
+        "puntos": int(total_cost + 1),
+        "huella_dualidad": digest,
+    }
+    return rows, invariants
+
+
+def incidence_spectral_duality_payload(catalogue, stations, capacity, step,
+                                       tau, mode):
+    trips, bounds = family_trips(catalogue, capacity, tau)
+    levels = symmetry_levels(catalogue, stations, capacity, step, tau, mode)
+    core = compression_core(catalogue, stations, capacity, step, tau, mode)
+    atlas = core["atlas"]
+    sequences = [tuple(sequence) for sequence in atlas["secuencias"]]
+    matrix = atlas["matriz"]
+    incidence, incidence_invariants, refutation = incidence_rows(levels)
+    spectrum, spectrum_invariants = spectral_rows(sequences, matrix)
+    duality, duality_invariants = duality_rows(levels)
+    return {
+        "politica": MINIMAX_POLICY,
+        "catalogo": [int(duration) for duration in catalogue],
+        "perfil": [list(station) for station in stations],
+        "ventana": int(capacity),
+        "paso": int(step),
+        "transicion": int(tau),
+        "modo_ventanas": mode,
+        "familia": {
+            "citas": [[int(duration), int(a), int(b)]
+                      for duration, a, b in trips],
+            "cotas": [int(bound) for bound in bounds],
+            "definicion": FAMILY_DEFINITION,
+        },
+        "incidencia_bipartita": {
+            "definicion": INCIDENCE_DEFINITION,
+            "filas": [dict(row) for row in incidence],
+            "invariantes": dict(incidence_invariants),
+            "refutacion": dict(refutation),
+        },
+        "espectro_estandar": {
+            "definicion": SPECTRAL_DEFINITION,
+            "filas": [dict(row) for row in spectrum],
+            "invariantes": dict(spectrum_invariants),
+        },
+        "dualidad_lp": {
+            "definicion": DUALITY_DEFINITION,
+            "filas": [dict(row) for row in duality],
+            "invariantes": dict(duality_invariants),
+        },
+        "hash_scope": "canonical JSON of this object without the sha256 "
+                      "field",
+    }
+
+
+def incidence_spectral_duality_check(cert):
+    catalogue, stations, capacity, step, tau, mode = header(cert)
+    packed = dict(cert)
+    announced = packed.pop("sha256", None)
+    if not isinstance(announced, str) or len(announced) != 64:
+        raise ValueError("el certificado no lleva un sha256")
+    digest = sha256(canon(packed).encode("utf-8")).hexdigest()
+    if announced != digest:
+        raise ValueError("el sha256 no cubre el contenido")
+    expected = incidence_spectral_duality_payload(catalogue, stations,
+                                                  capacity, step, tau, mode)
+    if canon(packed) != canon(expected):
+        raise ValueError("la incidencia, el espectro y la dualidad no se "
+                         "reconstruyen campo a campo")
+    return 0
+'''
+
+
+_INCIDENCIA_ESPECTRAL_DUALIDAD_MAIN = r'''
+
+def main(argv):
+    if len(argv) != 2:
+        print("uso: verificar_incidencia_espectral_dualidad_autonomo.py "
+              "CERTIFICADO_INCIDENCIA_ESPECTRAL_DUALIDAD.json")
+        return 2
+    try:
+        with open(argv[1], "r", encoding="utf-8") as handle:
+            cert = json.load(handle)
+        incidence_spectral_duality_check(cert)
+    except Exception as exc:
+        print("rechazado: " + str(exc), file=sys.stderr)
+        return 1
+    print("aceptado")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
+'''
+
+
+def _build_incidencia_espectral_dualidad_verifier_text() -> str:
+    base = _SIMETRIA_S3_MINIMAX_VERIFIER_TEXT
+    start = base.index("\nimport json\n") + 1
+    end = base.index("def main(argv):")
+    body = base[start:end]
+    return (_INCIDENCIA_ESPECTRAL_DUALIDAD_DOCSTRING + body
+            + _INCIDENCIA_ESPECTRAL_DUALIDAD_EXTRA_SOURCE
+            + _INCIDENCIA_ESPECTRAL_DUALIDAD_MAIN)
+
+
+_INCIDENCIA_ESPECTRAL_DUALIDAD_VERIFIER_TEXT = (
+    _build_incidencia_espectral_dualidad_verifier_text())

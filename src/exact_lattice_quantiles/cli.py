@@ -60,6 +60,7 @@ from .minimax import (H_ELQ_8_FLOOR, H_ELQ_9_WITNESS_WINDOW,
                       compresion_tiebreak_certificate,
                       dual_minimax_certificate,
                       espectro_escenarios_certificate,
+                      incidence_spectral_duality_certificate,
                       ladder_certificate, migration_cost_curve,
                       migration_floor, minimax_census,
                       nervio_reynolds_pareto_certificate,
@@ -2230,6 +2231,58 @@ def _self_test() -> int:
            knapsack["capacidades_brecha_maxima"],
            knapsack["puntos_de_ruptura"]),
           (1041, "5719838/45045", 249, "1/6", 127, 563))
+    incidence = incidence_spectral_duality_certificate()
+    graph = incidence.incidence_invariants
+    check("the 229 groups and the 672 minimum classes form 229 disjoint "
+          "stars: 672 incidences, beta_1 = 0, matching 229 = Konig cover "
+          "and 0 shared classes",
+          ([(row.groups, row.classes, row.incidences, row.cost, row.excess)
+            for row in incidence.incidence],
+           [graph["grupos"], graph["clases"], graph["incidencias"],
+            graph["componentes"], graph["beta1"],
+            graph["emparejamiento_maximo"], graph["cobertura_minima"],
+            graph["konig"], graph["clases_exclusivas"],
+            graph["clases_compartidas"], graph["suma_grados_menos_uno"]]),
+          ([(20, 40, 40, 60, 20), (64, 153, 153, 256, 103),
+            (145, 479, 479, 725, 246)],
+           [229, 672, 672, 229, 0, 229, 229, True, 672, 0, 0]))
+    check("the 369 is cost surplus, not a set of collisions: "
+          "1041 - 672 = 20 + 103 + 246",
+          (incidence.incidence_refutation["incidencias_reales"],
+           incidence.incidence_refutation["colisiones_reales"],
+           incidence.incidence_refutation["coste_mochila"],
+           graph["exceso"], graph["exceso_por_nivel"]),
+          (672, 0, 1041, 369, {"3": 20, "4": 103, "5": 246}))
+    spectrum = incidence.spectrum_invariants
+    check("the standard four-dimensional Gram has M1 = 22402/3 and "
+          "M2 = 400054924/9, a Cayley-Hamilton characteristic polynomial "
+          "and a 3 + 1 energy split",
+          ([row.moment for row in incidence.spectrum],
+           [row.coefficient for row in incidence.spectrum],
+           [spectrum["cayley_hamilton"], spectrum["newton"],
+            spectrum["momento_dos_es_28b"], spectrum["dimensiones"],
+            spectrum["energia"]["eta_alias"],
+            spectrum["energia"]["eta_ident"],
+            spectrum["energia"]["suma_uno"]]),
+          ([Fraction(22402, 3), Fraction(400054924, 9),
+            Fraction(7887058242856, 27), Fraction(52269464283728272, 27)],
+           [Fraction(22402, 3), Fraction(5655260, 1),
+            Fraction(21743348696, 27), Fraction(237409771744, 27)],
+           [True, True, True, {"estandar": 4, "interseccion": 3,
+                               "complemento_anisotropo": 1},
+            "2813329584811/2887520138481",
+            "74190553670/2887520138481", True]))
+    duality = incidence.duality_invariants
+    check("the LP relaxation meets the integer frontier at 5719838/45045, "
+          "stays above it except on 268 budgets and misses by at most 2/3 "
+          "on 2, 5, 8, 11, 14, 17, 20 and 23",
+          (duality["lp_optimo"], duality["entero_optimo"],
+           duality["brechas_nulas"], duality["brecha_maxima"],
+           duality["lista_capacidades_brecha_maxima"],
+           duality["precios_distintos"], duality["suma_igual_optimo"],
+           duality["lp_concava"], duality["lp_incrementos_distintos"]),
+          ("5719838/45045", "5719838/45045", 268, "2/3",
+           [2, 5, 8, 11, 14, 17, 20, 23], 26, True, True, 23))
     return RC_OK if ok else RC_ABOVE_CEILING
 
 
@@ -2602,8 +2655,11 @@ def _print_hetero_receipt(data: dict[str, object], name: str | None,
                          simetria_s3: bool = False,
                          politica_burnside_universal: bool = False,
                          nervio_reynolds_pareto: bool = False,
-                         buneman_aliasing_knapsack: bool = False) -> int:
+                         buneman_aliasing_knapsack: bool = False,
+                         incidencia_espectral_dualidad: bool = False) -> int:
     """The heterogeneous receipt from a JSON case, or its three-file package."""
+    if incidencia_espectral_dualidad:
+        buneman_aliasing_knapsack = True
     if buneman_aliasing_knapsack:
         nervio_reynolds_pareto = True
     case = case_from_data(data)
@@ -2663,6 +2719,10 @@ def _print_hetero_receipt(data: dict[str, object], name: str | None,
         if politica_burnside_universal:
             raise ValueError("--certificado-politica-burnside-universal needs "
                              "--paquete-diagnostico")
+        if incidencia_espectral_dualidad:
+            raise ValueError(
+                "--certificado-incidencia-espectral-dualidad needs "
+                "--paquete-diagnostico")
         if buneman_aliasing_knapsack:
             raise ValueError(
                 "--certificado-buneman-aliasing-knapsack needs "
@@ -2682,7 +2742,8 @@ def _print_hetero_receipt(data: dict[str, object], name: str | None,
                    or dual_minimax or ladder or phase_causal or reticle
                    or sufficiency or compression or spectrum or transicion01
                    or simetria_s3 or politica_burnside_universal
-                   or nervio_reynolds_pareto or buneman_aliasing_knapsack)
+                   or nervio_reynolds_pareto or buneman_aliasing_knapsack
+                   or incidencia_espectral_dualidad)
     files = hetero_package(case["catalogo"], case["transicion"],
                            case["catalogos"], case["ventana"], bookings, label,
                            cancelled, case["cancelacion_en"],
@@ -2703,7 +2764,9 @@ def _print_hetero_receipt(data: dict[str, object], name: str | None,
                                politica_burnside_universal),
                            nervio_reynolds_pareto=nervio_reynolds_pareto,
                            buneman_aliasing_knapsack=(
-                               buneman_aliasing_knapsack))
+                               buneman_aliasing_knapsack),
+                           incidence_spectral_duality=(
+                               incidencia_espectral_dualidad))
     for path in write_hetero_package(output_dir, files):
         print(path)
     return RC_OK
@@ -3677,6 +3740,18 @@ def build_parser() -> argparse.ArgumentParser:
              " the 229 groups, with one standalone verifier; implies"
              " --certificado-nervio-reynolds-pareto")
     p_demand_receipt.add_argument(
+        "--certificado-incidencia-espectral-dualidad", action="store_true",
+        help="with --paquete-diagnostico and a migration policy, add the"
+             " H_ELQ_29 exact bipartite incidence graph of the 229 groups and"
+             " the 672 minimum classes (229 stars, beta_1 = 0, matching 229"
+             " by Konig, the refutation of the 369 multi-group collisions),"
+             " the Faddeev-LeVerrier spectrum of the four-dimensional"
+             " standard image (Cayley-Hamilton, Newton, the alias/identity"
+             " energy split) and the exact LP relaxation of the integer"
+             " knapsack (integrality gaps, discrete shadow prices), with one"
+             " standalone verifier; implies"
+             " --certificado-buneman-aliasing-knapsack")
+    p_demand_receipt.add_argument(
         "--certificado-nervio-reynolds-pareto", action="store_true",
         help="with --paquete-diagnostico and a migration policy, add the"
              " H_ELQ_27 nerve/Helly-Mobius complex of the action cliques"
@@ -4212,7 +4287,8 @@ def main(argv: list[str] | None = None) -> int:
                                              args.certificado_simetria_s3_minimax,
                                              args.certificado_politica_burnside_universal,
                                              args.certificado_nervio_reynolds_pareto,
-                                             args.certificado_buneman_aliasing_knapsack)
+                                             args.certificado_buneman_aliasing_knapsack,
+                                             args.certificado_incidencia_espectral_dualidad)
             if args.certificado_bellman_orbita:
                 raise ValueError("--certificado-bellman-orbita needs "
                                  "--desde-json and --paquete-diagnostico")
@@ -4260,6 +4336,10 @@ def main(argv: list[str] | None = None) -> int:
             if args.certificado_buneman_aliasing_knapsack:
                 raise ValueError(
                     "--certificado-buneman-aliasing-knapsack needs "
+                    "--desde-json and --paquete-diagnostico")
+            if args.certificado_incidencia_espectral_dualidad:
+                raise ValueError(
+                    "--certificado-incidencia-espectral-dualidad needs "
                     "--desde-json and --paquete-diagnostico")
             if (args.durations is None or args.window is None
                     or args.demanda is None):

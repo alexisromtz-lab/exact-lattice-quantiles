@@ -76,6 +76,7 @@ from exact_lattice_quantiles.minimax import (H_ELQ_11_GAP, H_ELQ_11_VALUE,
                                              dual_certificate,
                                              dual_minimax_certificate,
                                              espectro_escenarios_certificate,
+                                             incidence_spectral_duality_certificate,
                                              information_split,
                                              ladder_certificate,
                                              migration_cost_curve,
@@ -102,6 +103,7 @@ from exact_lattice_quantiles.minimax import (H_ELQ_11_GAP, H_ELQ_11_VALUE,
                                              verify_compresion_tiebreak_certificate,
                                              verify_dual_minimax_certificate,
                                              verify_espectro_escenarios_certificate,
+                                             verify_incidence_spectral_duality_certificate,
                                              verify_ladder_certificate,
                                              verify_nervio_reynolds_pareto_certificate,
                                              verify_phase_certificate,
@@ -5316,8 +5318,285 @@ class BunemanAliasingKnapsackTest(unittest.TestCase):
             self.skipTest("no Python 3.9 on this machine")
 
 
+class IncidenceSpectralDualityTest(unittest.TestCase):
+    """H_ELQ_29: incidence graph, standard spectrum and LP relaxation."""
+
+    profile = ((30, 45), (30, 60, 90))
+    arguments = (CATALOGUE, TRANSITION, profile, 180, 30, "holgada")
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.table = incidence_spectral_duality_certificate()
+        cls.data = cls.table.as_dict()
+
+    def test_the_incidence_graph_is_229_disjoint_stars(self) -> None:
+        self.assertEqual(
+            [(row.size, row.groups, row.classes, row.incidences, row.cost,
+              row.excess, row.class_degrees, row.group_degrees,
+              row.components, row.beta1, row.matching)
+             for row in self.table.incidence],
+            [(3, 20, 40, 40, 60, 20, ((1, 40),), ((1, 6), (2, 8), (3, 6)),
+              20, 0, 20),
+             (4, 64, 153, 153, 256, 103, ((1, 153),),
+              ((1, 25), (2, 12), (3, 13), (4, 9), (5, 2), (6, 2), (7, 1)),
+              64, 0, 64),
+             (5, 145, 479, 479, 725, 246, ((1, 479),),
+              ((1, 41), (2, 40), (3, 11), (4, 20), (5, 9), (6, 8), (7, 5),
+               (8, 2), (9, 3), (10, 2), (11, 1), (12, 1), (13, 1), (18, 1)),
+              145, 0, 145)])
+        invariants = self.table.incidence_invariants
+        self.assertEqual(
+            (invariants["grupos"], invariants["clases"],
+             invariants["incidencias"], invariants["componentes"],
+             invariants["beta1"], invariants["emparejamiento_maximo"],
+             invariants["cobertura_minima"], invariants["konig"],
+             invariants["clases_exclusivas"],
+             invariants["clases_compartidas"],
+             invariants["grados_clases"],
+             invariants["suma_grados_menos_uno"]),
+            (229, 672, 672, 229, 0, 229, 229, True, 672, 0, {"1": 672}, 0))
+        self.assertEqual(invariants["grados_grupos"]["18"], 1)
+        self.assertEqual(invariants["grados_grupos"]["1"], 72)
+
+    def test_the_369_is_cost_surplus_not_a_set_of_collisions(self) -> None:
+        refutation = self.table.incidence_refutation
+        self.assertTrue(refutation["falso"])
+        self.assertEqual(refutation["incidencias_reales"], 672)
+        self.assertEqual(refutation["colisiones_reales"], 0)
+        self.assertEqual(refutation["coste_mochila"], 1041)
+        invariants = self.table.incidence_invariants
+        self.assertEqual(invariants["coste"], 1041)
+        self.assertEqual(invariants["exceso"], 369)
+        self.assertEqual(invariants["exceso_por_nivel"],
+                         {"3": 20, "4": 103, "5": 246})
+        self.assertTrue(invariants["exceso_es_diferencia"])
+        self.assertEqual(sum(invariants["exceso_por_nivel"].values()), 369)
+
+    def test_the_spectrum_reproduces_the_28b_moments(self) -> None:
+        invariants = self.table.spectrum_invariants
+        self.assertEqual(
+            ([row.moment for row in self.table.spectrum],
+             [row.coefficient for row in self.table.spectrum]),
+            ([Fraction(22402, 3), Fraction(400054924, 9),
+              Fraction(7887058242856, 27), Fraction(52269464283728272, 27)],
+             [Fraction(22402, 3), Fraction(5655260, 1),
+              Fraction(21743348696, 27), Fraction(237409771744, 27)]))
+        self.assertEqual(invariants["matriz_gram"], [
+            ["1382/3", "24/1", "-586/3", "-1756/3"],
+            ["8534/3", "6102/1", "6194/3", "5672/3"],
+            ["558/1", "3934/3", "648/1", "704/1"],
+            ["60/1", "799/3", "176/1", "770/3"]])
+        self.assertEqual(invariants["coeficientes"], [
+            "1/1", "-22402/3", "5655260/1", "-21743348696/27",
+            "237409771744/27"])
+        self.assertEqual(invariants["determinante"], "237409771744/27")
+        self.assertTrue(invariants["cayley_hamilton"])
+        self.assertTrue(invariants["newton"])
+        self.assertTrue(invariants["momento_uno_es_energia"])
+        self.assertTrue(invariants["momento_dos_es_28b"])
+        self.assertEqual(invariants["dimensiones"],
+                         {"estandar": 4, "interseccion": 3,
+                          "complemento_anisotropo": 1})
+        self.assertEqual(invariants["energia"], {
+            "total": "22402/3",
+            "solapamiento": "5626659169622/773373843",
+            "anisotropo": "148381107340/773373843",
+            "eta_alias": "2813329584811/2887520138481",
+            "eta_ident": "74190553670/2887520138481",
+            "suma_uno": True})
+
+    def test_the_lp_gap_and_the_discrete_shadow_prices(self) -> None:
+        invariants = self.table.duality_invariants
+        self.assertEqual(
+            (invariants["grupos"], invariants["capacidad"],
+             invariants["lp_optimo"], invariants["entero_optimo"],
+             invariants["dualidad_fuerte"],
+             invariants["brechas_no_negativas"],
+             invariants["brechas_nulas"], invariants["brechas_no_nulas"],
+             invariants["primera_brecha_no_nula"],
+             invariants["ultima_brecha_no_nula"],
+             invariants["brecha_maxima"],
+             invariants["capacidades_brecha_maxima"],
+             invariants["precios_distintos"], invariants["precio_maximo"],
+             invariants["precio_minimo"], invariants["suma_precios"],
+             invariants["suma_igual_optimo"],
+             invariants["lp_puntos_de_ruptura"], invariants["puntos"]),
+            (229, 1041, "5719838/45045", "5719838/45045", True, True,
+             268, 774, 1, 1040, "2/3", 8, 26, "1/1", "0/1",
+             "5719838/45045", True, 1042, 1042))
+        self.assertEqual(invariants["lista_capacidades_brecha_maxima"],
+                         [2, 5, 8, 11, 14, 17, 20, 23])
+        self.assertTrue(invariants["lp_concava"])
+        self.assertEqual(invariants["lp_incrementos_distintos"], 23)
+        self.assertEqual(len(self.table.duality), 1042)
+        self.assertEqual(
+            self.table.duality[2].as_dict(),
+            {"capacidad": 2, "lp": "2/3", "entero": "0/1",
+             "brecha": "2/3", "precio_sombra": "0/1"})
+        self.assertEqual(
+            self.table.duality[-1].as_dict(),
+            {"capacidad": 1041, "lp": "5719838/45045",
+             "entero": "5719838/45045", "brecha": "0/1",
+             "precio_sombra": "1/18"})
+        prices = invariants["precios_sombra"]
+        self.assertEqual(prices["0/1"], 479)
+        self.assertEqual(prices["1/6"], 192)
+        self.assertEqual(prices["1/2"], 140)
+        self.assertEqual(prices["1/1"], 8)
+
+    def test_the_verifier_refuses_a_changed_field(self) -> None:
+        self.assertEqual(verify_incidence_spectral_duality_certificate(
+            self.data, *self.arguments), 0)
+        for path in (("incidencia_bipartita", "invariantes", "beta1"),
+                     ("incidencia_bipartita", "filas", 0, "incidencias"),
+                     ("incidencia_bipartita", "refutacion",
+                      "incidencias_reales"),
+                     ("espectro_estandar", "invariantes", "momentos", "2"),
+                     ("espectro_estandar", "filas", 1, "coeficiente"),
+                     ("espectro_estandar", "invariantes", "cayley_hamilton"),
+                     ("dualidad_lp", "invariantes", "brecha_maxima"),
+                     ("dualidad_lp", "filas", 2, "brecha")):
+            tampered = json.loads(json.dumps(self.data))
+            cursor = tampered
+            for step in path[:-1]:
+                cursor = cursor[step]
+            leaf = cursor[path[-1]]
+            if isinstance(leaf, bool):
+                cursor[path[-1]] = not leaf
+            elif isinstance(leaf, int):
+                cursor[path[-1]] = leaf + 1
+            else:
+                cursor[path[-1]] = str(leaf) + "x"
+            with self.assertRaises(ValueError, msg="field %r" % (path,)):
+                verify_incidence_spectral_duality_certificate(
+                    tampered, *self.arguments)
+
+    def test_the_flag_is_guarded_and_emits_nine_files(self) -> None:
+        case = {
+            "rotulo": "demo_incidencia",
+            "catalogo": [30, 45, 60, 90],
+            "transicion": 10,
+            "ventana": 180,
+            "estaciones": [{"nombre": "a", "catalogo": [30, 45]},
+                           {"nombre": "b", "catalogo": [30, 60, 90]}],
+            "citas": [[30, 10, 60], [45, 20, 50], [60, 0, 40]],
+            "llegada": [0, 1, 2],
+            "politica": "migracion_minimo_peor_caso",
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            case_path = Path(directory) / "caso.json"
+            case_path.write_text(json.dumps(case), encoding="utf-8")
+            output = Path(directory) / "paquete"
+            rc, text = run(
+                "demand-receipt", "--desde-json", str(case_path),
+                "--certificado-incidencia-espectral-dualidad",
+                "--salida-dir", str(output))
+            self.assertEqual(rc, 3)
+            self.assertIn("paquete-diagnostico", text)
+            rc, text = run(
+                "demand-receipt", "--desde-json", str(case_path),
+                "--paquete-diagnostico",
+                "--certificado-incidencia-espectral-dualidad",
+                "--salida-dir", str(output))
+            self.assertEqual(rc, 0, text)
+            self.assertEqual(
+                sorted(path.name for path in output.iterdir()),
+                ["CERTIFICADO_BUNEMAN_ALIASING_KNAPSACK.json",
+                 "CERTIFICADO_INCIDENCIA_ESPECTRAL_DUALIDAD.json",
+                 "CERTIFICADO_NERVIO_REYNOLDS_PARETO.json",
+                 "HOJA_HETEROGENEA.md", "recibo_heterogeneo.json",
+                 "verificar_buneman_aliasing_knapsack_autonomo.py",
+                 "verificar_heterogeneo_autonomo.py",
+                 "verificar_incidencia_espectral_dualidad_autonomo.py",
+                 "verificar_nervio_reynolds_pareto_autonomo.py"])
+            sheet = (output / "HOJA_HETEROGENEA.md").read_text(
+                encoding="utf-8")
+            self.assertIn("Incidencia bipartita", sheet)
+            self.assertIn("229 estrellas", sheet)
+            self.assertIn("no son colisiones", sheet)
+            self.assertNotIn("/Users/", sheet)
+            self.assertNotIn("$HOME", sheet)
+
+    def test_the_package_adds_the_certificate_only_on_request(self) -> None:
+        trips = ((30, 10, 60), (45, 20, 50), (60, 0, 40))
+        plain = hetero_package(
+            CATALOGUE, TRANSITION, self.profile, 180, trips, "demo",
+            order=(0, 1, 2), policy="migracion_minimo_peor_caso",
+            certificate=True)
+        self.assertNotIn("CERTIFICADO_INCIDENCIA_ESPECTRAL_DUALIDAD.json",
+                         plain)
+        extended = hetero_package(
+            CATALOGUE, TRANSITION, self.profile, 180, trips, "demo",
+            order=(0, 1, 2), policy="migracion_minimo_peor_caso",
+            certificate=True, incidence_spectral_duality=True)
+        for name in ("CERTIFICADO_INCIDENCIA_ESPECTRAL_DUALIDAD.json",
+                     "CERTIFICADO_BUNEMAN_ALIASING_KNAPSACK.json",
+                     "CERTIFICADO_NERVIO_REYNOLDS_PARETO.json",
+                     "verificar_incidencia_espectral_dualidad_autonomo.py"):
+            self.assertIn(name, extended)
+        self.assertIn("Incidencia bipartita", extended["HOJA_HETEROGENEA.md"])
+        self.assertIn("Bosque de Buneman-Gavril",
+                      extended["HOJA_HETEROGENEA.md"])
+        self.assertEqual(plain["recibo_heterogeneo.json"],
+                         extended["recibo_heterogeneo.json"])
+        with self.assertRaises(ValueError):
+            hetero_package(
+                CATALOGUE, TRANSITION, self.profile, 180, trips, "demo",
+                order=(0, 1, 2), policy="migracion_minimo_peor_caso",
+                certificate=False, incidence_spectral_duality=True)
+
+    def test_the_standalone_verifier_under_python_39(self) -> None:
+        trips = ((30, 10, 60), (45, 20, 50), (60, 0, 40))
+        files = hetero_package(
+            CATALOGUE, TRANSITION, self.profile, 180, trips, "demo",
+            order=(0, 1, 2), policy="migracion_minimo_peor_caso",
+            certificate=True, incidence_spectral_duality=True)
+        candidates = [path for path in ("/usr/bin/python3", "python3")
+                      if Path(path).exists() or path == "python3"]
+        checked = False
+        with tempfile.TemporaryDirectory() as directory:
+            write_hetero_package(directory, files)
+            certificate = (Path(directory)
+                           / "CERTIFICADO_INCIDENCIA_ESPECTRAL_DUALIDAD.json")
+            verifier = (Path(directory)
+                        / "verificar_incidencia_espectral_dualidad_autonomo.py")
+            pristine = certificate.read_bytes()
+            for python in candidates:
+                version = subprocess.run([python, "-V"],
+                                         capture_output=True, text=True)
+                text = (version.stdout + version.stderr).strip()
+                if "3.9" not in text:
+                    continue
+                checked = True
+                certificate.write_bytes(pristine)
+                accepted = subprocess.run(
+                    [python, "-B", str(verifier), str(certificate)],
+                    capture_output=True)
+                self.assertEqual(accepted.returncode, 0, accepted.stderr)
+                tampered = json.loads(pristine)
+                tampered["dualidad_lp"]["invariantes"]["brecha_maxima"] = \
+                    "1/3"
+                tampered["sha256"] = digest(tampered)
+                certificate.write_text(
+                    canonical(tampered) + "\n", encoding="utf-8")
+                refused = subprocess.run(
+                    [python, "-B", str(verifier), str(certificate)],
+                    capture_output=True)
+                self.assertEqual(refused.returncode, 1)
+                raw = bytearray(pristine)
+                raw[len(raw) // 2] ^= 1
+                certificate.write_bytes(bytes(raw))
+                corrupted = subprocess.run(
+                    [python, "-B", str(verifier), str(certificate)],
+                    capture_output=True)
+                self.assertEqual(corrupted.returncode, 1)
+            certificate.write_bytes(pristine)
+        if not checked:
+            self.skipTest("no Python 3.9 on this machine")
+
+
 class BackwardCompatibilityTest(unittest.TestCase):
-    """v0.55.0: H_ELQ_28 is opt-in, so v0.54.0 packages keep their bytes."""
+    """v0.56.0: H_ELQ_29 is opt-in, so v0.55.0 packages keep their bytes."""
 
     profile = ((30, 45), (30, 60, 90))
     trips = ((30, 10, 60), (45, 20, 50), (60, 0, 40))
@@ -5345,6 +5624,22 @@ class BackwardCompatibilityTest(unittest.TestCase):
         "verificar_nervio_reynolds_pareto_autonomo.py":
             "95ac66c7b7ade170f6d7388918578eee136b38ea4f4b1e3f27e9a0db04c52636",
     }
+    H_ELQ_28 = {
+        "CERTIFICADO_BUNEMAN_ALIASING_KNAPSACK.json":
+            "c3cbb1351165b5231fc6a6c77c1a85fe883f60798f7fbe97b794cc7f3f957133",
+        "CERTIFICADO_NERVIO_REYNOLDS_PARETO.json":
+            "fa1d03cab6e1438c3bee686269da6edded9670f6533e31dacfd7b49f679f4a75",
+        "HOJA_HETEROGENEA.md":
+            "053d4185b79a329ad5a5e333c6227e58ca7bd94d947e9005e0cd27b7f29b39dd",
+        "recibo_heterogeneo.json":
+            "1af4b52e8ebf0f482b372b5f6d89619d338d02c73118219a05a7d08aaaf10b11",
+        "verificar_buneman_aliasing_knapsack_autonomo.py":
+            "305fb58f889a7aec2771a748637384d2fcd20d548e034a80d142fdcda8c13cf1",
+        "verificar_heterogeneo_autonomo.py":
+            "954a42e7d7b1d40788e0e0b7848bb99c8b01dda460b3bdddea19db98d34ab2a1",
+        "verificar_nervio_reynolds_pareto_autonomo.py":
+            "95ac66c7b7ade170f6d7388918578eee136b38ea4f4b1e3f27e9a0db04c52636",
+    }
 
     def package(self, **kwargs) -> dict[str, str]:
         return hetero_package(
@@ -5352,10 +5647,11 @@ class BackwardCompatibilityTest(unittest.TestCase):
             order=(0, 1, 2), policy="migracion_minimo_peor_caso",
             certificate=True, **kwargs)
 
-    def test_the_previous_two_certificates_are_byte_identical(self) -> None:
+    def test_the_previous_three_certificates_are_byte_identical(self) -> None:
         for expected, kwargs in (
                 (self.H_ELQ_26, {"politica_burnside_universal": True}),
-                (self.H_ELQ_27, {"nervio_reynolds_pareto": True})):
+                (self.H_ELQ_27, {"nervio_reynolds_pareto": True}),
+                (self.H_ELQ_28, {"buneman_aliasing_knapsack": True})):
             files = self.package(**kwargs)
             self.assertEqual(sorted(files), sorted(expected))
             self.assertEqual(
